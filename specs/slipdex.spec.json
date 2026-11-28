@@ -1,0 +1,230 @@
+{
+  "name": "slipdex",
+  "version": "0.1.0",
+  "domain": "ai-agent",
+  "summary": "Zero-dependency multi-vault SQLite WAL + FTS5 agent memory, revision lineage, out-of-band session leases, cross-harness interop, turn fork capsules, and 127.0.0.1 visual studio.",
+  "requirements": [
+    {
+      "id": "REQ-001",
+      "statement": "WHEN an agent executes recall or context-pack against an authorized local vault of up to 10000 active slips THE SYSTEM SHALL return RRF-ranked results within 35ms p95 without mutating current_fts or leaking unauthorized vaults.",
+      "acceptanceCriteria": [
+        "p95 latency <= 35ms on 1000-slip synthetic benchmark",
+        "Zero WAL page writes when --no-touch or --off-the-record is active",
+        "Balanced token budget across sharedProfile, preferences, gotchas, and decisions"
+      ],
+      "slaMs": 35
+    },
+    {
+      "id": "REQ-002",
+      "statement": "WHEN data is stored in sealed-journal, an unleased gated/encrypted vault, or personal-profile with share_with_agents=0 THE SYSTEM SHALL omit 100 percent of its plaintext, keys, titles, counts, and edges across recall, context-pack, stats, audit, export, graph, and mcp.",
+      "acceptanceCriteria": [
+        "Canary markers in sealed-journal, gated vault, and share=0 profile produce 0 byte matches across all 8 agent surfaces",
+        "CLI hard-rejects --password and --passphrase flags with exit code 2"
+      ],
+      "slaMs": 20
+    },
+    {
+      "id": "REQ-003",
+      "statement": "WHEN an agent attempts to edit, supersede, or archive a slip with human_verified=1 or legacy_locked=1 THE SYSTEM SHALL leave head_rev unchanged and record a pending proposal in memory_proposals inside a single BEGIN IMMEDIATE transaction within 25ms p95.",
+      "acceptanceCriteria": [
+        "head_rev remains unchanged on locked slips when sourceActor is agent",
+        "Concurrent proposal approval race on identical base_rev allows at most 1 winner and returns 409 conflict for stale contenders"
+      ],
+      "slaMs": 25
+    },
+    {
+      "id": "REQ-004",
+      "statement": "WHEN an HTTP request reaches the 127.0.0.1 studio server THE SYSTEM SHALL enforce exact Host 127.0.0.1:<port>, Bearer session authentication, and exact Origin http://127.0.0.1:<port> on mutations, returning RFC 9457 application/problem+json errors within 15ms p95.",
+      "acceptanceCriteria": [
+        "Cross-origin POST, missing Origin, and mismatched Host return 403 application/problem+json with 0 state mutations",
+        "All GET endpoints execute with 0 database mutations and strict CSP headers"
+      ],
+      "slaMs": 15
+    },
+    {
+      "id": "REQ-005",
+      "statement": "WHEN migrating a legacy brain.db v1.1 database THE SYSTEM SHALL snapshot via SQLite Online Backup without modifying the source file, repair flattened tag arrays, route non-engineering operational/trading/hobby notes to on-demand vaults, and reconcile 100 percent of rows within 2000ms.",
+      "acceptanceCriteria": [
+        "105 source rows reconcile 100 percent across destination vaults with 0 foreign_key_check errors and passing FTS5 rank=1 integrity check",
+        "Original brain.db file mtime/contents remain untouched"
+      ],
+      "slaMs": 2000
+    }
+  ],
+  "models": [
+    {
+      "name": "VaultRecord",
+      "fields": [
+        { "name": "vaultId", "type": "string", "primaryKey": true, "unique": true, "indexed": true },
+        { "name": "name", "type": "string", "unique": true, "indexed": true },
+        { "name": "storeKind", "type": "string" },
+        { "name": "mode", "type": "string" },
+        { "name": "encryptionTier", "type": "string" },
+        { "name": "createdAt", "type": "datetime" },
+        { "name": "updatedAt", "type": "datetime" }
+      ]
+    },
+    {
+      "name": "MemorySlip",
+      "fields": [
+        { "name": "id", "type": "int", "primaryKey": true, "unique": true, "indexed": true },
+        { "name": "vaultId", "type": "string", "references": "VaultRecord.vaultId", "indexed": true, "onDelete": "Restrict" },
+        { "name": "headRev", "type": "int" },
+        { "name": "activeHash", "type": "string", "unique": true, "indexed": true, "optional": true },
+        { "name": "repeatCount", "type": "int" },
+        { "name": "hitCount", "type": "int" },
+        { "name": "createdAt", "type": "datetime" },
+        { "name": "updatedAt", "type": "datetime" }
+      ]
+    }
+  ],
+  "endpoints": [
+    {
+      "id": "exchangeSession",
+      "method": "POST",
+      "path": "/api/v1/session/exchange",
+      "auth": "public",
+      "ownerScope": "localOwner",
+      "idempotent": true,
+      "timeoutMs": 3000,
+      "rateLimit": "30/min",
+      "errorFormat": "rfc9457",
+      "errorStatuses": [400, 401, 403, 429, 500],
+      "requestSchema": {
+        "code": { "type": "string", "minLength": 16, "maxLength": 128 }
+      },
+      "responseSchema": {
+        "token": { "type": "string", "minLength": 32, "maxLength": 160 },
+        "expiresAt": { "type": "string" }
+      }
+    },
+    {
+      "id": "listSlips",
+      "method": "GET",
+      "path": "/api/v1/slips",
+      "auth": "bearer",
+      "ownerScope": "localOwner",
+      "pagination": "cursor",
+      "maxLimit": 100,
+      "timeoutMs": 5000,
+      "rateLimit": "240/min",
+      "errorFormat": "rfc9457",
+      "errorStatuses": [400, 401, 403, 422, 500],
+      "responseSchema": {
+        "items": { "type": "array" },
+        "nextCursor": { "type": ["integer", "null"] }
+      }
+    },
+    {
+      "id": "mutateSlip",
+      "method": "POST",
+      "path": "/api/v1/slips",
+      "auth": "bearer",
+      "ownerScope": "localOwner",
+      "idempotent": true,
+      "timeoutMs": 5000,
+      "rateLimit": "120/min",
+      "errorFormat": "rfc9457",
+      "errorStatuses": [400, 401, 403, 409, 422, 500],
+      "requestSchema": {
+        "vault": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "text": { "type": "string", "minLength": 15, "maxLength": 4000 },
+        "kind": { "type": "string", "maxLength": 32 }
+      },
+      "responseSchema": {
+        "action": { "type": "string" },
+        "vault": { "type": "string" }
+      }
+    },
+    {
+      "id": "grantVaultLease",
+      "method": "POST",
+      "path": "/api/v1/leases",
+      "auth": "bearer",
+      "ownerScope": "localOwner",
+      "idempotent": true,
+      "timeoutMs": 5000,
+      "rateLimit": "60/min",
+      "errorFormat": "rfc9457",
+      "errorStatuses": [400, 401, 403, 422, 500],
+      "requestSchema": {
+        "vault": { "type": "string", "maxLength": 64 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "scope": { "type": "string", "maxLength": 32 },
+        "ttlMs": { "type": "integer", "minimum": 1000, "maximum": 86400000 }
+      },
+      "responseSchema": {
+        "leaseId": { "type": "string" },
+        "expiresAt": { "type": "integer" }
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "id": "pod-core",
+      "title": "Dual SQLite driver, pre-ingest classifier, Store Format 2.0 & brain.db migrator",
+      "estimateMinutes": 25,
+      "dependsOn": [],
+      "filesOwned": [
+        "src/driver.mjs",
+        "src/classifier.mjs",
+        "src/store.mjs",
+        "src/migrate.mjs"
+      ]
+    },
+    {
+      "id": "pod-crypto",
+      "title": "X25519/ChaCha20 crypto, sealed-journal, toggleable profile card & out-of-band session leases",
+      "estimateMinutes": 20,
+      "dependsOn": [],
+      "filesOwned": [
+        "src/crypto.mjs",
+        "src/sealed.mjs",
+        "src/profile.mjs",
+        "src/leases.mjs"
+      ]
+    },
+    {
+      "id": "pod-interop",
+      "title": "8 bidirectional cross-harness adapters, multi-harness session explorer, turn fork capsules & MCP stdio server",
+      "estimateMinutes": 25,
+      "dependsOn": [],
+      "filesOwned": [
+        "src/interop.mjs",
+        "src/sessions.mjs",
+        "src/mcp.mjs"
+      ]
+    },
+    {
+      "id": "pod-studio-ui",
+      "title": "127.0.0.1 hardened server, gallery-grade dual-theme OKLCH Studio UI, 60fps force graph, demo seed & CLI",
+      "estimateMinutes": 30,
+      "dependsOn": [],
+      "filesOwned": [
+        "src/demo-seed.mjs",
+        "src/server.mjs",
+        "public/index.html",
+        "public/styles.css",
+        "public/app.js",
+        "bin/slipdex.mjs",
+        "bin/brain-shim.mjs"
+      ]
+    },
+    {
+      "id": "pod-qa-gate",
+      "title": "Anti-tautology behavioral test suite, live brain.db migration, browser interactive QA & Pass A/B audit",
+      "estimateMinutes": 20,
+      "dependsOn": [
+        "pod-core",
+        "pod-crypto",
+        "pod-interop",
+        "pod-studio-ui"
+      ],
+      "filesOwned": [
+        "tests/slipdex.test.mjs",
+        "README.md"
+      ]
+    }
+  ]
+}
