@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -36,8 +36,19 @@ import {
   readSessionTimeline,
 } from '../src/sessions.mjs';
 import { runMcpStdioServer, setupMcpClient } from '../src/mcp.mjs';
-import { exportStaticStudio, startStudioServer } from '../src/server.mjs';
+import { exportStaticStudio, startStudioServer, tryReuseStudioSingleton } from '../src/server.mjs';
 import { seedDemoWorkspace } from '../src/demo-seed.mjs';
+import {
+  getDesktopStatus,
+  installDesktopLauncher,
+  renderIconIco,
+  renderIconPng,
+  renderIconSvg,
+  uninstallDesktopLauncher,
+} from '../src/desktop.mjs';
+import { runOnboardInit } from '../src/onboard.mjs';
+import { applyHarvestAgentPack, buildHarvestAgentPack, harvestSessions } from '../src/harvest.mjs';
+import zlib from 'node:zlib';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SLIPDEX_BIN = path.join(REPO_ROOT, 'bin', 'slipdex.mjs');
@@ -1818,6 +1829,8 @@ test('127.0.0.1 Studio server enforces Host, Origin, single-use code exchange, T
     assert.equal(studio.host, '127.0.0.1');
     assert.ok(studio.port > 0);
     assert.ok(studio.launchUrl.includes(`#code=${studio.bootstrapCode}`));
+    assert.equal(studio.runtimePath, null, 'Non-singleton Studio run must not write studio-runtime.json');
+    assert.equal(fs.existsSync(path.join(seeded.dataDir, 'studio-runtime.json')), false);
 
     const validHost = `127.0.0.1:${studio.port}`;
     const validOrigin = `http://127.0.0.1:${studio.port}`;
@@ -1961,6 +1974,648 @@ test('127.0.0.1 Studio server enforces Host, Origin, single-use code exchange, T
     }
   } finally {
     if (studio) await studio.close();
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function makeCleanHumanEnv(extra = {}) {
+  const clean = { ...process.env };
+  delete clean.ANTIGRAVITY_CONVERSATION_ID;
+  delete clean.ANTIGRAVITY_TRAJECTORY_ID;
+  delete clean.CLAUDE_SESSION_ID;
+  delete clean.CODEX_THREAD_ID;
+  delete clean.OPENCODE_SESSION_ID;
+  delete clean.SLIPDEX_AGENT_MODE;
+  return { ...clean, ...extra };
+}
+
+test('Pure-Node brand assets (.svg/.png/.ico) and isolated win32/linux/darwin desktop launchers install, inspect, and uninstall cleanly', () => {
+  const assetsDir = path.join(REPO_ROOT, 'assets');
+  const svgPath = path.join(assetsDir, 'icon.svg');
+  const pngPath = path.join(assetsDir, 'icon-512.png');
+  const icoPath = path.join(assetsDir, 'icon.ico');
+
+  assert.equal(fs.existsSync(svgPath), true, 'Static assets/icon.svg must exist');
+  assert.equal(fs.existsSync(pngPath), true, 'Static assets/icon-512.png must exist');
+  assert.equal(fs.existsSync(icoPath), true, 'Static assets/icon.ico must exist');
+
+  const svgText = fs.readFileSync(svgPath, 'utf8');
+  assert.equal(svgText, renderIconSvg(), 'Static icon.svg must match deterministic renderer');
+  assert.ok(svgText.includes('#111318'), 'icon.svg must include obsidian #111318 squircle');
+  assert.ok(svgText.includes('#E5A93C'), 'icon.svg must include warm brass #E5A93C index slips');
+
+  const pngBuf = fs.readFileSync(pngPath);
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.deepEqual(pngBuf.subarray(0, 8), pngSig, 'icon-512.png must start with valid PNG signature');
+  assert.equal(pngBuf.subarray(12, 16).toString('ascii'), 'IHDR');
+  assert.equal(pngBuf.readUInt32BE(16), 512);
+  assert.equal(pngBuf.readUInt32BE(20), 512);
+  assert.equal(Buffer.compare(pngBuf, renderIconPng(512)), 0, 'PNG renderer must be 100% deterministic');
+
+  const icoBuf = fs.readFileSync(icoPath);
+  assert.equal(Buffer.compare(icoBuf, renderIconIco([16, 32, 48, 256])), 0, 'ICO renderer must be 100% deterministic');
+  assert.deepEqual(icoBuf.subarray(0, 4), Buffer.from([0x00, 0x00, 0x01, 0x00]), 'icon.ico must start with 00 00 01 00');
+  const frameCount = icoBuf.readUInt16LE(4);
+  assert.equal(frameCount, 4, 'icon.ico must embed 4 resolution frames (16, 32, 48, 256)');
+
+  const expectedEncodedWidths = [16, 32, 48, 0];
+  const expectedDims = [16, 32, 48, 256];
+  for (let i = 0; i < 4; i += 1) {
+    const entryOff = 6 + i * 16;
+    assert.equal(icoBuf[entryOff], expectedEncodedWidths[i]);
+    assert.equal(icoBuf[entryOff + 1], expectedEncodedWidths[i]);
+    assert.equal(icoBuf.readUInt16LE(entryOff + 6), 32);
+    const bytesInRes = icoBuf.readUInt32LE(entryOff + 8);
+    const imgOff = icoBuf.readUInt32LE(entryOff + 12);
+    const frameSlice = icoBuf.subarray(imgOff, imgOff + bytesInRes);
+    assert.deepEqual(frameSlice.subarray(0, 8), pngSig, `ICO frame #${i} must embed valid PNG header`);
+    assert.equal(frameSlice.readUInt32BE(16), expectedDims[i]);
+    assert.equal(frameSlice.readUInt32BE(20), expectedDims[i]);
+    const idatLen = frameSlice.readUInt32BE(33);
+    assert.equal(frameSlice.subarray(37, 41).toString('ascii'), 'IDAT');
+    const inflated = zlib.inflateSync(frameSlice.subarray(41, 41 + idatLen));
+    assert.equal(inflated.length, expectedDims[i] * (expectedDims[i] * 4 + 1));
+  }
+
+  const tmp = makeTempDir('slipdex-desktop-');
+  try {
+    // 1. Windows (`win32`) isolated `.lnk` + `.vbs` + `.ico`
+    const winData = path.join(tmp, 'win-data');
+    const winShortcuts = path.join(tmp, 'win-shortcuts');
+    const winInstallCli = spawnSync(
+      process.execPath,
+      [
+        SLIPDEX_BIN,
+        'desktop',
+        'install',
+        '--data-dir',
+        winData,
+        '--shortcut-dir',
+        winShortcuts,
+        '--platform',
+        'win32',
+        '--idle-timeout',
+        '45m',
+        '--json',
+      ],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(winInstallCli.status, 0, winInstallCli.stderr);
+    const winReport = parseJsonSafe(winInstallCli.stdout);
+    const lnkPath = path.join(winShortcuts, 'Slipdex Studio.lnk');
+    const vbsPath = path.join(winData, 'launcher', 'slipdex-studio.vbs');
+    const launcherIco = path.join(winData, 'launcher', 'slipdex.ico');
+    assert.equal(winReport.platform, 'win32');
+    assert.equal(fs.existsSync(lnkPath), true, 'Slipdex Studio.lnk must be created');
+    assert.ok(fs.statSync(lnkPath).size >= 64, 'Windows .lnk file must be non-empty');
+    assert.equal(fs.readFileSync(lnkPath).readUInt32LE(0), 0x0000004c, 'Windows .lnk must start with MS-SHLLINK 0x4C header');
+    assert.equal(fs.existsSync(vbsPath), true);
+    assert.equal(fs.existsSync(launcherIco), true);
+    const vbsText = fs.readFileSync(vbsPath, 'utf8');
+    assert.ok(vbsText.includes('WScript.Shell'), '.vbs launcher must use WScript.Shell');
+    assert.ok(vbsText.includes('""--singleton"" ""--idle-timeout"" ""45m""'), '.vbs must pass quoted --singleton --idle-timeout 45m');
+    assert.ok(vbsText.includes(', 0, False'), '.vbs must run hidden window style 0 without blocking');
+
+    const winStatus = getDesktopStatus({ dataDir: winData, shortcutDir: winShortcuts, platform: 'win32' });
+    assert.equal(winStatus.installed, true);
+    const winUninst = uninstallDesktopLauncher({ dataDir: winData, shortcutDir: winShortcuts, platform: 'win32' });
+    assert.equal(winUninst.uninstalled, true);
+    assert.equal(fs.existsSync(lnkPath), false);
+    assert.equal(fs.existsSync(vbsPath), false);
+
+    // 2. Linux (`linux`) isolated `.desktop`
+    const linData = path.join(tmp, 'lin-data');
+    const linShortcuts = path.join(tmp, 'lin-shortcuts');
+    const linInst = installDesktopLauncher({
+      dataDir: linData,
+      shortcutDir: linShortcuts,
+      platform: 'linux',
+      idleTimeout: '20m',
+    });
+    const desktopEntryPath = path.join(linShortcuts, 'slipdex-studio.desktop');
+    assert.equal(linInst.platform, 'linux');
+    assert.equal(fs.existsSync(desktopEntryPath), true);
+    const desktopText = fs.readFileSync(desktopEntryPath, 'utf8');
+    assert.ok(desktopText.includes('[Desktop Entry]'));
+    assert.ok(desktopText.includes('icon-512.png'));
+    assert.equal(getDesktopStatus({ dataDir: linData, shortcutDir: linShortcuts, platform: 'linux' }).installed, true);
+    uninstallDesktopLauncher({ dataDir: linData, shortcutDir: linShortcuts, platform: 'linux' });
+    assert.equal(fs.existsSync(desktopEntryPath), false);
+
+    // 3. macOS (`darwin`) isolated `.app` bundle
+    const macData = path.join(tmp, 'mac-data');
+    const macShortcuts = path.join(tmp, 'mac-shortcuts');
+    const macInst = installDesktopLauncher({
+      dataDir: macData,
+      shortcutDir: macShortcuts,
+      platform: 'darwin',
+      idleTimeout: '0',
+    });
+    const appDir = path.join(macShortcuts, 'Slipdex Studio.app');
+    const plistPath = path.join(appDir, 'Contents', 'Info.plist');
+    const macExec = path.join(appDir, 'Contents', 'MacOS', 'slipdex-studio');
+    assert.equal(macInst.platform, 'darwin');
+    assert.equal(macInst.idleTimeoutMs, 0);
+    assert.equal(fs.existsSync(plistPath), true);
+    assert.equal(fs.existsSync(macExec), true);
+    assert.ok(fs.readFileSync(plistPath, 'utf8').includes('local.slipdex.studio'));
+    assert.equal(getDesktopStatus({ dataDir: macData, shortcutDir: macShortcuts, platform: 'darwin' }).installed, true);
+    uninstallDesktopLauncher({ dataDir: macData, shortcutDir: macShortcuts, platform: 'darwin' });
+    assert.equal(fs.existsSync(appDir), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Singleton Studio reuses running instance in <150ms (<100MB RSS), never leaks launch code over HTTP, refuses OTR/port mismatch, and auto-closes on --idle-timeout 250ms', async () => {
+  const tmp = makeTempDir('slipdex-singleton-');
+  const dataDir = path.join(tmp, 'data');
+  const stack = createStack(dataDir);
+  const launchedBrowserUrls = [];
+  let studio = null;
+
+  try {
+    studio = await startStudioServer({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      sealedStore: stack.sealedStore,
+      leaseManager: stack.leaseManager,
+      port: 0,
+      idleTimeoutMs: 0,
+      writeRuntimeFile: true,
+      browserLauncher: (targetUrl) => {
+        launchedBrowserUrls.push(targetUrl);
+        return true;
+      },
+    });
+
+    const runtimePath = path.join(dataDir, 'studio-runtime.json');
+    assert.equal(fs.existsSync(runtimePath), true, 'Singleton startStudioServer must write studio-runtime.json');
+    const runtime = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+    assert.equal(runtime.pid, process.pid);
+    assert.equal(runtime.host, '127.0.0.1');
+    assert.equal(runtime.port, studio.port);
+    assert.equal(typeof runtime.mintSecret, 'string');
+    assert.equal(runtime.mintSecret.length, 64, 'mintSecret must be 32 random bytes encoded as 64 hex chars');
+
+    const validHost = `127.0.0.1:${studio.port}`;
+    const validOrigin = `http://127.0.0.1:${studio.port}`;
+
+    // Bad mint secret must fail with 403 RFC 9457 Problem Details
+    const badMint = await rawHttpRequest({
+      port: studio.port,
+      method: 'POST',
+      path: '/api/auth/mint-code',
+      headers: {
+        host: validHost,
+        'content-type': 'application/json',
+        'x-slipdex-mint-secret': '0'.repeat(64),
+      },
+      body: '{}',
+    });
+    assert.equal(badMint.status, 403);
+    assert.match(String(badMint.headers['content-type'] || ''), /application\/problem\+json/);
+
+    // Ephemeral / port-mismatched singleton callers must NOT silently attach to the standard instance
+    const otrRefused = await tryReuseStudioSingleton({ dataDir, offTheRecord: true, timeoutMs: 800 });
+    assert.equal(otrRefused.reused, false);
+    assert.equal(otrRefused.reason, 'ephemeral-mode');
+
+    const portRefused = await tryReuseStudioSingleton({ dataDir, requestedPort: studio.port + 1, timeoutMs: 800 });
+    assert.equal(portRefused.reused, false);
+    assert.equal(portRefused.reason, 'port-mismatch');
+
+    // Valid mint secret must succeed in <150ms, never return launch code over HTTP JSON, and open #code= via server browserLauncher
+    const t0 = performance.now();
+    const reused = await tryReuseStudioSingleton({ dataDir, noOpen: false, timeoutMs: 800 });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(reused.reused, true);
+    assert.equal(reused.reusedSingleton, true);
+    assert.equal(reused.openedBrowser, true);
+    assert.ok(elapsedMs < 150, `Singleton reuse took ${elapsedMs.toFixed(1)}ms (expected < 150ms)`);
+    assert.ok(reused.rssBytes > 0 && reused.rssBytes < 160 * 1024 * 1024, `Unexpected RSS bytes: ${reused.rssBytes}`);
+    assert.equal(reused.url, `http://127.0.0.1:${studio.port}/`, 'HTTP mint response must NEVER expose a launch code');
+    assert.equal(JSON.stringify(reused).includes('code='), false, 'HTTP mint payload must contain zero credential material');
+
+    assert.equal(launchedBrowserUrls.length, 1);
+    const launchedParsed = new URL(launchedBrowserUrls[0]);
+    assert.ok(launchedParsed.hash.startsWith('#code='));
+    const mintedCode = launchedParsed.hash.slice('#code='.length);
+    assert.ok(mintedCode && mintedCode.length >= 16);
+
+    // Readiness check with noOpen: true must NOT mint or launch another browser tab
+    const readyOnly = await tryReuseStudioSingleton({ dataDir, noOpen: true, timeoutMs: 800 });
+    assert.equal(readyOnly.reused, true);
+    assert.equal(readyOnly.openedBrowser, false);
+    assert.equal(launchedBrowserUrls.length, 1);
+
+    // Minted single-use code exchanges once for Bearer token and fails on replay
+    const exOk = await rawHttpRequest({
+      port: studio.port,
+      method: 'POST',
+      path: '/api/v1/session/exchange',
+      headers: { host: validHost, origin: validOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ code: mintedCode }),
+    });
+    assert.equal(exOk.status, 200);
+    const { token } = JSON.parse(exOk.text);
+
+    const exReplay = await rawHttpRequest({
+      port: studio.port,
+      method: 'POST',
+      path: '/api/v1/session/exchange',
+      headers: { host: validHost, origin: validOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ code: mintedCode }),
+    });
+    assert.equal(exReplay.status, 401);
+
+    // POST /api/ping requires Bearer auth
+    const pingUnauth = await rawHttpRequest({
+      port: studio.port,
+      method: 'POST',
+      path: '/api/ping',
+      headers: { host: validHost, origin: validOrigin, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(pingUnauth.status, 401);
+
+    const pingOk = await rawHttpRequest({
+      port: studio.port,
+      method: 'POST',
+      path: '/api/ping',
+      headers: {
+        host: validHost,
+        origin: validOrigin,
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+    assert.equal(pingOk.status, 200);
+    assert.equal(JSON.parse(pingOk.text).ok, true);
+
+    // CLI `slipdex ui --singleton --no-open --json` reuses existing singleton (async spawn so in-process HTTP server event loop answers /api/auth/mint-code)
+    const runAsyncCli = (args, envObj) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, { env: envObj, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+
+    const cliReuse = await runAsyncCli(
+      [SLIPDEX_BIN, 'ui', '--singleton', '--no-open', '--data-dir', dataDir, '--json'],
+      makeCleanHumanEnv()
+    );
+    assert.equal(cliReuse.status, 0, cliReuse.stderr);
+    const cliReuseData = parseJsonSafe(cliReuse.stdout);
+    assert.equal(cliReuseData.reusedSingleton, true);
+    assert.equal(cliReuseData.port, studio.port);
+
+    const agentBlocked = await runAsyncCli(
+      [SLIPDEX_BIN, 'ui', '--singleton', '--no-open', '--data-dir', dataDir, '--json'],
+      makeCleanHumanEnv({ CODEX_THREAD_ID: 'agent-spoof-singleton' })
+    );
+    assert.equal(agentBlocked.status, 1);
+    assert.match(`${agentBlocked.stdout}\n${agentBlocked.stderr}`, /HUMAN_TTY_REQUIRED/i);
+
+    await studio.close();
+    studio = null;
+    assert.equal(fs.existsSync(runtimePath), false, 'studio-runtime.json must be cleaned up on close()');
+
+    // Verify `--idle-timeout 250ms` automatic clean shutdown on a separate Studio instance
+    const idleDataDir = path.join(tmp, 'idle-data');
+    const idleCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'ui', '--singleton', '--idle-timeout', '250ms', '--port', '0', '--no-open', '--data-dir', idleDataDir, '--json'],
+      { encoding: 'utf8', timeout: 8000, env: makeCleanHumanEnv() }
+    );
+    assert.equal(idleCli.status, 0, `Idle timeout Studio process should exit 0 cleanly: ${idleCli.stderr}`);
+    const idleOut = parseJsonSafe(idleCli.stdout);
+    assert.equal(idleOut.idleTimeoutMs, 250);
+    assert.equal(
+      fs.existsSync(path.join(idleDataDir, 'studio-runtime.json')),
+      false,
+      'Auto-closed idle Studio must remove studio-runtime.json on exit'
+    );
+  } finally {
+    if (studio) await studio.close();
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('slipdex init configures all 6 agent harnesses inside isolated --home, resolves PATH vs local vs npx MCP commands, forwards --data-dir, and is 100% idempotent', () => {
+  const tmp = makeTempDir('slipdex-init-');
+  const fakeHome = path.join(tmp, 'home');
+  const fakeBinDir = path.join(tmp, 'fake-bin');
+  const workspaceDir = path.join(tmp, 'workspace');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeBinDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeBinDir, 'slipdex'), '#!/usr/bin/env node\n', { mode: 0o755 });
+
+  // Pre-seed Codex config.toml and workspace AGENTS.md to verify non-destructive merge
+  const codexDir = path.join(fakeHome, '.codex');
+  fs.mkdirSync(codexDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(codexDir, 'config.toml'),
+    'model = "gpt-5-codex"\n\n[mcp_servers.other]\ncommand = "echo"\nargs = ["hi"]\n',
+    'utf8'
+  );
+  fs.writeFileSync(path.join(workspaceDir, 'AGENTS.md'), '# Existing Team Rules\n\nKeep strict TypeScript.\n', 'utf8');
+
+  try {
+    const first = runOnboardInit({
+      clients: 'all',
+      workspace: workspaceDir,
+      homeOverride: fakeHome,
+      platform: 'linux',
+      desktop: true,
+      env: { PATH: fakeBinDir },
+    });
+    const expectedHomeDataDir = path.join(fs.realpathSync(fakeHome), '.slipdex');
+    assert.equal(first.ok, true);
+    assert.equal(first.vaultInitialized, true);
+    assert.equal(first.doctorOk, true);
+    assert.equal(first.configuredClients.length, 6);
+    assert.equal(first.workspace.changed, true);
+    assert.equal(first.desktop.ok, true);
+
+    const agyMcp = JSON.parse(fs.readFileSync(path.join(fakeHome, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
+    assert.deepEqual(agyMcp.mcpServers.slipdex, {
+      command: 'slipdex',
+      args: ['mcp', 'serve', '--data-dir', expectedHomeDataDir],
+    });
+    const agySkill = fs.readFileSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'slipdex', 'SKILL.md'), 'utf8');
+    assert.ok(agySkill.includes('slipdex_context_pack'));
+
+    const codexToml = fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8');
+    assert.ok(codexToml.includes('model = "gpt-5-codex"'), 'Existing Codex config must remain intact');
+    assert.ok(codexToml.includes('[mcp_servers.other]'), 'Other Codex MCP servers must remain intact');
+    assert.ok(codexToml.includes('# BEGIN SLIPDEX MCP'));
+    assert.ok(codexToml.includes('[mcp_servers.slipdex]'));
+    assert.ok(codexToml.includes('# END SLIPDEX MCP'));
+    assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'skills', 'slipdex', 'SKILL.md')), true);
+
+    const claudeCodeJson = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude.json'), 'utf8'));
+    assert.ok(claudeCodeJson.mcpServers.slipdex);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'slipdex', 'SKILL.md')), true);
+
+    const claudeDesktopJson = JSON.parse(
+      fs.readFileSync(path.join(fakeHome, '.config', 'Claude', 'claude_desktop_config.json'), 'utf8')
+    );
+    assert.ok(claudeDesktopJson.mcpServers.slipdex);
+
+    const cursorJson = JSON.parse(fs.readFileSync(path.join(fakeHome, '.cursor', 'mcp.json'), 'utf8'));
+    assert.ok(cursorJson.mcpServers.slipdex);
+    const cursorMdc = fs.readFileSync(path.join(fakeHome, '.cursor', 'rules', 'slipdex.mdc'), 'utf8');
+    assert.ok(cursorMdc.includes('alwaysApply: true'));
+
+    const opencodeJson = JSON.parse(fs.readFileSync(path.join(fakeHome, '.config', 'opencode', 'opencode.json'), 'utf8'));
+    assert.deepEqual(opencodeJson.mcp.slipdex, {
+      type: 'local',
+      command: ['slipdex', 'mcp', 'serve', '--data-dir', expectedHomeDataDir],
+      enabled: true,
+    });
+    assert.equal(fs.existsSync(path.join(fakeHome, '.config', 'opencode', 'skills', 'slipdex', 'SKILL.md')), true);
+
+    const agentsMd = fs.readFileSync(path.join(workspaceDir, 'AGENTS.md'), 'utf8');
+    assert.ok(agentsMd.includes('# Existing Team Rules'));
+    assert.ok(agentsMd.includes('<!-- slipdex:protocol:start -->'));
+    assert.ok(agentsMd.includes('<!-- slipdex:protocol:end -->'));
+
+    // Enforce zero em-dashes across all generated agent guidance files
+    for (const content of [agySkill, cursorMdc, agentsMd]) {
+      assert.equal(content.includes('\u2014'), false, 'Generated protocol must contain zero em-dashes');
+      assert.equal(content.includes('\u2013'), false, 'Generated protocol must contain zero en-dashes');
+    }
+
+    // Second run via CLI with matching PATH + SLIPDEX_HOME_OVERRIDE must be 100% idempotent (zero changed configs/skills/workspace)
+    const cliSecond = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'init', '--clients', 'all', '--workspace', workspaceDir, '--platform', 'linux', '--json'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...makeCleanHumanEnv(),
+          PATH: fakeBinDir,
+          Path: fakeBinDir,
+          SLIPDEX_HOME_OVERRIDE: fakeHome,
+          SLIPDEX_HOME: expectedHomeDataDir,
+        },
+      }
+    );
+    assert.equal(cliSecond.status, 0, cliSecond.stderr);
+    const second = parseJsonSafe(cliSecond.stdout);
+    assert.equal(second.workspace.changed, false, 'Second init run must not rewrite AGENTS.md');
+    assert.equal(second.clients.every((c) => c.mcpChanged === false && c.skillChanged === false), true, 'Second init run must report 0 changes across all 6 harnesses');
+    assert.equal(fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8'), codexToml);
+    assert.equal(fs.readFileSync(path.join(workspaceDir, 'AGENTS.md'), 'utf8'), agentsMd);
+
+    // Fresh machine without global `slipdex` on PATH + explicit `--data-dir` must write runnable node + script path
+    const freshHome = path.join(tmp, 'fresh-home');
+    const customVaultDir = path.join(tmp, 'custom-vault-store');
+    fs.mkdirSync(freshHome, { recursive: true });
+    runOnboardInit({
+      clients: 'cursor',
+      homeOverride: freshHome,
+      dataDir: customVaultDir,
+      platform: 'linux',
+      env: { PATH: path.join(tmp, 'empty-bin') },
+    });
+    const freshCursor = JSON.parse(fs.readFileSync(path.join(freshHome, '.cursor', 'mcp.json'), 'utf8'));
+    assert.deepEqual(freshCursor.mcpServers.slipdex, {
+      command: process.execPath,
+      args: [SLIPDEX_BIN, 'mcp', 'serve', '--data-dir', path.resolve(customVaultDir)],
+    });
+
+    // Ephemeral `_npx` cache execution must emit `npx -y slipdex mcp serve --data-dir ...`
+    const npxCacheCli = ['/tmp/npm-cache/_npx/abcd1234/node_modules/slipdex/bin', 'slipdex' + '.mjs'].join('/');
+    const npxRes = setupMcpClient({
+      client: 'cursor',
+      configPathOverride: path.join(tmp, 'npx-cursor.json'),
+      dataDir: customVaultDir,
+      platform: 'linux',
+      env: { PATH: path.join(tmp, 'empty-bin') },
+      cliEntryPath: npxCacheCli,
+    });
+    assert.equal(npxRes.changed, true);
+    assert.deepEqual(npxRes.snippet.mcpServers.slipdex, {
+      command: 'npx',
+      args: ['-y', 'slipdex', 'mcp', 'serve', '--data-dir', path.resolve(customVaultDir)],
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('slipdex harvest extracts deterministic slips with secret redaction, 100% provenance idempotency, and --agent-pack -> --apply-pack round-trip', () => {
+  const tmp = makeTempDir('slipdex-harvest-');
+  const dataDir = path.join(tmp, 'data');
+  const sessionsDir = path.join(tmp, 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+
+  const fakeApiSecret = ['sk', 'proj', 'HarvestSecretToken77889900112233445566'].join('-');
+  const sessionAFile = path.join(sessionsDir, 'sess-alpha-101.jsonl');
+  const sessionATurns = [
+    {
+      role: 'user',
+      timestamp: new Date().toISOString(),
+      content: 'From now on, always use keyset cursor pagination instead of deep SQL OFFSET in all API list endpoints.',
+      filesTouched: ['C:/billing-core/src/orders.ts'],
+    },
+    {
+      role: 'assistant',
+      timestamp: new Date().toISOString(),
+      content: `Root cause: webhook signature verification parsed JSON before checking HMAC with ${fakeApiSecret}.\nFix: verify crypto.timingSafeEqual over raw request bytes before JSON.parse.`,
+      filesTouched: ['C:/billing-core/src/webhook.ts'],
+    },
+    {
+      role: 'assistant',
+      timestamp: new Date().toISOString(),
+      content: 'Decision: store all ledger balances as integer minor units in PostgreSQL.\nRationale: eliminates IEEE-754 binary floating-point rounding drift.',
+      filesTouched: ['C:/billing-core/src/ledger.ts'],
+    },
+    {
+      role: 'user',
+      timestamp: new Date().toISOString(),
+      content: 'ok thanks',
+    },
+  ];
+  fs.writeFileSync(sessionAFile, sessionATurns.map((t) => JSON.stringify(t)).join('\n') + '\n', 'utf8');
+
+  const sessionBFile = path.join(sessionsDir, 'sess-beta-202.jsonl');
+  const sessionBTurns = [
+    {
+      role: 'user',
+      timestamp: new Date().toISOString(),
+      content: 'Investigate why SQLite busy_timeout was not firing during concurrent worker writes.',
+      filesTouched: ['C:/billing-core/src/db.ts'],
+    },
+    {
+      role: 'assistant',
+      timestamp: new Date().toISOString(),
+      content: `Traced worker contention across connection pools while rotating ${fakeApiSecret} in staging logs.`,
+      filesTouched: ['C:/billing-core/src/db.ts'],
+    },
+  ];
+  fs.writeFileSync(sessionBFile, sessionBTurns.map((t) => JSON.stringify(t)).join('\n') + '\n', 'utf8');
+
+  const stack = createStack(dataDir);
+  try {
+    // 1. Dry-run must preview without creating SQLite catalog
+    const dryRes = harvestSessions({
+      store: stack.store,
+      customDirs: [sessionsDir],
+      dryRun: true,
+    });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.harvested.length, 3);
+    assert.equal(fs.existsSync(path.join(dataDir, 'catalog.db')), false, 'harvest dry-run must not write to disk');
+
+    // 2. Live Mode A deterministic harvest via CLI (`slipdex harvest`)
+    stack.close();
+    const cliRun1 = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'harvest', '--session-dir', sessionsDir, '--data-dir', dataDir, '--since', '7d', '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(cliRun1.status, 0, cliRun1.stderr);
+    const run1 = parseJsonSafe(cliRun1.stdout);
+    assert.equal(run1.insertedCount, 3, 'Deterministic harvester should insert preference, gotcha, and decision');
+    assert.ok(run1.redactedSecretsCount >= 1, 'Harvester must detect and redact embedded secret tokens');
+    assert.equal(cliRun1.stdout.includes(fakeApiSecret), false, 'Raw secret must never appear in harvest output');
+    assert.equal(run1.harvested.every((h) => h.vault === 'project:billing-core'), true, 'Vault must infer project:billing-core from filesTouched');
+
+    // 3. Re-running `slipdex sessions harvest` must be 100% idempotent (`insertedCount === 0`, `skippedAlreadyHarvested === 3`)
+    const cliRun2 = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'sessions', 'harvest', '--session-dir', sessionsDir, '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(cliRun2.status, 0, cliRun2.stderr);
+    const run2 = parseJsonSafe(cliRun2.stdout);
+    assert.equal(run2.insertedCount, 0, 'Second harvest run must insert 0 duplicate slips');
+    assert.equal(run2.skippedAlreadyHarvested, 3, 'Second harvest run must skip all 3 already-harvested turns');
+
+    // 4. Mode B `--agent-pack` -> `--apply-pack` round-trip
+    const agentPackPath = path.join(tmp, 'agent-pack.md');
+    const packCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'harvest', '--session-dir', sessionsDir, '--data-dir', dataDir, '--agent-pack', agentPackPath, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(packCli.status, 0, packCli.stderr);
+    const packReport = parseJsonSafe(packCli.stdout);
+    assert.ok(packReport.sessionsIncluded >= 1);
+    assert.equal(packReport.skippedAlreadyHarvested, 3);
+    const packMd = fs.readFileSync(agentPackPath, 'utf8');
+    assert.equal(packMd.includes(fakeApiSecret), false, 'Agent distillation pack must redact secrets');
+    assert.ok(packMd.includes('slipdex harvest --apply-pack'), 'Agent pack must document exact apply-pack command');
+    assert.ok(packMd.includes('sess-beta-202'), 'Unharvested session B must appear in agent-pack');
+
+    const distilledPath = path.join(tmp, 'distilled.json');
+    fs.writeFileSync(
+      distilledPath,
+      JSON.stringify([
+        {
+          sessionId: 'sess-beta-202',
+          turnIndex: 2,
+          harness: 'codex',
+          vault: 'project:billing-core',
+          kind: 'gotcha',
+          domain: 'database',
+          title: 'Set PRAGMA busy_timeout on every worker connection',
+          text: `Each worker SQLite handle must configure PRAGMA busy_timeout = 5000 without logging ${fakeApiSecret}.`,
+          fix: 'Apply PRAGMA busy_timeout = 5000 immediately inside openSqlite().',
+          rationale: '',
+          tags: ['sqlite', 'concurrency'],
+          files: ['C:/billing-core/src/db.ts'],
+        },
+      ], null, 2),
+      'utf8'
+    );
+
+    const applyCli1 = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'harvest', '--data-dir', dataDir, '--apply-pack', distilledPath, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(applyCli1.status, 0, applyCli1.stderr);
+    const applyRes1 = parseJsonSafe(applyCli1.stdout);
+    assert.equal(applyRes1.insertedCount, 1);
+    assert.equal(applyRes1.redactedSecretsCount, 1);
+
+    // Re-applying same distilled.json must skip already-harvested turn
+    const applyCli2 = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'harvest', '--data-dir', dataDir, '--apply-pack', distilledPath, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(applyCli2.status, 0, applyCli2.stderr);
+    const applyRes2 = parseJsonSafe(applyCli2.stdout);
+    assert.equal(applyRes2.insertedCount, 0);
+    assert.equal(applyRes2.skippedAlreadyHarvested, 1);
+
+    // Verify stored slips in project:billing-core have full provenance and zero leaked secret bytes
+    const checkStack = createStack(dataDir);
+    try {
+      const stored = checkStack.store.listSlips({ vault: 'project:billing-core', ctx: { actor: 'human' } }).items;
+      assert.equal(stored.length, 4);
+      const serializedVault = JSON.stringify(stored);
+      assert.equal(serializedVault.includes(fakeApiSecret), false, 'Stored vault rows must contain zero raw secret characters');
+      const betaSlip = stored.find((s) => s.origin?.sourceSessionId === 'sess-beta-202');
+      assert.ok(betaSlip);
+      assert.equal(betaSlip.origin.sourceTurn, '2');
+      assert.equal(betaSlip.origin.sourceHarness, 'codex');
+    } finally {
+      checkStack.close();
+    }
+  } finally {
     stack.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }

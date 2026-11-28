@@ -1,6 +1,6 @@
 {
   "name": "slipdex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "domain": "ai-agent",
   "summary": "Zero-dependency multi-vault SQLite WAL + FTS5 agent memory, revision lineage, out-of-band session leases, cross-harness interop, turn fork capsules, and 127.0.0.1 visual studio.",
   "requirements": [

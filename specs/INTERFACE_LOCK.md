@@ -1,10 +1,10 @@
-# Slipdex v0.1.0 Exact Module Interface Lock (`src/*.mjs`)
+# Slipdex v0.2.0 Exact Module Interface Lock (`src/*.mjs`)
 
 Every parallel swarm worker MUST export these exact named functions and object shapes so `bin/slipdex.mjs`, `src/server.mjs`, `src/mcp.mjs`, and `tests/slipdex.test.mjs` integrate on the first pass with zero signature drift.
 
 ---
 
-## 0. `src/contracts.mjs` (Already Written — Read-Only Shared Foundation)
+## 0. `src/contracts.mjs` (Already Written - Read-Only Shared Foundation)
 - Constants: `VERSION`, `STORE_FORMAT`, `DEFAULT_UI_PORT`, `VALID_KINDS`, `VALID_STATES`, `VALID_VAULT_MODES`, `VALID_ENCRYPTION_TIERS`, `VALID_EDGE_KINDS`, `VALID_PROFILE_FIELDS`, `VALID_ADAPTERS`, `FORBIDDEN_PASSWORD_FLAGS`, `HOBBY_FILTER_TOKENS`, `SECRET_PATTERNS`
 - Class: `SlipdexError(code, message, { status, exitCode, detail, errors, hint })` -> `.toProblemDetails(instance, traceId)`
 - Helpers:
@@ -138,13 +138,16 @@ Every parallel swarm worker MUST export these exact named functions and object s
 ### `src/sessions.mjs`
 - `discoverSessions({ customDirs = [], harnessFilter?, limit = 40, store? } = {}) -> SessionSummary[]`
   - Scans read-only across Antigravity (`~/.gemini/antigravity/brain/<uuid>/.system_generated/logs/transcript.jsonl`), Codex (`~/.codex/sessions`), Claude Code (`~/.claude/projects`), OpenCode (`~/.local/share/opencode` & `~/.config/opencode`), plus `customDirs`.
+- `listSessionCandidates({ customDirs = [], harnessFilter?, includeHostDirs = true } = {}) -> Array<{ file: string, harness: string, mtimeMs: number }>`
+- `loadSessionForHarvest(filePath, hint) -> LoadedSession`
 - `readSessionTimeline(sessionRef, { customDirs = [], store? } = {}) -> { sessionId, harness, title, startedAt, updatedAt, turnCount, turns: Array<{ turnIndex: number, role: string, timestamp: string | null, summary: string, textPreview: string, filesTouched: string[], linkedSlips: Array<{ id: number, vault: string, title: string }> }> }`
 - `distillTurnToSlip({ store, sessionRef, turnIndex, vault = 'engineering', kind = 'decision', domain = 'general', customTitle?, customText?, fix?, rationale?, tags = [], customDirs = [] }) -> { slip, origin }`
 - `compileForkCapsule({ store, sessionRef, upToTurn, branchGoal = '', vault = 'engineering', budget = 1000, outPath?, customDirs = [], spawnAntigravity = false, env = process.env }) -> Promise<{ sessionId, harness, upToTurn, outPath: string | null, markdown: string, starterPrompt: string, spawnedConversationId: string | null }>`
 
 ### `src/mcp.mjs`
 - `runMcpStdioServer({ store, profileStore, leaseManager, customSessionDirs = [] }) -> Promise<void>` (JSON-RPC 2.0 over `stdin`/`stdout`, 6 tools: `slipdex_recall`, `slipdex_context_pack`, `slipdex_remember`, `slipdex_propose_edit`, `slipdex_session_fork`, `slipdex_vault_status`; zero non-JSON writes to `stdout`!).
-- `setupMcpClient({ client, dryRun = false, configPathOverride? }) -> { client, configPath, backupPath: string | null, dryRun, snippet: object }`
+- `resolveMcpClientConfigPath(client, { homeDir?, env?, platform? } = {}) -> string`
+- `setupMcpClient({ client, dryRun = false, configPathOverride?, homeDir?, env?, platform?, serverCommand? }) -> { client, normalizedClient, configPath, backupPath: string | null, changed: boolean, dryRun, snippet: object }`
 
 ---
 
@@ -154,8 +157,44 @@ Every parallel swarm worker MUST export these exact named functions and object s
 - `seedDemoWorkspace(targetDataDir) -> { dataDir, sessionsDir, counts: { slips: number, proposals: number, edges: number, sessions: number } }`
 
 ### `src/server.mjs`
-- `startStudioServer({ store, profileStore, sealedStore, leaseManager, port = 4377, demo = false, customSessionDirs = [], writeSessionTokenPath = null }) -> Promise<{ server, host: '127.0.0.1', port: number, launchUrl: string, bootstrapCode: string, close: () => Promise<void> }>`
+- `STUDIO_RUNTIME_FILENAME` (`'studio-runtime.json'`)
+- `tryReuseStudioSingleton({ dataDir?, dbPath?, env = process.env, timeoutMs = 800 } = {}) -> Promise<{ reused: boolean, reusedSingleton?: boolean, host?: '127.0.0.1', port?: number, url?: string, launchUrl?: string, pid?: number, rssBytes?: number, reason?: string }>`
+- `startStudioServer({ store, profileStore, sealedStore, leaseManager, port = 4377, demo = false, customSessionDirs = [], writeSessionTokenPath = null, idleTimeoutMs = 0, writeRuntimeFile = true, onIdleShutdown = null }) -> Promise<{ server, host: '127.0.0.1', port: number, launchUrl: string, bootstrapCode: string, runtimePath: string | null, idleTimeoutMs: number, close: () => Promise<void>, closed: Promise<void> }>`
+  - Writes `<dataDir>/studio-runtime.json` (`0o600`, atomic temp+rename) and cleans it up on `close()`.
+  - Exposes `POST /api/auth/mint-code` (`x-slipdex-mint-secret` verified with `crypto.timingSafeEqual`) and `POST /api/ping` (Bearer-authenticated active-tab heartbeat).
 - `exportStaticStudio({ outDir, sourceDataDir? }) -> Promise<{ outDir: string, filesWritten: string[] }>`
 
+---
+
+## 5. v0.2.0 Core Systems Modules: `src/desktop.mjs`, `src/onboard.mjs`, `src/harvest.mjs`
+
+### `src/desktop.mjs`
+- `renderIconSvg() -> string`
+- `renderIconPng(size = 512) -> Buffer` (pure-Node anti-aliased SDF rasterizer + CRC32/`zlib.deflateSync` PNG encoder)
+- `renderIconIco(sizes = [16, 32, 48, 256]) -> Buffer` (Windows `ICONDIR`/`ICONDIRENTRY` container with magic `00 00 01 00` and embedded PNG frames)
+- `writeBrandAssets(assetsDir?) -> { assetsDir, svgPath, pngPath, icoPath }`
+- `parseIdleTimeoutMs(raw, defaultMs = 1800000) -> number`
+- `formatIdleTimeoutArg(ms) -> string`
+- `installDesktopLauncher({ dataDir?, dbPath?, shortcutDir?, platform?, idleTimeout = '30m', port?, homeOverride?, dryRun = false, env = process.env }) -> DesktopInstallReport`
+- `uninstallDesktopLauncher({ dataDir?, dbPath?, shortcutDir?, platform?, homeOverride?, env = process.env }) -> DesktopUninstallReport`
+- `getDesktopStatus({ dataDir?, dbPath?, shortcutDir?, platform?, homeOverride?, env = process.env }) -> DesktopStatusReport`
+- `openDesktopStudio({ dataDir?, dbPath?, port?, idleTimeout = '30m', noOpen = false, env = process.env }) -> Promise<DesktopOpenReport>`
+
+### `src/onboard.mjs`
+- `ONBOARD_CLIENTS`: `['antigravity', 'codex', 'claude-code', 'claude-desktop', 'cursor', 'opencode']`
+- `PROTOCOL_START_MARKER` / `PROTOCOL_END_MARKER`
+- `renderSlipdexSkillMarkdown() -> string`
+- `renderCursorRuleMdc() -> string`
+- `renderAgentsProtocolBlock() -> string`
+- `detectInstalledClients({ homeDir?, env?, platform? } = {}) -> string[]`
+- `injectWorkspaceAgentsProtocol(workspaceDir, { dryRun = false } = {}) -> { workspaceDir, agentsPath, changed, dryRun }`
+- `runOnboardInit({ clients?, workspace?, desktop = false, idleTimeout = '30m', port?, shortcutDir?, platform?, homeOverride?, dataDir?, dbPath?, dryRun = false, env = process.env } = {}) -> OnboardReport`
+
+### `src/harvest.mjs`
+- `inferHarvestVault({ explicitVault?, explicitProject?, filesTouched = [] } = {}) -> string`
+- `harvestSessions({ store, since?, limit = 30, harness = 'all', project?, vault?, customDirs = [], includeHostDirs?, dryRun = false, ctx? }) -> HarvestReport`
+- `buildHarvestAgentPack({ store, outPath, since?, limit = 30, harness = 'all', project?, vault?, customDirs = [], includeHostDirs?, tokenBudget = 6000, ctx? }) -> AgentPackReport`
+- `applyHarvestAgentPack({ store, inPath?, rawJson?, defaultVault?, defaultProject?, dryRun = false, ctx? }) -> ApplyPackReport`
+
 ### `bin/slipdex.mjs` & `bin/brain-shim.mjs`
-- Full CLI implementing all subcommands + strict unknown-flag rejection (`exit 2`) + `--password`/`--passphrase` hard ban (`exit 2`) + `--stdin` / `--input-json` + legacy `brain` compatibility shim.
+- Full CLI implementing all subcommands (`init`, `harvest`, `desktop`, `ui --singleton --idle-timeout`, plus all v0.1.0 subcommands) + strict unknown-flag rejection (`exit 2`) + `--password`/`--passphrase` hard ban (`exit 2`) + `--stdin` / `--input-json` + legacy `brain` compatibility shim.

@@ -20,6 +20,7 @@ import {
   normalizeFiles,
   normalizeTags,
   normalizeVaultName,
+  resolveDataPaths,
 } from './contracts.mjs';
 import { createSlipdexStore } from './store.mjs';
 import { createProfileStore } from './profile.mjs';
@@ -39,6 +40,150 @@ const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(MODULE_DIR, '..', 'public');
 const MAX_JSON_BODY_BYTES = 262_144;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+export const STUDIO_RUNTIME_FILENAME = 'studio-runtime.json';
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function postMintCodeLoopback({ port, mintSecret, noOpen = false, timeoutMs = 800 }) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ noOpen: Boolean(noOpen) });
+    const hostHeader = `127.0.0.1:${port}`;
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/api/auth/mint-code',
+        headers: {
+          Host: hostHeader,
+          Origin: `http://${hostHeader}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(body)),
+          'x-slipdex-mint-secret': mintSecret,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(Buffer.from(c)));
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            finish(parsed && parsed.ok && typeof parsed.url === 'string' ? parsed : null);
+          } catch {
+            finish(null);
+          }
+        });
+      }
+    );
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish(null);
+    }, timeoutMs);
+    timer.unref();
+
+    req.on('error', () => {
+      clearTimeout(timer);
+      finish(null);
+    });
+    req.on('close', () => {
+      clearTimeout(timer);
+    });
+    req.end(body);
+  });
+}
+
+/**
+ * Attempt to reuse a live singleton Studio process via `<dataDir>/studio-runtime.json` within `timeoutMs` (`800ms`).
+ */
+export async function tryReuseStudioSingleton({
+  dataDir,
+  dbPath,
+  env = process.env,
+  noOpen = false,
+  requestedPort,
+  offTheRecord = false,
+  demo = false,
+  timeoutMs = 800,
+} = {}) {
+  if (offTheRecord || demo) {
+    return { reused: false, reason: 'ephemeral-mode' };
+  }
+  const { dataRoot } = resolveDataPaths({ dataDir, dbPath, env });
+  const runtimePath = path.join(dataRoot, STUDIO_RUNTIME_FILENAME);
+  let raw;
+  try {
+    raw = await fs.readFile(runtimePath, 'utf8');
+  } catch {
+    return { reused: false, reason: 'missing-runtime' };
+  }
+
+  let runtime;
+  try {
+    runtime = JSON.parse(raw);
+  } catch {
+    return { reused: false, reason: 'invalid-runtime-json' };
+  }
+
+  if (runtime?.offTheRecord || runtime?.demo) {
+    return { reused: false, reason: 'runtime-ephemeral' };
+  }
+
+  const pid = Number(runtime?.pid);
+  const port = Number(runtime?.port);
+  const mintSecret = typeof runtime?.mintSecret === 'string' ? runtime.mintSecret : '';
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port) || port < 1 || port > 65535 || mintSecret.length < 32) {
+    return { reused: false, reason: 'invalid-runtime-fields' };
+  }
+
+  if (requestedPort !== undefined) {
+    const targetPort = Number(requestedPort);
+    if (Number.isInteger(targetPort) && targetPort > 0 && targetPort !== port) {
+      return { reused: false, reason: 'port-mismatch' };
+    }
+  }
+
+  if (!isPidAlive(pid)) {
+    await fs.unlink(runtimePath).catch(() => null);
+    return { reused: false, reason: 'dead-pid' };
+  }
+
+  const minted = await postMintCodeLoopback({ port, mintSecret, noOpen, timeoutMs });
+  if (!minted) {
+    return { reused: false, reason: 'mint-failed' };
+  }
+
+  return {
+    reused: true,
+    reusedSingleton: true,
+    openedBrowser: Boolean(minted.openedBrowser),
+    host: '127.0.0.1',
+    port,
+    url: minted.url,
+    launchUrl: minted.url,
+    pid: minted.pid ?? pid,
+    rssBytes: minted.rssBytes ?? 0,
+  };
+}
 
 const CSP_HEADER = [
   "default-src 'self'",
@@ -476,6 +621,10 @@ export async function startStudioServer({
   offTheRecord: launchOffTheRecord = false,
   customSessionDirs = [],
   writeSessionTokenPath = null,
+  idleTimeoutMs = 0,
+  writeRuntimeFile = false,
+  browserLauncher = openBrowserSafe,
+  onIdleShutdown = null,
 } = {}) {
   if (!store || !profileStore || !sealedStore || !leaseManager) {
     throw new SlipdexError('SERVER_INIT_INVALID', 'startStudioServer requires store, profileStore, sealedStore, and leaseManager', {
@@ -504,8 +653,36 @@ export async function startStudioServer({
   const demoFallbackScriptBuf = Buffer.from('window.__SLIPDEX_STATIC_DATA__ = null;\n', 'utf8');
 
   const bootstrapCode = crypto.randomBytes(24).toString('base64url');
-  let bootstrapConsumed = false;
+  const mintSecret = crypto.randomBytes(32).toString('hex');
+  const pendingLaunchCodes = new Map([[bootstrapCode, Date.now() + 15 * 60 * 1000]]);
   const activeTokens = new Map();
+  const effectiveIdleTimeoutMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
+    ? Math.trunc(Number(idleTimeoutMs))
+    : 0;
+
+  let idleTimer = null;
+  let resolveClosed = null;
+  const closedPromise = new Promise((resolve) => {
+    resolveClosed = resolve;
+  });
+
+  function consumeOneTimeCode(candidateCode) {
+    if (typeof candidateCode !== 'string' || !candidateCode) return false;
+    const now = Date.now();
+    let matchedKey = null;
+    for (const [codeKey, exp] of pendingLaunchCodes.entries()) {
+      if (now > exp) {
+        pendingLaunchCodes.delete(codeKey);
+        continue;
+      }
+      if (safeTokenEquals(candidateCode, codeKey)) {
+        matchedKey = codeKey;
+      }
+    }
+    if (!matchedKey) return false;
+    pendingLaunchCodes.delete(matchedKey);
+    return true;
+  }
 
   let explicitQaToken = null;
   if (writeSessionTokenPath) {
@@ -522,6 +699,21 @@ export async function startStudioServer({
   const checkApiRate = createWindowLimiter(360);
 
   let actualPort = Number(port);
+  let closingPromise = null;
+  let runtimeFilePath = null;
+
+  function touchActivity() {
+    if (effectiveIdleTimeoutMs <= 0 || closingPromise) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      void close().then(() => {
+        if (typeof onIdleShutdown === 'function') {
+          onIdleShutdown();
+        }
+      });
+    }, effectiveIdleTimeoutMs);
+    idleTimer.unref();
+  }
 
   function isBearerAuthorized(req) {
     const authHeader = String(req.headers.authorization || '');
@@ -599,6 +791,7 @@ export async function startStudioServer({
         return;
       }
       if (pathname === '/' || pathname === '/index.html') {
+        touchActivity();
         sendBytes(res, 200, 'text/html; charset=utf-8', indexHtmlBuf);
         return;
       }
@@ -622,12 +815,24 @@ export async function startStudioServer({
       return;
     }
 
-    // Strict Origin check on ALL state-changing HTTP methods (`REQ-004` / `SEC-011`)
+    // Strict Origin check on state-changing HTTP methods (`REQ-004` / `SEC-011`)
+    const isMintCodeRoute = method === 'POST' && (pathname === '/api/auth/mint-code' || pathname === '/api/v1/auth/mint-code');
     const isMutation = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
     if (isMutation) {
       const expectedOrigin = `http://127.0.0.1:${actualPort}`;
       const originHeader = String(req.headers.origin || '');
-      if (originHeader !== expectedOrigin) {
+      if (isMintCodeRoute) {
+        if (originHeader && originHeader !== expectedOrigin) {
+          sendProblem(
+            res,
+            403,
+            'INVALID_ORIGIN',
+            `Origin header must strictly match ${expectedOrigin}`,
+            pathname
+          );
+          return;
+        }
+      } else if (originHeader !== expectedOrigin) {
         sendProblem(
           res,
           403,
@@ -645,6 +850,56 @@ export async function startStudioServer({
     }
 
     try {
+      // Singleton Studio local IPC mint-code endpoint (`x-slipdex-mint-secret` verified in constant time; never returns launch code over HTTP)
+      if (isMintCodeRoute) {
+        if (!checkExchangeRate('mint-code')) {
+          sendProblem(res, 429, 'RATE_LIMITED', 'Mint code rate limit exceeded', pathname);
+          return;
+        }
+        const mintBody = validateSchema(await readJsonBody(req, pathname), {
+          allowed: ['noOpen'],
+          rules: {
+            noOpen: (v) => (v === undefined || typeof v === 'boolean' ? null : 'noOpen must be a boolean'),
+          },
+        });
+        const candidateSecret = String(req.headers['x-slipdex-mint-secret'] || '').trim();
+        if (!safeTokenEquals(candidateSecret, mintSecret)) {
+          sendProblem(
+            res,
+            403,
+            'INVALID_MINT_SECRET',
+            'Missing or invalid x-slipdex-mint-secret header',
+            pathname
+          );
+          return;
+        }
+        touchActivity();
+        const baseUrl = `http://127.0.0.1:${actualPort}/`;
+        let openedBrowser = false;
+        if (!mintBody.noOpen) {
+          const now = Date.now();
+          for (const [k, exp] of pendingLaunchCodes.entries()) {
+            if (now > exp) pendingLaunchCodes.delete(k);
+          }
+          if (pendingLaunchCodes.size >= 64) {
+            const oldest = pendingLaunchCodes.keys().next().value;
+            if (oldest) pendingLaunchCodes.delete(oldest);
+          }
+          const mintedCode = crypto.randomBytes(24).toString('base64url');
+          pendingLaunchCodes.set(mintedCode, now + 5 * 60 * 1000);
+          openedBrowser = Boolean(browserLauncher(`${baseUrl}#code=${mintedCode}`));
+        }
+        sendJson(res, 200, {
+          ok: true,
+          reusedSingleton: true,
+          openedBrowser,
+          url: baseUrl,
+          pid: process.pid,
+          rssBytes: process.memoryUsage().rss,
+        });
+        return;
+      }
+
       // Public health check (read-only)
       if (method === 'GET' && (pathname === '/api/v1/health' || pathname === '/api/health')) {
         sendJson(res, 200, {
@@ -670,11 +925,11 @@ export async function startStudioServer({
             code: (v) => (typeof v === 'string' && v.length >= 16 && v.length <= 128 ? null : 'Invalid launch code length'),
           },
         });
-        if (bootstrapConsumed || !safeTokenEquals(body.code, bootstrapCode)) {
+        if (!consumeOneTimeCode(body.code)) {
           sendProblem(res, 401, 'INVALID_BOOTSTRAP_CODE', 'Bootstrap launch code is invalid or already consumed', pathname);
           return;
         }
-        bootstrapConsumed = true;
+        touchActivity();
         const sessionToken = crypto.randomBytes(32).toString('base64url');
         const expiresAtMs = Date.now() + SESSION_TTL_MS;
         activeTokens.set(sessionToken, expiresAtMs);
@@ -685,9 +940,28 @@ export async function startStudioServer({
         return;
       }
 
-      // Require authenticated Bearer token on every other /api/v1/* endpoint
+      // Require authenticated Bearer token on every other /api/* endpoint
       if (!isBearerAuthorized(req)) {
         sendProblem(res, 401, 'UNAUTHORIZED', 'Missing or invalid Bearer session token', pathname);
+        return;
+      }
+
+      touchActivity();
+
+      // Lightweight active-tab heartbeat (`POST /api/ping` & `/api/v1/ping`)
+      if (method === 'POST' && (pathname === '/api/ping' || pathname === '/api/v1/ping')) {
+        validateSchema(await readJsonBody(req, pathname), {
+          allowed: ['ts'],
+          rules: {
+            ts: (v) => (Number.isFinite(v) ? null : 'ts must be numeric'),
+          },
+        });
+        sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          idleTimeoutMs: effectiveIdleTimeoutMs,
+          serverTime: Date.now(),
+        });
         return;
       }
 
@@ -1587,30 +1861,73 @@ export async function startStudioServer({
     server.listen(Number(port), '127.0.0.1');
   });
 
-  let closingPromise = null;
+  if (writeRuntimeFile && !demo && !isServerOffTheRecord() && store?.paths?.dataRoot) {
+    const candidateRuntimePath = path.join(store.paths.dataRoot, STUDIO_RUNTIME_FILENAME);
+    await fs.mkdir(store.paths.dataRoot, { recursive: true, mode: 0o700 });
+    const runtimePayload = {
+      pid: process.pid,
+      host: '127.0.0.1',
+      port: actualPort,
+      demo: false,
+      offTheRecord: false,
+      startedAt: new Date().toISOString(),
+      idleTimeoutMs: effectiveIdleTimeoutMs,
+      mintSecret,
+    };
+    const tmpRuntime = path.join(store.paths.dataRoot, `.studio-runtime-${process.pid}-${crypto.randomUUID()}.tmp`);
+    await fs.writeFile(tmpRuntime, `${JSON.stringify(runtimePayload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tmpRuntime, candidateRuntimePath);
+    runtimeFilePath = candidateRuntimePath;
+  }
+
+  touchActivity();
+
+  async function cleanupRuntimeFile() {
+    if (!runtimeFilePath) return;
+    const target = runtimeFilePath;
+    runtimeFilePath = null;
+    try {
+      const existingRaw = await fs.readFile(target, 'utf8');
+      const existing = JSON.parse(existingRaw);
+      if (existing && existing.pid === process.pid && existing.port === actualPort) {
+        await fs.unlink(target);
+      }
+    } catch {
+      // ignore: runtime file already removed or replaced
+    }
+  }
+
   async function close() {
     if (closingPromise) return closingPromise;
-    closingPromise = new Promise((resolve) => {
-      process.off('SIGTERM', onSignal);
-      process.off('SIGINT', onSignal);
-      const hardTimer = setTimeout(() => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+    closingPromise = (async () => {
+      await cleanupRuntimeFile();
+      await new Promise((resolve) => {
+        process.off('SIGTERM', onSignal);
+        process.off('SIGINT', onSignal);
+        const hardTimer = setTimeout(() => {
+          if (typeof server.closeAllConnections === 'function') {
+            server.closeAllConnections();
+          }
+          resolve();
+        }, 3000);
+        hardTimer.unref();
+        server.close(() => {
+          clearTimeout(hardTimer);
+          resolve();
+        });
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
         if (typeof server.closeAllConnections === 'function') {
           server.closeAllConnections();
         }
-        resolve();
-      }, 3000);
-      hardTimer.unref();
-      server.close(() => {
-        clearTimeout(hardTimer);
-        resolve();
       });
-      if (typeof server.closeIdleConnections === 'function') {
-        server.closeIdleConnections();
-      }
-      if (typeof server.closeAllConnections === 'function') {
-        server.closeAllConnections();
-      }
-    });
+      if (resolveClosed) resolveClosed();
+    })();
     return closingPromise;
   }
 
@@ -1632,7 +1949,10 @@ export async function startStudioServer({
     port: actualPort,
     launchUrl,
     bootstrapCode,
+    runtimePath: runtimeFilePath,
+    idleTimeoutMs: effectiveIdleTimeoutMs,
     close,
+    closed: closedPromise,
   };
 }
 

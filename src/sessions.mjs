@@ -217,6 +217,25 @@ function loadSession(filePath, hint, { fastSummary = false } = {}) {
   return { sessionId, harness, title, startedAt, updatedAt, turnCount: turns.length, filePath, turns };
 }
 
+export function loadSessionForHarvest(filePath, hint) {
+  return loadSession(filePath, hint, { fastSummary: false });
+}
+
+export function listSessionCandidates({ customDirs = [], harnessFilter, includeHostDirs = true } = {}) {
+  const filter = harnessFilter === 'claude' ? 'claude-code' : (harnessFilter === 'all' ? undefined : harnessFilter);
+  const candidates = [];
+  for (const [file, harness] of sessionFiles(customDirs, filter, includeHostDirs)) {
+    try {
+      const st = fs.statSync(file);
+      candidates.push({ file, harness, mtimeMs: st.mtimeMs });
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates;
+}
+
 export function discoverSessions({ customDirs = [], harnessFilter, limit = 40, store, includeHostDirs = true, ctx } = {}) {
   const filter = harnessFilter === 'claude' ? 'claude-code' : harnessFilter;
   const safeLimit = Math.max(0, limit);

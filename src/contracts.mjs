@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 export const STORE_FORMAT = '2.0';
 export const DEFAULT_UI_PORT = 4377;
 

@@ -4,11 +4,15 @@ import path from 'node:path';
 import process from 'node:process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import {
   VERSION, VALID_KINDS, SlipdexError, detectProvenance, findSecretFingerprints,
   normalizeVaultName, redactValueDeep,
 } from './contracts.mjs';
 import { compileForkCapsule } from './sessions.mjs';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_CLI_ENTRY = path.resolve(MODULE_DIR, '..', 'bin', 'slipdex.mjs');
 
 const protocols = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 const privateVaults = new Set(['sealed-journal', 'personal-profile']);
@@ -259,26 +263,49 @@ export async function runMcpStdioServer({
   await drain(true);
 }
 
-function clientConfig(client) {
-  const home = os.homedir();
-  const configHome = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
-  switch (client) {
+function normalizeClientId(raw) {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  if (cleaned === 'claude') return 'claude-code';
+  return cleaned;
+}
+
+export function resolveMcpClientConfigPath(client, { homeDir, env = process.env, platform = process.platform } = {}) {
+  const id = normalizeClientId(client);
+  const isolated = Boolean(homeDir);
+  const home = isolated ? path.resolve(homeDir) : os.homedir();
+  const configHome = isolated ? path.join(home, '.config') : (env.XDG_CONFIG_HOME || path.join(home, '.config'));
+
+  switch (id) {
+    case 'antigravity':
+      return path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
+    case 'codex': {
+      const codexRoot = isolated ? path.join(home, '.codex') : (env.CODEX_HOME || path.join(home, '.codex'));
+      return path.join(codexRoot, 'config.toml');
+    }
+    case 'claude-code':
+      return path.join(home, '.claude.json');
+    case 'claude-desktop': {
+      if (platform === 'win32') {
+        const appData = isolated ? path.join(home, 'AppData', 'Roaming') : (env.APPDATA || path.join(home, 'AppData', 'Roaming'));
+        return path.join(appData, 'Claude', 'claude_desktop_config.json');
+      }
+      if (platform === 'darwin') {
+        return path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+      }
+      return path.join(configHome, 'Claude', 'claude_desktop_config.json');
+    }
+    case 'cursor':
+      return path.join(home, '.cursor', 'mcp.json');
+    case 'windsurf':
+      return path.join(home, '.codeium', 'windsurf', 'mcp_config.json');
     case 'opencode': {
       const dir = path.join(configHome, 'opencode');
       const json = path.join(dir, 'opencode.json');
       const jsonc = path.join(dir, 'opencode.jsonc');
       return fs.existsSync(jsonc) ? jsonc : json;
     }
-    case 'claude':
-      return path.join(home, '.claude.json');
-    case 'cursor':
-      return path.join(home, '.cursor', 'mcp.json');
-    case 'windsurf':
-      return path.join(home, '.codeium', 'windsurf', 'mcp_config.json');
-    case 'codex':
-      return path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'config.toml');
     default:
-      throw new SlipdexError('INVALID_MCP_CLIENT', 'Unsupported MCP client.', { status: 422, exitCode: 2 });
+      throw new SlipdexError('INVALID_MCP_CLIENT', `Unsupported MCP client: "${client}".`, { status: 422, exitCode: 2 });
   }
 }
 
@@ -293,8 +320,16 @@ function parseConfig(text, comments) {
   return config;
 }
 
+const TOML_BEGIN_MARKER = '# BEGIN SLIPDEX MCP';
+const TOML_END_MARKER = '# END SLIPDEX MCP';
+
 function updateToml(text, server) {
-  const lines = text.split(/\r?\n/);
+  const nl = text.includes('\r\n') ? '\r\n' : '\n';
+  const withoutFenced = text.replace(
+    /# BEGIN SLIPDEX MCP[\r\n]+[\s\S]*?# END SLIPDEX MCP[^\r\n]*(?:\r?\n)?/g,
+    ''
+  );
+  const lines = withoutFenced.split(/\r?\n/);
   const section = '[mcp_servers.slipdex]';
   const header = /^\s*\[{1,2}\s*([^\]]+)\s*\]{1,2}\s*(?:#.*)?$/;
   const name = /^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:slipdex|"slipdex"|'slipdex')\s*(?:\.|$)/;
@@ -314,11 +349,18 @@ function updateToml(text, server) {
     else if (!multiline && quoted && line.split(quoted).length === 2) multiline = quoted;
     if (!remove) kept.push(line);
   }
-  const nl = text.includes('\r\n') ? '\r\n' : '\n';
   const previous = kept.join(nl).trimEnd();
+  const fencedBlock = [
+    TOML_BEGIN_MARKER,
+    section,
+    `command = ${JSON.stringify(server.command)}`,
+    `args = ${JSON.stringify(server.args)}`,
+    TOML_END_MARKER,
+  ];
   return [
-    ...(previous ? [previous, ''] : []), section,
-    `command = ${JSON.stringify(server.command)}`, `args = ${JSON.stringify(server.args)}`, '',
+    ...(previous ? [previous, ''] : []),
+    ...fencedBlock,
+    '',
   ].join(nl);
 }
 
@@ -370,27 +412,111 @@ function atomicWrite(file, content, mode = 0o600) {
   }
 }
 
-export function setupMcpClient({ client, dryRun = false, configPathOverride } = {}) {
-  const configPath = safeConfigPath(configPathOverride ?? clientConfig(client));
-  if (!['opencode', 'claude', 'cursor', 'windsurf', 'codex'].includes(client)) clientConfig(client);
-  const server = { command: 'slipdex', args: ['mcp', 'serve'] };
-  const key = client === 'opencode' ? 'mcp' : client === 'codex' ? 'mcp_servers' : 'mcpServers';
-  const entry = client === 'opencode' ? { type: 'local', command: [server.command, ...server.args], enabled: true } : server;
+function hasExecutableOnPath(binName, env = process.env, platform = process.platform) {
+  const rawPath = String(env?.PATH ?? env?.Path ?? '');
+  if (!rawPath) return false;
+  const delim = platform === 'win32' ? ';' : ':';
+  const names = platform === 'win32'
+    ? [`${binName}.cmd`, `${binName}.exe`, `${binName}.bat`, binName]
+    : [binName];
+  for (const segment of rawPath.split(delim)) {
+    const clean = segment.trim().replace(/^"|"$/g, '');
+    if (!clean) continue;
+    for (const candidateName of names) {
+      try {
+        const full = path.join(clean, candidateName);
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return true;
+        }
+      } catch {
+        // ignore inaccessible PATH segment
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveDefaultMcpServerCommand({
+  dataDir,
+  dbPath,
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  cliEntryPath = DEFAULT_CLI_ENTRY,
+} = {}) {
+  const extraArgs = dbPath
+    ? ['--db', path.resolve(dbPath)]
+    : dataDir
+      ? ['--data-dir', path.resolve(dataDir)]
+      : [];
+  const serveArgs = ['mcp', 'serve', ...extraArgs];
+
+  if (hasExecutableOnPath('slipdex', env, platform)) {
+    return { command: 'slipdex', args: serveArgs };
+  }
+
+  const entry = path.resolve(cliEntryPath);
+  if (/[/\\]_npx[/\\]/i.test(entry)) {
+    return {
+      command: platform === 'win32' ? 'npx.cmd' : 'npx',
+      args: ['-y', 'slipdex', ...serveArgs],
+    };
+  }
+
+  if (fs.existsSync(entry)) {
+    return { command: execPath, args: [entry, ...serveArgs] };
+  }
+
+  return { command: 'slipdex', args: serveArgs };
+}
+
+export function setupMcpClient({
+  client,
+  dryRun = false,
+  configPathOverride,
+  homeDir,
+  dataDir,
+  dbPath,
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  cliEntryPath = DEFAULT_CLI_ENTRY,
+  serverCommand,
+} = {}) {
+  const normalizedClient = normalizeClientId(client);
+  const resolvedDefault = resolveMcpClientConfigPath(normalizedClient, { homeDir, env, platform });
+  const configPath = safeConfigPath(configPathOverride ?? resolvedDefault);
+  const server = serverCommand || resolveDefaultMcpServerCommand({
+    dataDir,
+    dbPath,
+    env,
+    platform,
+    execPath,
+    cliEntryPath,
+  });
+  const key = normalizedClient === 'opencode' ? 'mcp' : normalizedClient === 'codex' ? 'mcp_servers' : 'mcpServers';
+  const entry = normalizedClient === 'opencode'
+    ? { type: 'local', command: [server.command, ...server.args], enabled: true }
+    : server;
   const snippet = { [key]: { slipdex: entry } };
-  const report = { client, configPath, backupPath: null, dryRun, snippet };
+  const report = { client, normalizedClient, configPath, backupPath: null, changed: false, dryRun, server, snippet };
   if (dryRun === true) return report;
   const existing = configStat(configPath);
   const original = existing ? fs.readFileSync(configPath) : null;
   let updated;
-  if (client === 'codex') {
+  if (normalizedClient === 'codex') {
     updated = updateToml(original?.toString('utf8') ?? '', server);
   } else {
-    const config = original ? parseConfig(original.toString('utf8'), client === 'opencode') : {};
+    const config = original ? parseConfig(original.toString('utf8'), normalizedClient === 'opencode') : {};
     if (config[key] !== undefined && !object(config[key])) {
       throw new SlipdexError('INVALID_MCP_CONFIG', 'The MCP server configuration must be an object.', { status: 422, exitCode: 2 });
     }
     updated = JSON.stringify({ ...config, [key]: { ...config[key], slipdex: entry } }, null, 2) + '\n';
   }
+  if (original && original.toString('utf8') === updated) {
+    return report;
+  }
+  report.changed = true;
   fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
   if (original) {
     report.backupPath = configPath + '.bak';

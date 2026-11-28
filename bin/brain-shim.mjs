@@ -24,7 +24,7 @@ const LEGACY_BRAIN_COMMANDS = new Set([
 ]);
 
 /**
- * Translate legacy `brain` v1.1 CLI arguments seamlessly into `slipdex` v0.1.0 flags.
+ * Translate legacy `brain` v1.1 CLI arguments seamlessly into `slipdex` v0.2.0 flags.
  * @param {string[]} rawArgs
  * @returns {string[]}
  */

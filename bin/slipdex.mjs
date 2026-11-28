@@ -88,6 +88,8 @@ const BOOLEAN_FLAGS = new Set([
   'strict',
   'spawn-antigravity',
   'all',
+  'singleton',
+  'desktop',
 ]);
 
 const REPEATABLE_FLAGS = new Set([
@@ -151,14 +153,24 @@ const COMMAND_ALLOWED_FLAGS = {
   lock: ['all'],
   lease: ['scope', 'ttl', 'tags', 'tag'],
   session: ['ttl', 'all'],
-  sessions: ['harness', 'limit', 'session-dir', 'turn-index', 'vault', 'kind', 'domain', 'title', 'text', 'fix', 'rationale', 'tags', 'tag'],
+  sessions: [
+    'harness', 'limit', 'session-dir', 'turn-index', 'vault', 'kind', 'domain',
+    'title', 'text', 'fix', 'rationale', 'tags', 'tag', 'since', 'project',
+    'dry-run', 'agent-pack', 'apply-pack', 'stdin',
+  ],
+  harvest: [
+    'since', 'limit', 'harness', 'project', 'vault', 'session-dir',
+    'dry-run', 'agent-pack', 'apply-pack', 'stdin',
+  ],
   fork: ['at-turn', 'up-to-turn', 'goal', 'vault', 'budget', 'out', 'spawn-antigravity', 'session-dir'],
   import: ['from', 'format', 'vault', 'dry-run', 'allow-secret'],
   export: ['out', 'format', 'vault', 'project', 'include-shared-profile', 'dry-run'],
   'export-md': ['vault', 'project', 'dry-run'],
   'export-static': [],
-  ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token'],
-  studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token'],
+  ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
+  studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
+  desktop: ['idle-timeout', 'port', 'shortcut-dir', 'platform', 'no-open', 'dry-run'],
+  init: ['clients', 'client', 'workspace', 'desktop', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run'],
   audit: ['vault', 'workspace-root', 'strict'],
   'audit-stale': ['vault', 'project', 'domain'],
   handoff: ['project', 'goal', 'summary', 'done', 'next', 'files', 'file', 'branch', 'out', 'stdin', 'input-json'],
@@ -432,12 +444,15 @@ function printHelp(VERSION) {
     '  lease <list|grant|revoke> | unlock <vault> | request-access <vault> | lock',
     '  session <start|stop|status> [--off-the-record]',
     '',
-    'SESSIONS, FORK CAPSULES, INTEROP & STUDIO UI:',
-    '  sessions <list|show|distill> ...',
+    'SESSIONS, HARVESTING, ONBOARDING, DESKTOP & STUDIO UI:',
+    '  init                      Configure MCP + SKILL.md across agent harnesses (--clients, --workspace, --desktop)',
+    '  harvest                   Idempotently harvest past chat sessions (--since, --agent-pack, --apply-pack)',
+    '  desktop <install|uninstall|open|status> [--idle-timeout 30m] [--shortcut-dir <dir>]',
+    '  sessions <list|show|distill|harvest> ...',
     '  fork <sessionRef> --at-turn <n> [--goal "..."] [--out fork.md]',
     '  import <path> --from <obsidian|opencode|antigravity|claude-memory|codex|cursor|mcp-memory|native-jsonl>',
     '  export [path] --format <adapter> | export-md <dir> | export-static <outDir>',
-    '  ui | studio [--port 4377] [--demo] [--no-open]',
+    '  ui | studio [--port 4377] [--singleton] [--idle-timeout 30m|0] [--demo] [--no-open]',
     '  audit [--strict] | audit-stale | handoff <save|show|clear> | stats | doctor | migrate-v1 | setup | --mcp',
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
@@ -509,11 +524,174 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
   }
 
   // Commands that do not need local SQLite store opened upfront
+  if (command === 'init') {
+    const { runOnboardInit } = await import('../src/onboard.mjs');
+    try {
+      const report = runOnboardInit({
+        clients: flags.clients || flags.client,
+        workspace: flags.workspace ? String(flags.workspace) : undefined,
+        desktop: Boolean(flags.desktop),
+        idleTimeout: flags['idle-timeout'] !== undefined ? String(flags['idle-timeout']) : '30m',
+        port: flags.port !== undefined ? Number(flags.port) : undefined,
+        shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
+        platform: flags.platform ? String(flags.platform) : process.platform,
+        homeOverride: flags.home ? String(flags.home) : undefined,
+        dataDir: flags['data-dir'] ? String(flags['data-dir']) : undefined,
+        dbPath: flags.db ? String(flags.db) : undefined,
+        dryRun: Boolean(flags['dry-run']),
+        env: process.env,
+      });
+      writeOut(
+        report,
+        asJson,
+        (r) =>
+          `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`
+      );
+      return report.ok === false ? 1 : 0;
+    } catch (err) {
+      if (asJson && err instanceof SlipdexError) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex] ${err.message}\n`);
+      }
+      return err.exitCode || 1;
+    }
+  }
+
+  if (command === 'desktop') {
+    const {
+      getDesktopStatus,
+      installDesktopLauncher,
+      openDesktopStudio,
+      uninstallDesktopLauncher,
+    } = await import('../src/desktop.mjs');
+    const sub = cmdArgs[0] || 'status';
+    const dDir = flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined;
+    const dDb = flags.db ? String(flags.db) : undefined;
+    try {
+      if (sub === 'install') {
+        const res = installDesktopLauncher({
+          dataDir: dDir,
+          dbPath: dDb,
+          shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
+          platform: flags.platform ? String(flags.platform) : undefined,
+          idleTimeout: flags['idle-timeout'] !== undefined ? String(flags['idle-timeout']) : '30m',
+          port: flags.port !== undefined ? Number(flags.port) : undefined,
+          dryRun: Boolean(flags['dry-run']),
+          env: process.env,
+        });
+        writeOut(res, asJson, (r) => `Installed Slipdex Studio launcher (${r.platform}) -> ${r.shortcutPaths.join(', ')}`);
+        return 0;
+      }
+      if (sub === 'uninstall') {
+        const res = uninstallDesktopLauncher({
+          dataDir: dDir,
+          dbPath: dDb,
+          shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
+          platform: flags.platform ? String(flags.platform) : undefined,
+          env: process.env,
+        });
+        writeOut(res, asJson, (r) => `Removed Slipdex Studio launcher (${r.removedPaths.length} item(s)).`);
+        return 0;
+      }
+      if (sub === 'status') {
+        const res = getDesktopStatus({
+          dataDir: dDir,
+          dbPath: dDb,
+          shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
+          platform: flags.platform ? String(flags.platform) : undefined,
+          env: process.env,
+        });
+        writeOut(res, asJson);
+        return 0;
+      }
+      if (sub === 'open') {
+        if (isAgentHarnessEnv(process.env)) {
+          throw new SlipdexError(
+            'HUMAN_TTY_REQUIRED',
+            'Agent subprocesses cannot open the full-privilege Slipdex Studio UI.',
+            { status: 403, exitCode: 1 }
+          );
+        }
+        const res = await openDesktopStudio({
+          dataDir: dDir,
+          dbPath: dDb,
+          port: flags.port !== undefined ? Number(flags.port) : undefined,
+          idleTimeout: flags['idle-timeout'] !== undefined ? String(flags['idle-timeout']) : '30m',
+          noOpen: Boolean(flags['no-open']),
+          env: process.env,
+        });
+        writeOut(
+          res,
+          asJson,
+          (r) => `Slipdex Studio ready (${r.reusedSingleton ? 'reused singleton' : 'started'}) -> ${r.url}`
+        );
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown desktop subcommand "${sub}" (expected install|uninstall|open|status)\n`);
+      return 2;
+    } catch (err) {
+      if (asJson && err instanceof SlipdexError) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex] ${err.message}\n`);
+      }
+      return err.exitCode || 1;
+    }
+  }
+
+  if ((command === 'ui' || command === 'studio') && flags.singleton && !flags.demo && !flags['off-the-record']) {
+    if (isAgentHarnessEnv(process.env)) {
+      const err = new SlipdexError(
+        'HUMAN_TTY_REQUIRED',
+        'Agent subprocesses cannot launch or reuse the full-privilege Slipdex Studio UI.',
+        { status: 403, exitCode: 1 }
+      );
+      if (asJson) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex:${err.code}] ${err.message}\n`);
+      }
+      return 1;
+    }
+    const { tryReuseStudioSingleton } = await import('../src/server.mjs');
+    const sDataDir = flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined;
+    const sDbPath = flags.db ? String(flags.db) : undefined;
+    const reused = await tryReuseStudioSingleton({
+      dataDir: sDataDir,
+      dbPath: sDbPath,
+      env: process.env,
+      noOpen: Boolean(flags['no-open']),
+      requestedPort: flags.port !== undefined ? Number(flags.port) : undefined,
+      offTheRecord: Boolean(flags['off-the-record']),
+      demo: Boolean(flags.demo),
+      timeoutMs: 800,
+    });
+    if (reused.reused) {
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({
+          ok: true,
+          reusedSingleton: true,
+          openedBrowser: Boolean(reused.openedBrowser),
+          host: reused.host,
+          port: reused.port,
+          url: reused.url,
+          launchUrl: reused.url,
+          pid: reused.pid,
+          rssBytes: reused.rssBytes,
+        })}\n`);
+      } else {
+        process.stdout.write(`Reused running Slipdex Studio singleton on http://${reused.host}:${reused.port}\nStudio URL: ${reused.url}\n`);
+      }
+      return 0;
+    }
+  }
+
   if (command === 'setup') {
     const { setupMcpClient } = await import('../src/mcp.mjs');
     const client = flags.client || cmdArgs[0];
     if (!client) {
-      process.stderr.write('[slipdex] setup requires --client <opencode|claude|cursor|windsurf|codex>\n');
+      process.stderr.write('[slipdex] setup requires --client <antigravity|opencode|claude-code|claude-desktop|cursor|windsurf|codex>\n');
       return 2;
     }
     try {
@@ -521,6 +699,10 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         client: String(client),
         dryRun: Boolean(flags['dry-run']),
         configPathOverride: flags.config ? String(flags.config) : undefined,
+        dataDir: flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined,
+        dbPath: flags.db ? String(flags.db) : undefined,
+        env: process.env,
+        platform: flags.platform ? String(flags.platform) : process.platform,
       });
       writeOut(report, asJson, (r) => `Configured MCP client "${r.client}" -> ${r.configPath}${r.dryRun ? ' (dry-run)' : ''}`);
       return 0;
@@ -726,11 +908,25 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
 
     // Studio Web UI server (`ui` / `studio`)
     if (command === 'ui' || command === 'studio') {
-      assertInteractiveHumanCli('launch the full-privilege Slipdex Studio UI');
+      if (flags.singleton) {
+        if (isAgentHarnessEnv(process.env)) {
+          throw new SlipdexError(
+            'HUMAN_TTY_REQUIRED',
+            'Agent subprocesses cannot launch the full-privilege Slipdex Studio UI.',
+            { status: 403, exitCode: 1 }
+          );
+        }
+      } else {
+        assertInteractiveHumanCli('launch the full-privilege Slipdex Studio UI');
+      }
       const { openBrowserSafe, startStudioServer } = await import('../src/server.mjs');
+      const { parseIdleTimeoutMs } = await import('../src/desktop.mjs');
       const port = flags.port !== undefined
         ? Number(flags.port)
         : Number(process.env.SLIPDEX_PORT || DEFAULT_UI_PORT);
+      const defaultIdleMs = flags.singleton ? 1_800_000 : 0;
+      const idleTimeoutMs = parseIdleTimeoutMs(flags['idle-timeout'], defaultIdleMs);
+
       const started = await startStudioServer({
         store,
         profileStore,
@@ -741,6 +937,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         offTheRecord: launchFlagOtr,
         customSessionDirs,
         writeSessionTokenPath: flags['write-session-token'] ? String(flags['write-session-token']) : null,
+        idleTimeoutMs,
+        writeRuntimeFile: Boolean(flags.singleton),
       });
 
       if (!flags['no-open']) {
@@ -749,8 +947,12 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
 
       if (asJson) {
         process.stdout.write(`${JSON.stringify({
+          ok: true,
+          reusedSingleton: false,
           host: started.host,
           port: started.port,
+          pid: process.pid,
+          idleTimeoutMs: started.idleTimeoutMs,
           launchUrl: started.launchUrl,
           demo: Boolean(flags.demo),
         })}\n`);
@@ -760,13 +962,16 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         );
       }
 
-      await new Promise((resolve) => {
-        const stop = () => {
-          void started.close().finally(resolve);
-        };
-        process.once('SIGINT', stop);
-        process.once('SIGTERM', stop);
-      });
+      await Promise.race([
+        started.closed,
+        new Promise((resolve) => {
+          const stop = () => {
+            void started.close().finally(resolve);
+          };
+          process.once('SIGINT', stop);
+          process.once('SIGTERM', stop);
+        }),
+      ]);
       return 0;
     }
 
@@ -1379,10 +1584,83 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       return 2;
     }
 
-    // Sessions & Fork Capsules
+    // Sessions, Harvesting & Fork Capsules
+    async function executeHarvestCli() {
+      const {
+        applyHarvestAgentPack,
+        buildHarvestAgentPack,
+        harvestSessions,
+      } = await import('../src/harvest.mjs');
+
+      if (flags['apply-pack'] || flags.stdin) {
+        const rawJson = flags.stdin ? await readStdinUtf8() : undefined;
+        const applyRes = applyHarvestAgentPack({
+          store,
+          inPath: flags['apply-pack'] ? String(flags['apply-pack']) : undefined,
+          rawJson,
+          defaultVault: flags.vault ? String(flags.vault) : undefined,
+          defaultProject: flags.project ? String(flags.project) : undefined,
+          dryRun: Boolean(flags['dry-run']),
+          ctx,
+        });
+        writeOut(
+          applyRes,
+          asJson,
+          (r) => `Applied harvest pack: ${r.insertedCount} inserted, ${r.deduplicatedCount} deduplicated, ${r.skippedAlreadyHarvested} already harvested.`
+        );
+        return 0;
+      }
+
+      if (flags['agent-pack']) {
+        const packRes = buildHarvestAgentPack({
+          store,
+          outPath: String(flags['agent-pack']),
+          since: flags.since ? String(flags.since) : undefined,
+          limit: flags.limit !== undefined ? Number(flags.limit) : 30,
+          harness: flags.harness ? String(flags.harness) : 'all',
+          project: flags.project ? String(flags.project) : undefined,
+          vault: flags.vault ? String(flags.vault) : undefined,
+          customDirs: customSessionDirs,
+          ctx,
+        });
+        writeOut(
+          packRes,
+          asJson,
+          (r) => `Wrote session distillation pack (${r.sessionsIncluded} session(s), ~${r.estimatedTokens} tokens) -> ${r.outPath}`
+        );
+        return 0;
+      }
+
+      const harvestRes = harvestSessions({
+        store,
+        since: flags.since ? String(flags.since) : undefined,
+        limit: flags.limit !== undefined ? Number(flags.limit) : 30,
+        harness: flags.harness ? String(flags.harness) : 'all',
+        project: flags.project ? String(flags.project) : undefined,
+        vault: flags.vault ? String(flags.vault) : undefined,
+        customDirs: customSessionDirs,
+        dryRun: Boolean(flags['dry-run']),
+        ctx,
+      });
+      writeOut(
+        harvestRes,
+        asJson,
+        (r) =>
+          `Harvested ${r.sessionsScanned} session(s): ${r.insertedCount} inserted, ${r.deduplicatedCount} deduplicated, ${r.skippedAlreadyHarvested} already harvested${r.dryRun ? ' (dry-run)' : ''}.`
+      );
+      return 0;
+    }
+
+    if (command === 'harvest') {
+      return await executeHarvestCli();
+    }
+
     if (command === 'sessions') {
-      const { discoverSessions, distillTurnToSlip, readSessionTimeline } = await import('../src/sessions.mjs');
       const sub = cmdArgs[0] || 'list';
+      if (sub === 'harvest') {
+        return await executeHarvestCli();
+      }
+      const { discoverSessions, distillTurnToSlip, readSessionTimeline } = await import('../src/sessions.mjs');
       if (sub === 'list') {
         const sessions = discoverSessions({
           customDirs: customSessionDirs,

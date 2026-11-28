@@ -213,14 +213,24 @@
     if ($('dialog').open) $('dialog').close();
   }
 
-  async function api(path, method = 'GET', body, signal) {
-    if (path !== '/session/exchange' && mode !== 'live') throw new Error('Open an authenticated Studio to use this operation.');
+  async function api(path, methodOrOpts = 'GET', body, signal) {
+    let method = methodOrOpts;
+    let rawBody;
+    if (methodOrOpts && typeof methodOrOpts === 'object') {
+      method = methodOrOpts.method || 'GET';
+      signal = methodOrOpts.signal || signal;
+      if (typeof methodOrOpts.body === 'string') rawBody = methodOrOpts.body;
+      else if (methodOrOpts.body !== undefined) body = methodOrOpts.body;
+    }
+    const isExchange = path === '/session/exchange' || path === '/api/v1/session/exchange';
+    if (!isExchange && mode !== 'live') throw new Error('Open an authenticated Studio to use this operation.');
     const headers = { Accept: 'application/json' };
     if (sessionToken) headers.Authorization = 'Bearer ' + sessionToken;
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const response = await fetch('/api/v1' + path, {
+    if (rawBody !== undefined || body !== undefined) headers['Content-Type'] = 'application/json';
+    const targetPath = path.startsWith('/api/') ? path : '/api/v1' + path;
+    const response = await fetch(targetPath, {
       method, headers, signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: rawBody !== undefined ? rawBody : (body === undefined ? undefined : JSON.stringify(body)),
     });
     const data = await response.json();
     if (!response.ok) {
@@ -285,7 +295,7 @@
     const labels = { opening: 'Opening workspace', live: 'Local session', static: 'Static workspace', unavailable: 'Disconnected' };
     $('mode-label').textContent = labels[mode];
     $('mode-signal').dataset.mode = mode;
-    $('release').textContent = 'v' + (state.version || '0.1.0');
+    $('release').textContent = 'v' + (state.version || '0.2.0');
     $('rail-format').textContent = state.storeFormat ? 'Store ' + state.storeFormat : 'Studio';
     $('privacy-banner').hidden = !state.offTheRecord;
   }
@@ -369,10 +379,21 @@
   }
 
   async function bootstrap() {
+    const search = new URLSearchParams(location.search);
     const hash = new URLSearchParams(location.hash.slice(1));
-    const hasCode = hash.has('code');
-    const code = hash.get('code');
-    if (hasCode) history.replaceState(null, '', location.pathname + location.search);
+    const hasCode = search.has('code') || hash.has('code');
+    const code = search.get('code') || hash.get('code');
+    if (hasCode) {
+      search.delete('code');
+      hash.delete('code');
+      const nextSearch = search.toString();
+      const nextHash = hash.toString();
+      history.replaceState(
+        null,
+        '',
+        location.pathname + (nextSearch ? '?' + nextSearch : '') + (nextHash ? '#' + nextHash : '')
+      );
+    }
     try {
       if (hasCode) {
         const exchange = await api('/session/exchange', 'POST', { code });
@@ -2688,6 +2709,14 @@
     });
     window.addEventListener('resize', () => {
       if (window.innerWidth > 899 && $('rail').dataset.open === 'true') drawer(false);
+    });
+    function sendHeartbeat() {
+      if (mode !== 'live' || !sessionToken || document.visibilityState !== 'visible') return;
+      void api('/api/ping', { method: 'POST', body: '{}' }).catch(() => null);
+    }
+    setInterval(sendHeartbeat, 45000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') sendHeartbeat();
     });
     setInterval(tickLeases, 1000);
     bindGraph();
