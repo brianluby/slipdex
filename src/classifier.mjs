@@ -1,0 +1,283 @@
+import {
+  HOBBY_FILTER_TOKENS,
+  SlipdexError,
+  findSecretFingerprints,
+  foldTurkish,
+  normalizeTags,
+  normalizeVaultName,
+} from './contracts.mjs';
+
+const HOBBY_EXTRA_RE = /\b(?:sillytavern|tavernai|tavern\s+ai|charcard|character_card_v2|roleplay|st\s+card|rp\s+card|waifu-card)\b/i;
+const HOBBY_TAGS = new Set(['sillytavern', 'tavernai', 'tavern', 'charcard', 'character_card_v2', 'roleplay', 'roleplay-card', 'waifu-card', 'hobby']);
+
+const TECHNICAL_RULE_RE = /\b(?:always|never|must|avoid|prefer|pragma|sqlite|postgres|postgresql|prisma|drizzle|sql|select|insert|update|delete|create\s+table|api|http|https|webhook|endpoint|schema|index|foreign\s+key|migration|timeout|deploy|docker|git|npm|node|bun|rust|typescript|eslint|cron|server|client|cache|redis|auth|oauth|jwt|csrf|cors|csp|wal|fts5|rollback|transaction|port\s+\d+)\b|```|`/i;
+
+const PII_EXTRACTORS = [
+  {
+    field: 'email',
+    patterns: [
+      /\b(?:my\s+(?:e-?mail|email\s+address)\s+(?:is|=|:)|reach\s+me\s+at)\s*([^\s,;<>]+@[^\s,;<>]+\.[A-Za-z]{2,})/i,
+      /\b(?:benim\s+e-?posta(?:m|\s+adresim)|e-?posta(?:m|\s+adresim))\s*(?:is|:|=)?\s*([^\s,;<>]+@[^\s,;<>]+\.[A-Za-z]{2,})/i,
+    ],
+    parse(match) {
+      return match[1].trim().replace(/[.)]+$/, '');
+    },
+  },
+  {
+    field: 'timezone',
+    patterns: [
+      /\b(?:my\s+(?:timezone|time\s+zone)\s+(?:is|=|:)|i\s+am\s+in\s+(?:the\s+)?(?:timezone|time\s+zone))\s*([A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?)/i,
+      /\b(?:benim\s+saat\s+dilimim|saat\s+dilimim)\s*(?::|=)?\s*([A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)?)/i,
+    ],
+    parse(match) {
+      return match[1].trim().replace(/[.,;]+$/, '');
+    },
+  },
+  {
+    field: 'age',
+    patterns: [
+      /\bmy\s+age\s+(?:is|=|:)\s*(\d{1,3})\b/i,
+      /\bi\s+am\s+(\d{1,3})\s+years?\s+old\b/i,
+      /\b(?:benim\s+)?ya[sş][ıi]m\s*(?::|=)?\s*(\d{1,3})\b/i,
+      /\b(\d{1,3})\s+ya[sş][ıi]nday[ıi]m\b/i,
+    ],
+    parse(match) {
+      const value = Number(match[1]);
+      if (!Number.isInteger(value) || value < 0 || value > 130) return null;
+      return { value, asOf: new Date().toISOString().slice(0, 10) };
+    },
+  },
+  {
+    field: 'name',
+    patterns: [
+      /\bmy\s+(?:full\s+)?name\s+(?:is|=|:)\s*([A-Za-z\u00C0-\u024F][A-Za-z\u00C0-\u024F\s.'-]{1,60})/i,
+      /\b(?:benim\s+)?(?:ad[ıi]m|ismim)\s*(?::|=)?\s*([A-Za-z\u00C0-\u024F][A-Za-z\u00C0-\u024F\s.'-]{1,60})/i,
+    ],
+    parse(match) {
+      return match[1].split(/[.;\n]|(?:\band\b)/i)[0].trim();
+    },
+  },
+  {
+    field: 'location',
+    patterns: [
+      /\b(?:my\s+location\s+(?:is|=|:)|i\s+live\s+in|i\s+am\s+based\s+in)\s*([A-Za-z0-9\u00C0-\u024F][A-Za-z0-9\u00C0-\u024F\s,.'/-]{1,80})/i,
+      /\b(?:konumum|ya[sş]ad[ıi][gğ][ıi]m\s+yer)\s*(?::|=)?\s*([A-Za-z0-9\u00C0-\u024F][A-Za-z0-9\u00C0-\u024F\s,.'/-]{1,80})/i,
+    ],
+    parse(match) {
+      return match[1].split(/[.;\n]|(?:\band\b)/i)[0].trim();
+    },
+  },
+  {
+    field: 'handles',
+    patterns: [
+      /\bmy\s+(github|twitter|x|discord|telegram|reddit|linkedin)\s+(?:handle|username|account)\s+(?:is|=|:)\s*@?([A-Za-z0-9._-]{2,64})/i,
+      /\b(github|twitter|x|discord|telegram|reddit|linkedin)\s+(?:kullan[ıi]c[ıi]\s+ad[ıi]m|hesab[ıi]m)\s*(?::|=)?\s*@?([A-Za-z0-9._-]{2,64})/i,
+    ],
+    parse(match) {
+      return { [match[1].toLowerCase()]: match[2].trim() };
+    },
+  },
+  {
+    field: 'languages',
+    patterns: [
+      /\b(?:my\s+(?:spoken\s+)?languages?\s+(?:are|is|=|:)|i\s+speak)\s*([A-Za-z\u00C0-\u024F,\s/-]{2,80})/i,
+      /\b(?:konu[sş]tu[gğ]um\s+diller|dillerim)\s*(?::|=)?\s*([A-Za-z\u00C0-\u024F,\s/-]{2,80})/i,
+    ],
+    parse(match) {
+      const segment = match[1].split(/[.;\n]/)[0];
+      const parts = segment
+        .split(/[,/]|\band\b|\bve\b/i)
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length >= 2 && s.length <= 24);
+      return parts.length > 0 ? [...new Set(parts)] : null;
+    },
+  },
+  {
+    field: 'hardware',
+    patterns: [
+      /\bmy\s+(?:workstation|machine|pc|laptop|hardware)\s+(?:is|has|=|:)\s*([^\n.;]{4,120})/i,
+    ],
+    parse(match) {
+      return { summary: match[1].trim() };
+    },
+  },
+];
+
+/**
+ * Block secrets matching BRAIN-001 patterns before DB writes or logging.
+ * Never echoes raw secret substrings; emits only SHA-256 prefix fingerprints.
+ *
+ * @param {string} text
+ * @param {{ allowSecret?: boolean }} [opts]
+ * @returns {{ ok: true, warnings: string[] }}
+ */
+export function enforceSecretGuard(text, { allowSecret = false } = {}) {
+  const hits = findSecretFingerprints(text);
+  if (hits.length === 0) {
+    return { ok: true, warnings: [] };
+  }
+  const summary = hits.map((h) => `${h.rule} (sha256=${h.sha256Prefix}, len=${h.length})`);
+  if (allowSecret) {
+    return {
+      ok: true,
+      warnings: summary.map((item) => `Allowed secret fingerprint via --allow-secret: ${item}`),
+    };
+  }
+  throw new SlipdexError(
+    'BRAIN_001_SECRET_BLOCKED',
+    `BRAIN-001 blocked credential material: ${summary.join(', ')}`,
+    {
+      status: 422,
+      exitCode: 1,
+      detail: `Detected ${hits.length} secret pattern(s): ${summary.join('; ')}. Raw secret text is omitted.`,
+      hint: 'Remove credentials before storing, or pass --allow-secret only for synthetic fixtures.',
+    }
+  );
+}
+
+function truncateAtWordBoundary(raw, maxLen = 96) {
+  const cleaned = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+
+  const slice = cleaned.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return cut.replace(/[,;:\-–—]+$/, '').trim() || slice.trim();
+}
+
+/**
+ * Derive a clean 1..96 character title at a clause or word boundary.
+ *
+ * @param {string} text
+ * @param {string} [explicitTitle]
+ * @returns {string}
+ */
+export function synthesizeTitle(text, explicitTitle = '') {
+  const manual = truncateAtWordBoundary(explicitTitle, 96);
+  if (manual.length >= 1) {
+    return manual;
+  }
+
+  const normalized = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+
+  if (!normalized) {
+    return 'Untitled slip';
+  }
+
+  const firstLine = normalized
+    .split('\n')
+    .map((line) => line.replace(/^[\s#>*\-•\d.)]+/, '').trim())
+    .find((line) => line.length > 0) || normalized;
+
+  const collapsed = firstLine.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= 96) {
+    return collapsed.replace(/[,;:\-]+$/, '').trim() || 'Untitled slip';
+  }
+
+  const clauseMatch = collapsed.match(/^(.{18,96}?)(?:[.!?;](?:\s|$)|:\s)/);
+  if (clauseMatch && clauseMatch[1]) {
+    return truncateAtWordBoundary(clauseMatch[1], 96) || 'Untitled slip';
+  }
+
+  return truncateAtWordBoundary(collapsed, 96) || 'Untitled slip';
+}
+
+function detectFirstPersonPii(text) {
+  const raw = String(text || '');
+  for (const extractor of PII_EXTRACTORS) {
+    for (const pattern of extractor.patterns) {
+      const match = pattern.exec(raw);
+      if (!match) continue;
+      const proposedValue = extractor.parse(match);
+      if (proposedValue === null || proposedValue === '' || (Array.isArray(proposedValue) && proposedValue.length === 0)) {
+        continue;
+      }
+      return {
+        field: extractor.field,
+        proposedValue,
+        matchedText: match[0],
+      };
+    }
+  }
+  return null;
+}
+
+function isHobbyContent(foldedText, tagList, domain) {
+  if (String(domain || '').trim().toLowerCase() === 'hobby') {
+    return true;
+  }
+  for (const tag of tagList) {
+    if (HOBBY_TAGS.has(tag)) return true;
+  }
+  for (const token of HOBBY_FILTER_TOKENS) {
+    if (foldedText.includes(token)) return true;
+  }
+  if (HOBBY_EXTRA_RE.test(foldedText)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pre-ingest privacy & vault classifier.
+ * Runs before hashing, FTS indexing, or DB mutation.
+ *
+ * @param {{ text: string, title?: string, domain?: string, tags?: string[] | string, targetVault?: string, skipProfileRouting?: boolean }} input
+ * @returns {{ action: 'allow' | 'redirect-vault' | 'route-profile-candidate' | 'reject-mixed', targetVault: string, reason?: string, candidate?: { field: string, proposedValue: any } }}
+ */
+export function classifyIngest({ text, title = '', domain = '', tags = [], targetVault = 'engineering', skipProfileRouting = false }) {
+  const resolvedTarget = normalizeVaultName(targetVault || 'engineering');
+  const rawText = String(text || '').trim();
+  const combined = [title, rawText].filter(Boolean).join('\n');
+  const folded = foldTurkish(combined);
+  const tagList = normalizeTags(tags);
+
+  if (resolvedTarget === 'sealed-journal') {
+    return { action: 'allow', targetVault: resolvedTarget };
+  }
+
+  if (!skipProfileRouting) {
+    const pii = detectFirstPersonPii(combined);
+    if (pii) {
+      const remainder = combined.replace(pii.matchedText, ' ').replace(/\s+/g, ' ').trim();
+      const remainderMeaningful = remainder.replace(/^[\s.,;:!?()\-–—]+|[\s.,;:!?()\-–—]+$/g, '');
+      const hasTechInRemainder = remainderMeaningful.length >= 16 && TECHNICAL_RULE_RE.test(remainderMeaningful);
+      const hasCodeFence = combined.includes('```') || /`[^`]{3,}`/.test(remainderMeaningful);
+
+      if (hasTechInRemainder || hasCodeFence) {
+        return {
+          action: 'reject-mixed',
+          targetVault: 'personal-profile',
+          reason: 'PROFILE_REVIEW_REQUIRED',
+          candidate: { field: pii.field, proposedValue: pii.proposedValue },
+        };
+      }
+
+      return {
+        action: 'route-profile-candidate',
+        targetVault: 'personal-profile',
+        reason: 'first-person-pii',
+        candidate: { field: pii.field, proposedValue: pii.proposedValue },
+      };
+    }
+  }
+
+  if (resolvedTarget === 'engineering' && isHobbyContent(folded, tagList, domain)) {
+    return {
+      action: 'redirect-vault',
+      targetVault: 'hobby',
+      reason: 'hobby-filter',
+    };
+  }
+
+  return {
+    action: 'allow',
+    targetVault: resolvedTarget,
+  };
+}
