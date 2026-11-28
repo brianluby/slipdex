@@ -1,0 +1,1634 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+
+// 1. Runtime preflight BEFORE importing modules that load node:sqlite (`REQ-005` / packaging law)
+if (!globalThis.Bun) {
+  const verParts = String(process.versions.node || '0.0.0').split('.').map((n) => Number(n));
+  const major = verParts[0] || 0;
+  const minor = verParts[1] || 0;
+  if (major < 22 || (major === 22 && minor < 13)) {
+    process.stderr.write(
+      [
+        `[slipdex] Unsupported Node.js runtime v${process.versions.node} (requires Node >= 22.13.0 LTS or Bun >= 1.1).`,
+        '  Slipdex uses unflagged built-in SQLite (node:sqlite / bun:sqlite) with 0 native C++ dependencies.',
+        '  Fix options:',
+        '    1. Upgrade Node.js to v22.13+ LTS or v24 LTS (https://nodejs.org)',
+        '    2. Run with Bun: bunx slipdex <command>',
+        '    3. Use the standalone precompiled slipdex binary for your OS.',
+      ].join('\n') + '\n'
+    );
+    process.exit(2);
+  }
+
+  // Filter noisy ExperimentalWarning for built-in SQLite on Node 22.x-24.x
+  const existingListeners = process.listeners('warning');
+  process.removeAllListeners('warning');
+  process.on('warning', (warning) => {
+    if (warning && warning.name === 'ExperimentalWarning' && /SQLite/i.test(String(warning.message || ''))) {
+      return;
+    }
+    for (const listener of existingListeners) {
+      listener.call(process, warning);
+    }
+  });
+}
+
+const FORBIDDEN_PW_SET = new Set([
+  'password',
+  'passphrase',
+  'vault-password',
+  'secret-key',
+  'master-password',
+]);
+
+const GLOBAL_FLAGS = new Set([
+  'data-dir',
+  'home',
+  'db',
+  'json',
+  'off-the-record',
+  'actor',
+  'human',
+  'session-id',
+  'harness',
+  'turn',
+  'quiet',
+  'help',
+  'version',
+  'mcp',
+]);
+
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'off-the-record',
+  'human',
+  'quiet',
+  'help',
+  'version',
+  'mcp',
+  'stdin',
+  'pinned',
+  'unpinned',
+  'human-verified',
+  'mutable',
+  'allow-secret',
+  'include-superseded',
+  'no-touch',
+  'include-sealed',
+  'share',
+  'confirm-share',
+  'dry-run',
+  'include-shared-profile',
+  'no-open',
+  'demo',
+  'strict',
+  'spawn-antigravity',
+  'all',
+]);
+
+const REPEATABLE_FLAGS = new Set([
+  'tag',
+  'tags',
+  'file',
+  'files',
+  'done',
+  'next',
+  'session-dir',
+]);
+
+const COMMAND_ALLOWED_FLAGS = {
+  mcp: ['session-dir'],
+  remember: [
+    'title', 'text', 'kind', 'domain', 'project', 'vault', 'fix', 'rationale',
+    'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
+    'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+  ],
+  gotcha: [
+    'title', 'text', 'domain', 'project', 'vault', 'fix', 'rationale',
+    'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
+    'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+  ],
+  decision: [
+    'title', 'text', 'domain', 'project', 'vault', 'fix', 'rationale',
+    'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
+    'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+  ],
+  prefer: [
+    'title', 'text', 'domain', 'project', 'vault', 'fix', 'rationale',
+    'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
+    'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+  ],
+  edit: [
+    'vault', 'if-rev', 'title', 'text', 'kind', 'domain', 'fix', 'rationale',
+    'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
+    'unpinned', 'human-verified', 'stdin', 'input-json',
+  ],
+  undo: ['vault', 'to-rev', 'if-rev'],
+  forget: ['vault', 'if-rev'],
+  archive: ['vault', 'if-rev'],
+  supersede: [
+    'vault', 'title', 'text', 'kind', 'domain', 'fix', 'rationale',
+    'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
+    'allow-secret', 'stdin', 'input-json',
+  ],
+  link: ['vault', 'kind', 'edge-kind', 'label', 'valid-from', 'valid-until'],
+  recall: ['vault', 'project', 'kind', 'domain', 'tags', 'tag', 'limit', 'include-superseded', 'no-touch'],
+  'context-pack': ['vault', 'project', 'domain', 'files', 'file', 'budget', 'include-superseded', 'dedupe-rules'],
+  list: ['vault', 'status', 'kind', 'domain', 'tag', 'limit', 'cursor'],
+  slips: ['vault', 'status', 'kind', 'domain', 'tag', 'limit', 'cursor'],
+  show: ['vault'],
+  get: ['vault'],
+  proposals: ['vault', 'status'],
+  vault: ['include-sealed', 'mode', 'tier', 'encryption-tier'],
+  profile: ['stdin', 'input-json', 'share', 'confirm-share', 'outcome'],
+  sealed: ['stdin', 'receipt'],
+  unlock: ['scope', 'ttl', 'tags', 'tag'],
+  'request-access': ['reason', 'ttl'],
+  lock: ['all'],
+  lease: ['scope', 'ttl', 'tags', 'tag'],
+  session: ['ttl', 'all'],
+  sessions: ['harness', 'limit', 'session-dir', 'turn-index', 'vault', 'kind', 'domain', 'title', 'text', 'fix', 'rationale', 'tags', 'tag'],
+  fork: ['at-turn', 'up-to-turn', 'goal', 'vault', 'budget', 'out', 'spawn-antigravity', 'session-dir'],
+  import: ['from', 'format', 'vault', 'dry-run', 'allow-secret'],
+  export: ['out', 'format', 'vault', 'project', 'include-shared-profile', 'dry-run'],
+  'export-md': ['vault', 'project', 'dry-run'],
+  'export-static': [],
+  ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token'],
+  studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token'],
+  audit: ['vault', 'workspace-root', 'strict'],
+  'audit-stale': ['vault', 'project', 'domain'],
+  handoff: ['project', 'goal', 'summary', 'done', 'next', 'files', 'file', 'branch', 'out', 'stdin', 'input-json'],
+  stats: ['vault'],
+  doctor: [],
+  'migrate-v1': ['source', 'handoffs-dir', 'dry-run'],
+  setup: ['client', 'dry-run', 'config'],
+  help: [],
+};
+
+const TYPO_HINTS = {
+  state: 'done',
+  immutable: 'human-verified',
+  'force-human': 'human',
+  tags_list: 'tags',
+  pass: 'unlock',
+  target: 'out',
+  adapter: 'format',
+  'turn-id': 'at-turn',
+};
+
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, (_, i) => {
+    const row = new Array(n + 1).fill(0);
+    row[0] = i;
+    return row;
+  });
+  for (let j = 0; j <= n; j += 1) dp[0][j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    for (let j = 1; j <= n; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+    }
+  }
+  return dp[m][n];
+}
+
+function suggestClosestFlag(unknownFlag, allowedFlags) {
+  if (TYPO_HINTS[unknownFlag] && allowedFlags.has(TYPO_HINTS[unknownFlag])) {
+    return TYPO_HINTS[unknownFlag];
+  }
+  let best = null;
+  let bestDist = Infinity;
+  for (const cand of allowedFlags) {
+    const dist = levenshtein(unknownFlag, cand);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = cand;
+    }
+  }
+  return bestDist <= 4 ? best : null;
+}
+
+function parseDurationMs(raw, fallbackMs = 1_800_000) {
+  if (raw === undefined || raw === null || raw === '') return fallbackMs;
+  const s = String(raw).trim().toLowerCase();
+  if (/^\d+$/.test(s)) return Number(s);
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|min|h|hr|d)$/);
+  if (!m) {
+    throw new Error(`Invalid duration "${raw}" (examples: 15m, 30m, 1h, 1800000)`);
+  }
+  const n = Number(m[1]);
+  const unit = m[2];
+  if (unit === 'ms') return Math.round(n);
+  if (unit === 's') return Math.round(n * 1000);
+  if (unit === 'm' || unit === 'min') return Math.round(n * 60_000);
+  if (unit === 'h' || unit === 'hr') return Math.round(n * 3_600_000);
+  return Math.round(n * 86_400_000);
+}
+
+async function readStdinUtf8() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function parseArgv(rawArgs) {
+  // Step 1: Hard Password Flag Ban (`REQ-002`) BEFORE anything else
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const token = String(rawArgs[i]);
+    if (!token.startsWith('--') || token === '--') continue;
+    const eqIdx = token.indexOf('=');
+    const flagName = (eqIdx >= 0 ? token.slice(2, eqIdx) : token.slice(2)).toLowerCase();
+    if (FORBIDDEN_PW_SET.has(flagName)) {
+      const err = new Error(
+        `Flag "--${flagName}" is strictly forbidden on CLI argv to prevent shell-history and process-table leaks. Use interactive "slipdex unlock" / "slipdex sealed read" or "slipdex ui" on 127.0.0.1 instead.`
+      );
+      err.exitCode = 2;
+      err.code = 'FORBIDDEN_PASSWORD_FLAG';
+      throw err;
+    }
+  }
+
+  const flags = Object.create(null);
+  const positionals = [];
+  let passthrough = false;
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const token = String(rawArgs[i]);
+    if (passthrough) {
+      positionals.push(token);
+      continue;
+    }
+    if (token === '--') {
+      passthrough = true;
+      continue;
+    }
+    if (token === '-h') {
+      flags.help = true;
+      continue;
+    }
+    if (token === '-v') {
+      flags.version = true;
+      continue;
+    }
+    if (token === '-q') {
+      flags.quiet = true;
+      continue;
+    }
+    if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=');
+      let name;
+      let val;
+      if (eqIdx >= 0) {
+        name = token.slice(2, eqIdx);
+        val = token.slice(eqIdx + 1);
+      } else {
+        name = token.slice(2);
+        if (BOOLEAN_FLAGS.has(name)) {
+          val = true;
+        } else if (i + 1 < rawArgs.length && !String(rawArgs[i + 1]).startsWith('-')) {
+          i += 1;
+          val = String(rawArgs[i]);
+        } else {
+          val = true;
+        }
+      }
+
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
+        const err = new Error(`Forbidden flag name "--${name}".`);
+        err.exitCode = 2;
+        err.code = 'PROTO_POLLUTION_BLOCKED';
+        throw err;
+      }
+
+      if (REPEATABLE_FLAGS.has(name)) {
+        if (!Array.isArray(flags[name])) flags[name] = [];
+        flags[name].push(val);
+      } else {
+        flags[name] = val;
+      }
+      continue;
+    }
+    if (token.startsWith('-') && token.length > 1 && !/^-\d/.test(token)) {
+      const err = new Error(`Unknown short option "${token}". Use long --flags or --help.`);
+      err.exitCode = 2;
+      err.code = 'UNKNOWN_FLAG';
+      throw err;
+    }
+    positionals.push(token);
+  }
+
+  const command = flags.mcp ? 'mcp' : (positionals[0] || (flags.help ? 'help' : ''));
+  const cmdArgs = flags.mcp ? positionals : positionals.slice(1);
+
+  if (command && !Object.prototype.hasOwnProperty.call(COMMAND_ALLOWED_FLAGS, command)) {
+    const knownCmds = new Set(Object.keys(COMMAND_ALLOWED_FLAGS));
+    const suggestion = suggestClosestFlag(command, knownCmds);
+    const hint = suggestion ? ` Did you mean "${suggestion}"?` : '';
+    const err = new Error(`Unknown slipdex command "${command}".${hint}`);
+    err.exitCode = 2;
+    err.code = 'UNKNOWN_COMMAND';
+    throw err;
+  }
+
+  const allowedSet = new Set([
+    ...GLOBAL_FLAGS,
+    ...(COMMAND_ALLOWED_FLAGS[command || 'help'] || []),
+  ]);
+
+  for (const usedFlag of Object.keys(flags)) {
+    if (usedFlag === '__proto__' || usedFlag === 'constructor' || usedFlag === 'prototype') {
+      continue;
+    }
+    if (!allowedSet.has(usedFlag)) {
+      const suggestion = suggestClosestFlag(usedFlag, allowedSet);
+      const hint = suggestion ? ` Did you mean --${suggestion}?` : '';
+      const err = new Error(`Unknown flag "--${usedFlag}"${command ? ` for "${command}"` : ''}.${hint}`);
+      err.exitCode = 2;
+      err.code = 'UNKNOWN_FLAG';
+      throw err;
+    }
+    if (!BOOLEAN_FLAGS.has(usedFlag) && flags[usedFlag] === true) {
+      const err = new Error(`Flag "--${usedFlag}" requires a value.`);
+      err.exitCode = 2;
+      err.code = 'MISSING_FLAG_VALUE';
+      throw err;
+    }
+  }
+
+  return { command, cmdArgs, flags };
+}
+
+function parseJsonStrict(raw, label) {
+  try {
+    return JSON.parse(String(raw ?? ''));
+  } catch {
+    const err = new Error(`Malformed JSON in ${label}`);
+    err.exitCode = 2;
+    err.code = 'INVALID_JSON';
+    throw err;
+  }
+}
+
+function parseProfileValue(field, rawValue) {
+  if (rawValue !== null && typeof rawValue === 'object') return rawValue;
+  const trimmed = String(rawValue ?? '').trim();
+  if (field === 'languages') {
+    if (trimmed.startsWith('[')) return parseJsonStrict(trimmed, 'languages');
+    return trimmed.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  if (field === 'age') {
+    if (trimmed.startsWith('{')) return parseJsonStrict(trimmed, 'age');
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < 0) {
+      throw new Error('age must be a non-negative integer or {"value": <int>, "asOf": "YYYY-MM-DD"}');
+    }
+    return { value: n, asOf: new Date().toISOString().slice(0, 10) };
+  }
+  if (field === 'handles' || field === 'hardware') {
+    return parseJsonStrict(trimmed, field);
+  }
+  return trimmed;
+}
+
+function printHelp(VERSION) {
+  const lines = [
+    `slipdex v${VERSION} - Local-first multi-vault agent memory, revision lineage & visual studio`,
+    '',
+    'USAGE:',
+    '  slipdex <command> [arguments] [flags]',
+    '',
+    'CORE CAPTURE & LINEAGE:',
+    '  remember [text]           Store a slip (--kind, --domain, --vault, --project, --tags, --stdin)',
+    '  gotcha [text]             Store a bug/gotcha slip (--fix, --domain, --tags)',
+    '  decision [text]           Store an architectural decision (--rationale, --alternatives)',
+    '  prefer [text]             Store a preference slip (--domain, --pinned)',
+    '  edit <id>                 CAS-checked edit (--if-rev <n>, --title, --text, --vault)',
+    '  undo <id>                 Restore revision R as head N+1 (--to-rev <r> --if-rev <n>)',
+    '  forget <id>               Reversibly archive slip (--vault, --if-rev)',
+    '  supersede <id> [newText]  Supersede slip with new head & lineage edge',
+    '  link <fromId> <toId>      Create directed edge (--kind supersedes|relates_to|contradicts|...)',
+    '',
+    'RETRIEVAL & PROPOSALS:',
+    '  recall <query>            Hybrid FTS5 BM25 + recency RRF search (--vault, --limit, --no-touch)',
+    '  context-pack [query]      Compile token-budgeted briefing (--project, --budget, --files)',
+    '  proposals <list|approve|reject> [proposalId] [--vault <name>]',
+    '',
+    'PRIVACY VAULTS, IDENTITY CARD, LEASES & SEALED JOURNAL:',
+    '  vault <list|create|policy> [name] [--mode read-write|on-demand] [--tier open|gated|encrypted]',
+    '  profile <show|enable|disable|set|share|candidates|decide> ...',
+    '  sealed <init|append|read> [--stdin] [--receipt <id>]',
+    '  lease <list|grant|revoke> | unlock <vault> | request-access <vault> | lock',
+    '  session <start|stop|status> [--off-the-record]',
+    '',
+    'SESSIONS, FORK CAPSULES, INTEROP & STUDIO UI:',
+    '  sessions <list|show|distill> ...',
+    '  fork <sessionRef> --at-turn <n> [--goal "..."] [--out fork.md]',
+    '  import <path> --from <obsidian|opencode|antigravity|claude-memory|codex|cursor|mcp-memory|native-jsonl>',
+    '  export [path] --format <adapter> | export-md <dir> | export-static <outDir>',
+    '  ui | studio [--port 4377] [--demo] [--no-open]',
+    '  audit [--strict] | audit-stale | handoff <save|show|clear> | stats | doctor | migrate-v1 | setup | --mcp',
+  ];
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function writeOut(data, asJson, humanFormatter) {
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    return;
+  }
+  if (typeof humanFormatter === 'function') {
+    process.stdout.write(`${humanFormatter(data)}\n`);
+    return;
+  }
+  process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+}
+
+export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
+  let parsed;
+  try {
+    parsed = parseArgv(rawArgs);
+  } catch (err) {
+    const code = err.exitCode || 2;
+    process.stderr.write(`[slipdex] ${err.message}\n`);
+    return code;
+  }
+
+  const { command, cmdArgs, flags } = parsed;
+  const asJson = Boolean(flags.json);
+
+  const contracts = await import('../src/contracts.mjs');
+  const {
+    DEFAULT_UI_PORT,
+    SlipdexError,
+    VERSION,
+    detectProvenance,
+    isAgentHarnessEnv,
+    normalizeFiles,
+    normalizeTags,
+    normalizeVaultName,
+  } = contracts;
+
+  function isInteractiveHumanTerminal() {
+    return Boolean(process.stdin.isTTY && process.stdout.isTTY && !isAgentHarnessEnv(process.env));
+  }
+
+  function assertInteractiveHumanCli(actionLabel) {
+    if (!isInteractiveHumanTerminal()) {
+      throw new SlipdexError(
+        'HUMAN_TTY_REQUIRED',
+        `Interactive human terminal required to ${actionLabel}. Agent subprocesses cannot claim human privileges; use "slipdex ui" or "slipdex request-access <vault>".`,
+        { status: 403, exitCode: 1 }
+      );
+    }
+  }
+
+  if (flags.version) {
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify({ name: 'slipdex', version: VERSION })}\n`);
+    } else {
+      process.stdout.write(`${VERSION}\n`);
+    }
+    return 0;
+  }
+
+  if (!command || command === 'help' || flags.help) {
+    printHelp(VERSION);
+    return 0;
+  }
+
+  // Commands that do not need local SQLite store opened upfront
+  if (command === 'setup') {
+    const { setupMcpClient } = await import('../src/mcp.mjs');
+    const client = flags.client || cmdArgs[0];
+    if (!client) {
+      process.stderr.write('[slipdex] setup requires --client <opencode|claude|cursor|windsurf|codex>\n');
+      return 2;
+    }
+    try {
+      const report = setupMcpClient({
+        client: String(client),
+        dryRun: Boolean(flags['dry-run']),
+        configPathOverride: flags.config ? String(flags.config) : undefined,
+      });
+      writeOut(report, asJson, (r) => `Configured MCP client "${r.client}" -> ${r.configPath}${r.dryRun ? ' (dry-run)' : ''}`);
+      return 0;
+    } catch (err) {
+      process.stderr.write(`[slipdex] ${err.message}\n`);
+      return err.exitCode || 1;
+    }
+  }
+
+  if (command === 'export-static') {
+    const outDir = cmdArgs[0];
+    if (!outDir) {
+      process.stderr.write('[slipdex] export-static requires <outDir>\n');
+      return 2;
+    }
+    try {
+      const { exportStaticStudio } = await import('../src/server.mjs');
+      const report = await exportStaticStudio({
+        outDir,
+      });
+      writeOut(report, asJson, (r) => `Exported static Slipdex Studio (${r.filesWritten.length} files) -> ${r.outDir}`);
+      return 0;
+    } catch (err) {
+      process.stderr.write(`[slipdex] ${err.message}\n`);
+      return err.exitCode || 1;
+    }
+  }
+
+  if (command === 'migrate-v1') {
+    const { migrateLegacyBrainDb } = await import('../src/migrate.mjs');
+    const defaultLegacyDb = path.join(os.homedir(), '.gemini', 'config', 'vault', 'brain.db');
+    const defaultHandoffs = path.join(os.homedir(), '.gemini', 'config', 'vault', 'handoffs');
+    const sourceDbPath = String(flags.source || cmdArgs[0] || defaultLegacyDb);
+    const sourceHandoffsDir = flags['handoffs-dir']
+      ? String(flags['handoffs-dir'])
+      : (fs.existsSync(defaultHandoffs) ? defaultHandoffs : undefined);
+    const dataDir = flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined;
+    try {
+      const report = migrateLegacyBrainDb({
+        sourceDbPath,
+        sourceHandoffsDir,
+        dataDir,
+        dryRun: Boolean(flags['dry-run']),
+        offTheRecord: Boolean(flags['off-the-record']),
+        sessionId: flags['session-id'] ? String(flags['session-id']) : undefined,
+        env: process.env,
+      });
+      writeOut(report, asJson);
+      return 0;
+    } catch (err) {
+      if (asJson && err instanceof SlipdexError) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex] ${err.message}\n`);
+      }
+      return err.exitCode || 1;
+    }
+  }
+
+  const [{ createSlipdexStore }, { createProfileStore }, { createSealedStore }, { createLeaseManager }] = await Promise.all([
+    import('../src/store.mjs'),
+    import('../src/profile.mjs'),
+    import('../src/sealed.mjs'),
+    import('../src/leases.mjs'),
+  ]);
+
+  let tempDemoDir = null;
+  let dataDir = flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined;
+  const dbPath = flags.db ? String(flags.db) : undefined;
+  const customSessionDirs = Array.isArray(flags['session-dir']) ? flags['session-dir'].map((d) => path.resolve(String(d))) : [];
+
+  if ((command === 'ui' || command === 'studio') && flags.demo && !dataDir && !dbPath) {
+    const { seedDemoWorkspace } = await import('../src/demo-seed.mjs');
+    tempDemoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slipdex-demo-'));
+    const seeded = seedDemoWorkspace(tempDemoDir);
+    dataDir = seeded.dataDir;
+    customSessionDirs.push(seeded.sessionsDir);
+  } else if ((command === 'ui' || command === 'studio') && flags.demo && dataDir) {
+    if (fs.existsSync(path.join(dataDir, 'catalog.db'))) {
+      process.stderr.write('[slipdex] Refusing to seed --demo into an existing Slipdex data directory. Omit --data-dir or pass a fresh directory.\n');
+      return 2;
+    }
+    const { seedDemoWorkspace } = await import('../src/demo-seed.mjs');
+    const seeded = seedDemoWorkspace(dataDir);
+    customSessionDirs.push(seeded.sessionsDir);
+  }
+
+  const storeOpts = { dataDir, dbPath, env: process.env };
+  const leaseManager = createLeaseManager(storeOpts);
+  const profileStore = createProfileStore({ ...storeOpts, leaseManager });
+  const sealedStore = createSealedStore({ ...storeOpts, leaseManager });
+  const store = createSlipdexStore({
+    ...storeOpts,
+    leaseManager,
+    profileStore,
+    sealedStore,
+  });
+
+  if (flags.human || flags.actor === 'human') {
+    try {
+      assertInteractiveHumanCli('use --human or --actor human');
+    } catch (err) {
+      store.close();
+      profileStore.close();
+      sealedStore.close();
+      if (asJson && err instanceof SlipdexError) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex:${err.code || 'FORBIDDEN'}] ${err.message}\n`);
+      }
+      return err.exitCode || 1;
+    }
+  }
+  const actor = flags.human || flags.actor === 'human' ? 'human' : 'agent';
+  if (flags['human-verified'] && actor !== 'human') {
+    store.close();
+    profileStore.close();
+    sealedStore.close();
+    process.stderr.write('[slipdex:HUMAN_TTY_REQUIRED] Only interactive human terminals may mark slips --human-verified.\n');
+    return 1;
+  }
+  const prov = detectProvenance({
+    env: process.env,
+    actor,
+    sessionId: actor === 'human' && flags['session-id'] ? String(flags['session-id']) : undefined,
+    harness: flags.harness ? String(flags.harness) : undefined,
+    turn: flags.turn !== undefined ? String(flags.turn) : undefined,
+  });
+  const launchFlagOtr = Boolean(flags['off-the-record']);
+  const offTheRecord =
+    launchFlagOtr ||
+    Boolean(leaseManager.isOffTheRecord(process.env, { ...flags, sessionId: prov.sourceSessionId }));
+  const ctx = {
+    actor: prov.sourceActor,
+    sessionId: prov.sourceSessionId,
+    harness: prov.sourceHarness,
+    turn: prov.sourceTurn,
+    offTheRecord,
+  };
+
+  async function resolveWriteInput(positionalText) {
+    let payload = {};
+    if (flags['input-json']) {
+      payload = parseJsonStrict(flags['input-json'], '--input-json');
+    }
+    let stdinText = '';
+    if (flags.stdin) {
+      stdinText = await readStdinUtf8();
+      const trimmedStdin = stdinText.trim();
+      if (!flags['input-json'] && trimmedStdin.startsWith('{') && trimmedStdin.endsWith('}')) {
+        try {
+          const maybeObj = JSON.parse(trimmedStdin);
+          if (maybeObj && typeof maybeObj === 'object' && !Array.isArray(maybeObj) && (maybeObj.text || maybeObj.title || maybeObj.goal)) {
+            payload = { ...maybeObj, ...payload };
+            stdinText = '';
+          }
+        } catch (parseErr) {
+          if (!(parseErr instanceof SyntaxError)) throw parseErr;
+        }
+      }
+    }
+    const combinedTags = normalizeTags([
+      ...(payload.tags ? [payload.tags].flat() : []),
+      ...(flags.tags || []),
+      ...(flags.tag || []),
+    ]);
+    const combinedFiles = normalizeFiles([
+      ...(payload.files ? [payload.files].flat() : []),
+      ...(flags.files || []),
+      ...(flags.file || []),
+    ]);
+    const text = flags.text !== undefined
+      ? String(flags.text)
+      : (stdinText ? stdinText.replace(/\r\n/g, '\n').trimEnd() : (positionalText ?? payload.text ?? ''));
+
+    return {
+      ...payload,
+      title: flags.title !== undefined ? String(flags.title) : payload.title,
+      text,
+      kind: flags.kind !== undefined ? String(flags.kind) : payload.kind,
+      domain: flags.domain !== undefined ? String(flags.domain) : payload.domain,
+      project: flags.project !== undefined ? String(flags.project) : payload.project,
+      vault: flags.vault !== undefined ? String(flags.vault) : payload.vault,
+      fix: flags.fix !== undefined ? String(flags.fix) : payload.fix,
+      rationale: flags.rationale !== undefined ? String(flags.rationale) : payload.rationale,
+      alternatives: flags.alternatives !== undefined ? String(flags.alternatives) : payload.alternatives,
+      tags: combinedTags.length > 0 ? combinedTags : normalizeTags(payload.tags),
+      files: combinedFiles.length > 0 ? combinedFiles : normalizeFiles(payload.files),
+      confidence: flags.confidence !== undefined ? Number(flags.confidence) : payload.confidence,
+      pinned: flags.pinned ? true : (flags.unpinned ? false : payload.pinned),
+      humanVerified: actor === 'human' && Boolean(flags['human-verified'] || payload.humanVerified),
+      allowSecret: Boolean(flags['allow-secret'] || payload.allowSecret),
+    };
+  }
+
+  try {
+    // MCP stdio server
+    if (command === 'mcp') {
+      const { runMcpStdioServer } = await import('../src/mcp.mjs');
+      await runMcpStdioServer({ store, profileStore, leaseManager, customSessionDirs, offTheRecord: launchFlagOtr });
+      return 0;
+    }
+
+    // Studio Web UI server (`ui` / `studio`)
+    if (command === 'ui' || command === 'studio') {
+      assertInteractiveHumanCli('launch the full-privilege Slipdex Studio UI');
+      const { openBrowserSafe, startStudioServer } = await import('../src/server.mjs');
+      const port = flags.port !== undefined
+        ? Number(flags.port)
+        : Number(process.env.SLIPDEX_PORT || DEFAULT_UI_PORT);
+      const started = await startStudioServer({
+        store,
+        profileStore,
+        sealedStore,
+        leaseManager,
+        port,
+        demo: Boolean(flags.demo),
+        offTheRecord: launchFlagOtr,
+        customSessionDirs,
+        writeSessionTokenPath: flags['write-session-token'] ? String(flags['write-session-token']) : null,
+      });
+
+      if (!flags['no-open']) {
+        openBrowserSafe(started.launchUrl);
+      }
+
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({
+          host: started.host,
+          port: started.port,
+          launchUrl: started.launchUrl,
+          demo: Boolean(flags.demo),
+        })}\n`);
+      } else {
+        process.stdout.write(
+          `Slipdex Studio listening on http://${started.host}:${started.port}\nLaunch URL (one-time exchange): ${started.launchUrl}\n`
+        );
+      }
+
+      await new Promise((resolve) => {
+        const stop = () => {
+          void started.close().finally(resolve);
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
+      return 0;
+    }
+
+    // Capture commands (`remember`, `gotcha`, `decision`, `prefer`)
+    if (command === 'remember' || command === 'gotcha' || command === 'decision' || command === 'prefer') {
+      const input = await resolveWriteInput(cmdArgs.join(' ').trim());
+      if (command === 'gotcha') input.kind = 'gotcha';
+      if (command === 'decision') input.kind = 'decision';
+      if (command === 'prefer') input.kind = 'preference';
+
+      if (String(input.vault || '').trim().toLowerCase() === 'sealed-journal') {
+        if (offTheRecord) {
+          throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active');
+        }
+        const sealedRes = sealedStore.append(input.text);
+        writeOut(sealedRes, asJson, (r) => `Sealed into sealed-journal (receipt=${r.receipt})`);
+        return 0;
+      }
+
+      const res = store.rememberSlip(input, ctx);
+      writeOut(res, asJson, (r) => {
+        if (r.action === 'profile-candidate') {
+          return `Routed personal identity note to profile_candidates (${r.candidate?.field || 'field'}) for human review.`;
+        }
+        const badge = r.promoteToCodeGate ? ` [repeat=${r.repeatCount} -> PROMOTE TO CODE GATE]` : '';
+        return `[${r.action}] ${r.vault}#${r.slip?.id ?? 'pending'}: ${r.slip?.title || ''}${badge}`;
+      });
+      return 0;
+    }
+
+    // Edit
+    if (command === 'edit') {
+      const id = Number(cmdArgs[0]);
+      if (!Number.isInteger(id) || id <= 0) {
+        process.stderr.write('[slipdex] edit requires numeric <id>\n');
+        return 2;
+      }
+      if (flags['if-rev'] === undefined) {
+        process.stderr.write('[slipdex] edit requires --if-rev <n>\n');
+        return 2;
+      }
+      const input = await resolveWriteInput(cmdArgs.slice(1).join(' ').trim() || undefined);
+      const vault = normalizeVaultName(input.vault || 'engineering');
+      const patch = { ifRev: Number(flags['if-rev']) };
+      for (const k of ['title', 'text', 'kind', 'domain', 'fix', 'rationale', 'alternatives', 'confidence']) {
+        if (input[k] !== undefined && input[k] !== '') patch[k] = input[k];
+      }
+      if (flags.tags || flags.tag) patch.tags = input.tags;
+      if (flags.files || flags.file) patch.files = input.files;
+      if (flags.pinned) patch.pinned = true;
+      if (flags.unpinned) patch.pinned = false;
+      if (actor === 'human' && flags['human-verified']) patch.humanVerified = true;
+
+      const res = store.editSlip(vault, id, patch, ctx);
+      writeOut(res, asJson);
+      return 0;
+    }
+
+    // Undo
+    if (command === 'undo') {
+      const id = Number(cmdArgs[0]);
+      if (!Number.isInteger(id) || id <= 0 || flags['to-rev'] === undefined || flags['if-rev'] === undefined) {
+        process.stderr.write('[slipdex] undo requires <id> --to-rev <r> --if-rev <n>\n');
+        return 2;
+      }
+      const vault = normalizeVaultName(flags.vault || 'engineering');
+      const res = store.undoSlip(vault, id, {
+        toRev: Number(flags['to-rev']),
+        ifRev: Number(flags['if-rev']),
+      }, ctx);
+      writeOut(res, asJson);
+      return 0;
+    }
+
+    // Forget / Archive
+    if (command === 'forget' || command === 'archive') {
+      const id = Number(cmdArgs[0]);
+      if (!Number.isInteger(id) || id <= 0) {
+        process.stderr.write(`[slipdex] ${command} requires numeric <id>\n`);
+        return 2;
+      }
+      const vault = normalizeVaultName(flags.vault || 'engineering');
+      const ifRev = flags['if-rev'] !== undefined ? Number(flags['if-rev']) : undefined;
+      const res = store.archiveSlip(vault, id, { ifRev }, ctx);
+      writeOut(res, asJson);
+      return 0;
+    }
+
+    // Supersede
+    if (command === 'supersede') {
+      const oldId = Number(cmdArgs[0]);
+      if (!Number.isInteger(oldId) || oldId <= 0) {
+        process.stderr.write('[slipdex] supersede requires numeric <oldId>\n');
+        return 2;
+      }
+      const input = await resolveWriteInput(cmdArgs.slice(1).join(' ').trim());
+      const vault = normalizeVaultName(input.vault || 'engineering');
+      const res = store.supersedeSlip(vault, oldId, input, ctx);
+      writeOut(res, asJson);
+      return 0;
+    }
+
+    // Link
+    if (command === 'link') {
+      const fromId = Number(cmdArgs[0]);
+      const toId = Number(cmdArgs[1]);
+      if (!Number.isInteger(fromId) || !Number.isInteger(toId)) {
+        process.stderr.write('[slipdex] link requires <fromId> <toId>\n');
+        return 2;
+      }
+      const vault = normalizeVaultName(flags.vault || 'engineering');
+      const edgeKind = String(flags['edge-kind'] || flags.kind || 'relates_to');
+      const res = store.linkSlips(vault, {
+        fromId,
+        toId,
+        edgeKind,
+        label: flags.label ? String(flags.label) : undefined,
+        validFrom: flags['valid-from'] !== undefined ? Number(flags['valid-from']) : undefined,
+        validUntil: flags['valid-until'] !== undefined ? Number(flags['valid-until']) : undefined,
+      }, ctx);
+      writeOut(res, asJson);
+      return 0;
+    }
+
+    // Recall
+    if (command === 'recall') {
+      const query = cmdArgs.join(' ').trim();
+      const res = store.recallSlips(query, {
+        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
+        project: flags.project ? String(flags.project) : undefined,
+        kind: flags.kind ? String(flags.kind) : undefined,
+        domain: flags.domain ? String(flags.domain) : undefined,
+        tags: normalizeTags([...(flags.tags || []), ...(flags.tag || [])]),
+        limit: flags.limit !== undefined ? Number(flags.limit) : 8,
+        includeSuperseded: Boolean(flags['include-superseded']),
+        noTouch: Boolean(flags['no-touch']) || offTheRecord,
+        ctx,
+      });
+      writeOut(res, asJson, (r) => {
+        if (!r.hits || r.hits.length === 0) return 'No matching slips.';
+        return r.hits
+          .map((h) => `[${h.vault || 'engineering'}#${h.id} · ${h.kind} · ${h.domain}] ${h.title}\n  ${h.text}`)
+          .join('\n\n');
+      });
+      return 0;
+    }
+
+    // Context-Pack
+    if (command === 'context-pack') {
+      const query = cmdArgs.join(' ').trim();
+      const dedupeRulesFiles = flags['dedupe-rules']
+        ? String(flags['dedupe-rules']).split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      const sharedProfile = profileStore.getAgentProjection({ offTheRecord, sessionId: ctx.sessionId });
+      const res = store.buildContextPack(query, {
+        project: flags.project ? String(flags.project) : undefined,
+        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
+        domain: flags.domain ? String(flags.domain) : undefined,
+        files: normalizeFiles([...(flags.files || []), ...(flags.file || [])]),
+        budget: flags.budget !== undefined ? Number(flags.budget) : 1200,
+        includeSuperseded: Boolean(flags['include-superseded']),
+        dedupeRulesFiles,
+        sharedProfile,
+        ctx,
+      });
+      writeOut(res, asJson, (r) => r.markdown || '<!-- empty context-pack -->');
+      return 0;
+    }
+
+    // List / Show slips
+    if (command === 'list' || command === 'slips') {
+      const vault = normalizeVaultName(flags.vault || 'engineering');
+      const res = store.listSlips({
+        vault,
+        state: flags.status ? String(flags.status) : 'active',
+        kind: flags.kind ? String(flags.kind) : undefined,
+        domain: flags.domain ? String(flags.domain) : undefined,
+        tag: flags.tag ? String(Array.isArray(flags.tag) ? flags.tag[0] : flags.tag) : undefined,
+        limit: flags.limit !== undefined ? Number(flags.limit) : 50,
+        cursor: flags.cursor !== undefined ? Number(flags.cursor) : 0,
+        ctx,
+      });
+      writeOut(res, asJson);
+      return 0;
+    }
+
+    if (command === 'show' || command === 'get') {
+      const id = Number(cmdArgs[0]);
+      if (!Number.isInteger(id) || id <= 0) {
+        process.stderr.write(`[slipdex] ${command} requires numeric <id>\n`);
+        return 2;
+      }
+      const vault = normalizeVaultName(flags.vault || 'engineering');
+      writeOut(store.getSlip(vault, id, ctx), asJson);
+      return 0;
+    }
+
+    // Proposals
+    if (command === 'proposals') {
+      const sub = cmdArgs[0] || 'list';
+      if (sub === 'list') {
+        const list = store.listProposals({
+          vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
+          status: flags.status ? String(flags.status) : 'pending',
+          ctx,
+        });
+        writeOut({ proposals: list }, asJson);
+        return 0;
+      }
+      if (sub === 'approve' || sub === 'reject') {
+        assertInteractiveHumanCli(`${sub} memory proposals`);
+        const proposalId = cmdArgs[1];
+        if (!proposalId) {
+          process.stderr.write(`[slipdex] proposals ${sub} requires <proposalId>\n`);
+          return 2;
+        }
+        const vault = normalizeVaultName(flags.vault || 'engineering');
+        const outcome = sub === 'approve' ? 'accepted' : 'rejected';
+        const res = store.decideProposal(vault, proposalId, { outcome }, { ...ctx, actor: 'human' });
+        writeOut(res, asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown proposals subcommand "${sub}" (expected list|approve|reject)\n`);
+      return 2;
+    }
+
+    // Vaults
+    if (command === 'vault') {
+      const sub = cmdArgs[0] || 'list';
+      if (sub === 'list') {
+        const vaults = store.listVaults({
+          includeSealed: actor === 'human' && Boolean(flags['include-sealed']),
+          sessionContext: ctx,
+        });
+        writeOut({ vaults }, asJson);
+        return 0;
+      }
+      if (sub === 'create') {
+        if (offTheRecord) {
+          throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active', {
+            status: 403,
+            exitCode: 1,
+          });
+        }
+        const name = cmdArgs[1];
+        if (!name) {
+          process.stderr.write('[slipdex] vault create requires <name>\n');
+          return 2;
+        }
+        const v = store.ensureVault(
+          normalizeVaultName(name),
+          {
+            mode: String(flags.mode || 'on-demand'),
+            encryptionTier: String(flags['encryption-tier'] || flags.tier || 'open'),
+          },
+          ctx
+        );
+        writeOut({ vault: v }, asJson);
+        return 0;
+      }
+      if (sub === 'policy') {
+        assertInteractiveHumanCli('modify vault security policy');
+        if (offTheRecord) {
+          throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active', {
+            status: 403,
+            exitCode: 1,
+          });
+        }
+        const name = cmdArgs[1];
+        if (!name) {
+          process.stderr.write('[slipdex] vault policy requires <name>\n');
+          return 2;
+        }
+        const v = store.setVaultPolicy(
+          normalizeVaultName(name),
+          {
+            mode: flags.mode ? String(flags.mode) : undefined,
+            encryptionTier: (flags['encryption-tier'] || flags.tier)
+              ? String(flags['encryption-tier'] || flags.tier)
+              : undefined,
+          },
+          ctx
+        );
+        writeOut({ vault: v }, asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown vault subcommand "${sub}" (expected list|create|policy)\n`);
+      return 2;
+    }
+
+    // Personal Identity Card (`profile`)
+    if (command === 'profile') {
+      const sub = cmdArgs[0] || 'show';
+      if (sub === 'show') {
+        if (actor === 'human') {
+          writeOut(profileStore.getHumanView({ offTheRecord, sessionId: ctx.sessionId }), asJson);
+        } else {
+          writeOut({
+            sharedProfile: profileStore.getAgentProjection({ offTheRecord, sessionId: ctx.sessionId }),
+            markdown: profileStore.formatMarkdownProjection({ offTheRecord, sessionId: ctx.sessionId }),
+          }, asJson);
+        }
+        return 0;
+      }
+      if (sub === 'enable' || sub === 'disable') {
+        assertInteractiveHumanCli(`${sub} the personal identity card`);
+        writeOut(profileStore.setCardEnabled(sub === 'enable', { actor: 'human', offTheRecord, sessionId: ctx.sessionId }), asJson);
+        return 0;
+      }
+      if (sub === 'set') {
+        assertInteractiveHumanCli('update personal profile fields');
+        const field = cmdArgs[1];
+        if (!field) {
+          process.stderr.write('[slipdex] profile set requires <field> [value|--stdin]\n');
+          return 2;
+        }
+        const cryptoMode = profileStore.getCryptoMode();
+        if (flags.stdin && cryptoMode === 'passphrase') {
+          throw new SlipdexError(
+            'STDIN_PASSPHRASE_CONFLICT',
+            'Cannot combine --stdin with a passphrase-locked profile because interactive TTY passphrase entry is required. Pass the value directly or use "slipdex ui".',
+            { status: 400, exitCode: 2 }
+          );
+        }
+        let rawVal;
+        if (flags['input-json']) {
+          rawVal = parseJsonStrict(flags['input-json'], '--input-json');
+        } else if (flags.stdin) {
+          rawVal = (await readStdinUtf8()).trim();
+        } else {
+          rawVal = cmdArgs.slice(2).join(' ');
+        }
+        const parsedValue = parseProfileValue(field, rawVal);
+        let passphrase;
+        if (cryptoMode === 'passphrase' && process.stdin.isTTY) {
+          passphrase = await leaseManager.promptPassphraseInteractive('Profile passphrase: ');
+        }
+        profileStore.setField(field, parsedValue, {
+          shareWithAgents: Boolean(flags.share),
+          confirmShare: Boolean(flags['confirm-share'] || flags.share),
+          passphrase: passphrase || undefined,
+          actor: 'human',
+          offTheRecord,
+          sessionId: ctx.sessionId,
+        });
+        writeOut(profileStore.getHumanView({ passphrase: passphrase || undefined, offTheRecord, sessionId: ctx.sessionId }), asJson);
+        return 0;
+      }
+      if (sub === 'share') {
+        assertInteractiveHumanCli('toggle personal profile sharing');
+        const field = cmdArgs[1];
+        const toggle = String(cmdArgs[2] ?? 'on').toLowerCase();
+        if (!field) {
+          process.stderr.write('[slipdex] profile share requires <field> <on|off>\n');
+          return 2;
+        }
+        const shareOn = toggle === 'on' || toggle === 'true' || toggle === '1';
+        let passphrase;
+        if (shareOn && profileStore.getCryptoMode() === 'passphrase' && process.stdin.isTTY) {
+          passphrase = await leaseManager.promptPassphraseInteractive('Profile passphrase: ');
+        }
+        profileStore.setFieldShare(field, shareOn, {
+          passphrase: passphrase || undefined,
+          actor: 'human',
+          offTheRecord,
+          sessionId: ctx.sessionId,
+        });
+        writeOut(profileStore.getHumanView({ passphrase: passphrase || undefined, offTheRecord, sessionId: ctx.sessionId }), asJson);
+        return 0;
+      }
+      if (sub === 'set-passphrase') {
+        assertInteractiveHumanCli('set or rotate the personal profile passphrase');
+        const currentPw = profileStore.getCryptoMode() === 'passphrase'
+          ? await leaseManager.promptPassphraseInteractive('Current profile passphrase: ')
+          : '';
+        const nextPw = await leaseManager.promptPassphraseInteractive('New profile passphrase: ');
+        writeOut(
+          profileStore.setProfilePassphrase(nextPw, {
+            currentPassphrase: currentPw || undefined,
+            actor: 'human',
+            offTheRecord,
+            sessionId: ctx.sessionId,
+          }),
+          asJson
+        );
+        return 0;
+      }
+      if (sub === 'candidates') {
+        assertInteractiveHumanCli('inspect pending profile candidates');
+        const passphrase = profileStore.getCryptoMode() === 'passphrase' && process.stdin.isTTY
+          ? await leaseManager.promptPassphraseInteractive('Profile passphrase: ')
+          : undefined;
+        const view = profileStore.getHumanView({ passphrase: passphrase || undefined, offTheRecord, sessionId: ctx.sessionId });
+        writeOut({ candidates: view.candidates || [] }, asJson);
+        return 0;
+      }
+      if (sub === 'decide') {
+        assertInteractiveHumanCli('decide pending profile candidates');
+        const candidateId = cmdArgs[1];
+        const rawOutcome = String(flags.outcome || cmdArgs[2] || '').toLowerCase();
+        const outcome = rawOutcome.startsWith('approv') ? 'approved' : (rawOutcome.startsWith('reject') ? 'rejected' : '');
+        if (!candidateId || !outcome) {
+          process.stderr.write('[slipdex] profile decide requires <candidateId> --outcome <approved|rejected>\n');
+          return 2;
+        }
+        let passphrase;
+        if (outcome === 'approved' && profileStore.getCryptoMode() === 'passphrase' && process.stdin.isTTY) {
+          passphrase = await leaseManager.promptPassphraseInteractive('Profile passphrase: ');
+        }
+        profileStore.decideCandidate(candidateId, {
+          outcome,
+          shareWithAgents: Boolean(flags.share),
+          passphrase: passphrase || undefined,
+          actor: 'human',
+          offTheRecord,
+          sessionId: ctx.sessionId,
+        });
+        writeOut(profileStore.getHumanView({ passphrase: passphrase || undefined, offTheRecord, sessionId: ctx.sessionId }), asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown profile subcommand "${sub}"\n`);
+      return 2;
+    }
+
+    // Sealed Journal (`sealed`)
+    if (command === 'sealed') {
+      const sub = cmdArgs[0];
+      const currentOtr = () =>
+        Boolean(flags['off-the-record']) ||
+        Boolean(leaseManager.isOffTheRecord(process.env, { ...flags, sessionId: prov.sourceSessionId }));
+      if (sub === 'init') {
+        assertInteractiveHumanCli('initialize sealed-journal passphrase');
+        if (currentOtr()) {
+          throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active', {
+            status: 403,
+            exitCode: 1,
+          });
+        }
+        const passphrase = await leaseManager.promptPassphraseInteractive('Set sealed-journal passphrase: ');
+        writeOut(sealedStore.initialize(passphrase, { offTheRecord: currentOtr(), sessionId: ctx.sessionId }), asJson);
+        return 0;
+      }
+      if (sub === 'append') {
+        if (currentOtr()) {
+          throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active', {
+            status: 403,
+            exitCode: 1,
+          });
+        }
+        const text = flags.stdin ? (await readStdinUtf8()).trimEnd() : cmdArgs.slice(1).join(' ');
+        writeOut(sealedStore.append(text, { offTheRecord: currentOtr(), sessionId: ctx.sessionId }), asJson);
+        return 0;
+      }
+      if (sub === 'read') {
+        assertInteractiveHumanCli('read sealed-journal entries');
+        const passphrase = await leaseManager.promptPassphraseInteractive('Sealed-journal passphrase: ');
+        const entries = sealedStore.unlockAndRead(passphrase, {
+          receipt: flags.receipt ? String(flags.receipt) : undefined,
+        });
+        writeOut({ entries }, asJson);
+        return 0;
+      }
+      process.stderr.write('[slipdex] sealed requires <init|append|read>\n');
+      return 2;
+    }
+
+    // Custody, Leases & Off-the-Record Sessions
+    if (command === 'unlock') {
+      assertInteractiveHumanCli('unlock vaults directly (agents must use "slipdex request-access <vault>")');
+      if (offTheRecord) {
+        throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Cannot persist new vault leases while off-the-record is active', {
+          status: 403,
+          exitCode: 1,
+        });
+      }
+      const vault = normalizeVaultName(cmdArgs[0]);
+      const vaults = store.listVaults({ sessionContext: { actor: 'human' } });
+      const meta = vaults.find((v) => v.name === vault);
+      let passphrase = '';
+      if (meta && meta.encryptionTier === 'encrypted') {
+        passphrase = await leaseManager.promptPassphraseInteractive(`Passphrase for vault "${vault}": `);
+      }
+      let derivedKeyBuf = null;
+      if (passphrase) {
+        const { derivePassphraseKey } = await import('../src/crypto.mjs');
+        derivedKeyBuf = derivePassphraseKey(passphrase).key;
+      }
+      const lease = leaseManager.grantLease({
+        vault,
+        sessionId: flags['session-id'] ? String(flags['session-id']) : '*',
+        scope: flags.scope ? String(flags.scope) : 'read',
+        allowedTags: normalizeTags([...(flags.tags || []), ...(flags.tag || [])]),
+        ttlMs: parseDurationMs(flags.ttl, 1_800_000),
+        derivedKeyBuf,
+        actor: 'human',
+        offTheRecord,
+      });
+      writeOut(lease, asJson);
+      return 0;
+    }
+
+    if (command === 'request-access') {
+      if (offTheRecord) {
+        throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Cannot persist new vault leases while off-the-record is active', {
+          status: 403,
+          exitCode: 1,
+        });
+      }
+      const vault = normalizeVaultName(cmdArgs[0]);
+      const res = await leaseManager.requestOutOfBandAccess({
+        vault,
+        reason: flags.reason ? String(flags.reason) : 'Agent requested temporary vault access',
+        sessionId: prov.sourceSessionId,
+        ttlMs: parseDurationMs(flags.ttl, 1_800_000),
+        offTheRecord,
+      });
+      writeOut(res, asJson);
+      return res.approved ? 0 : 1;
+    }
+
+    if (command === 'lock') {
+      writeOut(leaseManager.panicLockAll(), asJson);
+      return 0;
+    }
+
+    if (command === 'lease') {
+      const sub = cmdArgs[0] || 'list';
+      if (sub === 'list') {
+        const allLeases = leaseManager.listActiveLeases();
+        const isPureHumanTty = Boolean(process.stdin.isTTY && process.stdout.isTTY && !isAgentHarnessEnv(process.env));
+        const visibleLeases = isPureHumanTty
+          ? allLeases
+          : allLeases
+              .filter((l) => l.sessionId === '*' || l.sessionId === prov.sourceSessionId)
+              .map(({ sessionId: rawSid, ...rest }) => ({
+                ...rest,
+                sessionId: rawSid === '*' ? '*' : '<self>',
+              }));
+        writeOut({ leases: visibleLeases }, asJson);
+        return 0;
+      }
+      if (sub === 'grant') {
+        assertInteractiveHumanCli('grant vault leases directly (agents must use "slipdex request-access <vault>")');
+        if (offTheRecord) {
+          throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Cannot persist new vault leases while off-the-record is active', {
+            status: 403,
+            exitCode: 1,
+          });
+        }
+        const vault = normalizeVaultName(cmdArgs[1]);
+        const lease = leaseManager.grantLease({
+          vault,
+          sessionId: flags['session-id'] ? String(flags['session-id']) : '*',
+          scope: flags.scope ? String(flags.scope) : 'read',
+          allowedTags: normalizeTags([...(flags.tags || []), ...(flags.tag || [])]),
+          ttlMs: parseDurationMs(flags.ttl, 1_800_000),
+          actor: 'human',
+          offTheRecord,
+        });
+        writeOut(lease, asJson);
+        return 0;
+      }
+      if (sub === 'revoke') {
+        assertInteractiveHumanCli('revoke vault leases');
+        writeOut({ revoked: leaseManager.revokeLease(cmdArgs[1]) }, asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown lease subcommand "${sub}"\n`);
+      return 2;
+    }
+
+    if (command === 'session') {
+      const sub = cmdArgs[0] || 'status';
+      const explicitSessionId = flags['session-id'] ? String(flags['session-id']) : undefined;
+      if (sub === 'start') {
+        const res = leaseManager.startOffTheRecordSession({
+          sessionId: explicitSessionId,
+          ttlMs: parseDurationMs(flags.ttl, 14_400_000),
+        });
+        writeOut({ offTheRecord: true, ...res }, asJson);
+        return 0;
+      }
+      if (sub === 'stop') {
+        assertInteractiveHumanCli('stop an off-the-record session');
+        if (typeof leaseManager.stopOffTheRecordSession === 'function') {
+          leaseManager.stopOffTheRecordSession({
+            sessionId: explicitSessionId,
+            clearAll: Boolean(flags.all),
+            actor: 'human',
+          });
+        }
+        writeOut({
+          offTheRecord: Boolean(
+            leaseManager.isOffTheRecord(process.env, explicitSessionId ? { ...flags, sessionId: explicitSessionId } : flags)
+          ),
+        }, asJson);
+        return 0;
+      }
+      if (sub === 'status') {
+        writeOut({
+          offTheRecord: Boolean(
+            leaseManager.isOffTheRecord(process.env, explicitSessionId ? { ...flags, sessionId: explicitSessionId } : flags)
+          ),
+          provenance: prov,
+          activeLeases: leaseManager.listActiveLeases().length,
+        }, asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown session subcommand "${sub}"\n`);
+      return 2;
+    }
+
+    // Sessions & Fork Capsules
+    if (command === 'sessions') {
+      const { discoverSessions, distillTurnToSlip, readSessionTimeline } = await import('../src/sessions.mjs');
+      const sub = cmdArgs[0] || 'list';
+      if (sub === 'list') {
+        const sessions = discoverSessions({
+          customDirs: customSessionDirs,
+          harnessFilter: flags.harness ? String(flags.harness) : undefined,
+          limit: flags.limit !== undefined ? Number(flags.limit) : 40,
+          store,
+          ctx,
+        });
+        writeOut({ sessions }, asJson);
+        return 0;
+      }
+      if (sub === 'show') {
+        const ref = cmdArgs[1];
+        if (!ref) {
+          process.stderr.write('[slipdex] sessions show requires <sessionRef>\n');
+          return 2;
+        }
+        writeOut(readSessionTimeline(ref, { customDirs: customSessionDirs, store, ctx }), asJson);
+        return 0;
+      }
+      if (sub === 'distill') {
+        const ref = cmdArgs[1];
+        const turnIdx = flags['turn-index'] !== undefined ? Number(flags['turn-index']) : Number(cmdArgs[2]);
+        if (!ref || !Number.isInteger(turnIdx)) {
+          process.stderr.write('[slipdex] sessions distill requires <sessionRef> --turn-index <n>\n');
+          return 2;
+        }
+        const res = distillTurnToSlip({
+          store,
+          sessionRef: ref,
+          turnIndex: turnIdx,
+          vault: flags.vault ? normalizeVaultName(String(flags.vault)) : 'engineering',
+          kind: flags.kind ? String(flags.kind) : 'decision',
+          domain: flags.domain ? String(flags.domain) : 'general',
+          customTitle: flags.title ? String(flags.title) : undefined,
+          customText: flags.text ? String(flags.text) : undefined,
+          fix: flags.fix ? String(flags.fix) : undefined,
+          rationale: flags.rationale ? String(flags.rationale) : undefined,
+          tags: normalizeTags([...(flags.tags || []), ...(flags.tag || [])]),
+          customDirs: customSessionDirs,
+          ctx,
+        });
+        writeOut(res, asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown sessions subcommand "${sub}"\n`);
+      return 2;
+    }
+
+    if (command === 'fork') {
+      const { compileForkCapsule } = await import('../src/sessions.mjs');
+      const sessionRef = cmdArgs[0];
+      const rawTurn = flags['at-turn'] ?? flags['up-to-turn'];
+      if (!sessionRef || rawTurn === undefined) {
+        process.stderr.write('[slipdex] fork requires <sessionRef> --at-turn <n>\n');
+        return 2;
+      }
+      const capsule = await compileForkCapsule({
+        store,
+        sessionRef,
+        upToTurn: Number(rawTurn),
+        branchGoal: flags.goal ? String(flags.goal) : '',
+        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : 'engineering',
+        budget: flags.budget !== undefined ? Number(flags.budget) : 1000,
+        outPath: flags.out ? String(flags.out) : undefined,
+        customDirs: customSessionDirs,
+        spawnAntigravity: Boolean(flags['spawn-antigravity']),
+        env: process.env,
+        ctx,
+      });
+      writeOut(capsule, asJson, (c) => c.markdown);
+      return 0;
+    }
+
+    // Interop Import / Export
+    if (command === 'import') {
+      if (offTheRecord && !flags['dry-run']) {
+        throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active', {
+          status: 403,
+          exitCode: 1,
+        });
+      }
+      const { importExternal } = await import('../src/interop.mjs');
+      const sourcePath = cmdArgs[0];
+      const format = String(flags.from || flags.format || 'native-jsonl');
+      if (!sourcePath) {
+        process.stderr.write('[slipdex] import requires <sourcePath>\n');
+        return 2;
+      }
+      const report = importExternal({
+        store,
+        profileStore,
+        sourcePath,
+        format,
+        vault: normalizeVaultName(flags.vault || 'engineering'),
+        dryRun: Boolean(flags['dry-run']),
+        allowSecret: Boolean(flags['allow-secret']),
+        ctx: isInteractiveHumanTerminal() ? { ...ctx, actor: 'import' } : ctx,
+      });
+      writeOut(report, asJson);
+      return 0;
+    }
+
+    if (command === 'export' || command === 'export-md') {
+      if (offTheRecord && !flags['dry-run']) {
+        throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Exports to disk are blocked while off-the-record is active', {
+          status: 403,
+          exitCode: 1,
+        });
+      }
+      const { exportExternal } = await import('../src/interop.mjs');
+      const targetPath = cmdArgs[0] || (flags.out ? String(flags.out) : '');
+      if (!targetPath) {
+        process.stderr.write(`[slipdex] ${command} requires <targetPath>\n`);
+        return 2;
+      }
+      const format = command === 'export-md' ? 'obsidian' : String(flags.format || 'native-jsonl');
+      const report = exportExternal({
+        store,
+        profileStore,
+        targetPath,
+        format,
+        vault: normalizeVaultName(flags.vault || 'engineering'),
+        project: flags.project ? String(flags.project) : undefined,
+        includeSharedProfile: Boolean(flags['include-shared-profile']),
+        dryRun: Boolean(flags['dry-run']),
+        ctx,
+      });
+      writeOut(report, asJson);
+      return 0;
+    }
+
+    // Audit & Staleness & Stats & Doctor & Handoffs
+    if (command === 'audit') {
+      const target = cmdArgs[0] || undefined;
+      const strict = Boolean(flags.strict);
+      const report = store.runAudit({
+        target,
+        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
+        workspaceRoot: flags['workspace-root'] ? String(flags['workspace-root']) : process.cwd(),
+        strict,
+        ctx,
+      });
+      writeOut(report, asJson);
+      const hasErrors = (report.errors && report.errors.length > 0) || report.ok === false;
+      const hasStrictWarnings = strict && report.warnings && report.warnings.length > 0;
+      return hasErrors || hasStrictWarnings ? 1 : 0;
+    }
+
+    if (command === 'audit-stale') {
+      const vault = flags.vault
+        ? normalizeVaultName(String(flags.vault))
+        : (flags.project && flags.project !== 'global' ? normalizeVaultName(`project:${flags.project}`) : undefined);
+      const report = store.runAuditStale({
+        vault,
+        domain: flags.domain ? String(flags.domain) : undefined,
+        ctx,
+      });
+      writeOut(report, asJson);
+      return 0;
+    }
+
+    if (command === 'handoff') {
+      const sub = cmdArgs[0] || 'show';
+      const defaultProj = path.basename(process.cwd());
+      if (sub === 'save') {
+        let extra = {};
+        if (flags['input-json']) extra = parseJsonStrict(flags['input-json'], '--input-json');
+        else if (flags.stdin) extra = parseJsonStrict(await readStdinUtf8(), 'stdin');
+        const splitItems = (arr) => (arr || [])
+          .flatMap((v) => String(v).split(/[;,]+/))
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const saved = store.handoffSave({
+          ...extra,
+          project: flags.project ? String(flags.project) : (extra.project || defaultProj),
+          goal: flags.goal ? String(flags.goal) : (extra.goal || ''),
+          summary: flags.summary ? String(flags.summary) : (extra.summary || ''),
+          done: flags.done ? splitItems(flags.done) : (extra.done || []),
+          next: flags.next ? splitItems(flags.next) : (extra.next || []),
+          files: normalizeFiles([...(flags.files || []), ...(flags.file || []), ...(extra.files || [])]),
+          branch: flags.branch ? String(flags.branch) : extra.branch,
+        }, ctx);
+        if (flags.out) {
+          fs.writeFileSync(path.resolve(String(flags.out)), `# Handoff: ${saved.project || defaultProj}\n\nGoal: ${saved.goal || ''}\n`, 'utf8');
+        }
+        writeOut(saved, asJson);
+        return 0;
+      }
+      if (sub === 'show') {
+        const proj = String(flags.project || cmdArgs[1] || defaultProj);
+        writeOut(store.handoffShow(proj, ctx), asJson);
+        return 0;
+      }
+      if (sub === 'clear') {
+        const proj = String(flags.project || cmdArgs[1] || defaultProj);
+        writeOut(store.handoffClear(proj, ctx), asJson);
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown handoff subcommand "${sub}"\n`);
+      return 2;
+    }
+
+    if (command === 'stats') {
+      writeOut(store.getStats({
+        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
+        ctx,
+      }), asJson);
+      return 0;
+    }
+
+    if (command === 'doctor') {
+      const report = store.doctor();
+      writeOut(report, asJson);
+      return report.ok === false ? 1 : 0;
+    }
+
+    return 2;
+  } catch (err) {
+    if (err instanceof SlipdexError) {
+      if (asJson) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex:${err.code}] ${err.detail || err.message}${err.hint ? ` (${err.hint})` : ''}\n`);
+      }
+      return err.exitCode || 1;
+    }
+    process.stderr.write(`[slipdex] ${err?.message || String(err)}\n`);
+    return err?.exitCode || 1;
+  } finally {
+    store.close();
+    profileStore.close();
+    sealedStore.close();
+    if (tempDemoDir) {
+      fs.rmSync(tempDemoDir, { recursive: true, force: true });
+    }
+  }
+}
+
+const isDirectEntry = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectEntry) {
+  runSlipdexCli().then(
+    (code) => process.exit(code),
+    (err) => {
+      process.stderr.write(`[slipdex] Fatal error: ${err?.message || String(err)}\n`);
+      process.exit(1);
+    }
+  );
+}

@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+import { runSlipdexCli } from './slipdex.mjs';
+
+const LEGACY_BRAIN_COMMANDS = new Set([
+  'remember',
+  'gotcha',
+  'decision',
+  'prefer',
+  'supersede',
+  'recall',
+  'context-pack',
+  'audit',
+  'audit-stale',
+  'handoff',
+  'stats',
+  'forget',
+  'export',
+  'export-md',
+  'import',
+  'help',
+]);
+
+/**
+ * Translate legacy `brain` v1.1 CLI arguments seamlessly into `slipdex` v0.1.0 flags.
+ * @param {string[]} rawArgs
+ * @returns {string[]}
+ */
+export function translateLegacyBrainArgs(rawArgs) {
+  const out = [];
+  let hasDbOrHome = false;
+  let hasFromOrFormat = false;
+  const cmd = rawArgs[0] || '';
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = String(rawArgs[i]);
+    if (arg === '--db' || arg.startsWith('--db=') || arg === '--data-dir' || arg.startsWith('--data-dir=')) {
+      hasDbOrHome = true;
+    }
+    if (arg === '--from' || arg.startsWith('--from=') || arg === '--format' || arg.startsWith('--format=')) {
+      hasFromOrFormat = true;
+    }
+    if (arg === '--immutable') {
+      out.push('--human-verified', '--human');
+      continue;
+    }
+    if (arg === '--force-human') {
+      out.push('--human');
+      continue;
+    }
+    out.push(arg);
+  }
+
+  if (!hasDbOrHome && process.env.BRAIN_DB_PATH) {
+    out.push('--db', process.env.BRAIN_DB_PATH);
+  }
+  if (cmd === 'import' && !hasFromOrFormat) {
+    out.push('--from', 'native-jsonl');
+  }
+  if (cmd === 'export' && !hasFromOrFormat) {
+    out.push('--format', 'native-jsonl');
+  }
+  return out;
+}
+
+export async function runBrainShim(rawArgs = process.argv.slice(2)) {
+  if (process.env.SLIPDEX_QUIET_SHIM !== '1') {
+    process.stderr.write('[slipdex] Deprecation notice: "brain" is deprecated; migrate to "slipdex" (run "slipdex migrate-v1").\n');
+  }
+  const first = rawArgs[0] || '';
+  if (first && !first.startsWith('-') && !LEGACY_BRAIN_COMMANDS.has(first)) {
+    process.stderr.write(`[slipdex] Legacy "brain" shim supports v1.1 commands only; run "slipdex ${first}" directly.\n`);
+    return 2;
+  }
+  const translated = translateLegacyBrainArgs(rawArgs);
+  return runSlipdexCli(translated);
+}
+
+const isDirectEntry = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectEntry) {
+  runBrainShim().then(
+    (code) => process.exit(code),
+    (err) => {
+      process.stderr.write(`[slipdex] Fatal shim error: ${err?.message || String(err)}\n`);
+      process.exit(1);
+    }
+  );
+}
