@@ -90,6 +90,7 @@ const BOOLEAN_FLAGS = new Set([
   'all',
   'singleton',
   'desktop',
+  'no-desktop',
 ]);
 
 const REPEATABLE_FLAGS = new Set([
@@ -170,7 +171,7 @@ const COMMAND_ALLOWED_FLAGS = {
   ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
   studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
   desktop: ['idle-timeout', 'port', 'shortcut-dir', 'platform', 'no-open', 'dry-run'],
-  init: ['clients', 'client', 'workspace', 'desktop', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run'],
+  init: ['clients', 'client', 'workspace', 'desktop', 'no-desktop', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run'],
   audit: ['vault', 'workspace-root', 'strict'],
   'audit-stale': ['vault', 'project', 'domain'],
   handoff: ['project', 'goal', 'summary', 'done', 'next', 'files', 'file', 'branch', 'out', 'stdin', 'input-json'],
@@ -445,7 +446,7 @@ function printHelp(VERSION) {
     '  session <start|stop|status> [--off-the-record]',
     '',
     'SESSIONS, HARVESTING, ONBOARDING, DESKTOP & STUDIO UI:',
-    '  init                      Configure MCP + SKILL.md across agent harnesses (--clients, --workspace, --desktop)',
+    '  init                      Configure MCP + SKILL.md + Desktop icon across harnesses (--clients, --workspace, --no-desktop)',
     '  harvest                   Idempotently harvest past chat sessions (--since, --agent-pack, --apply-pack)',
     '  desktop <install|uninstall|open|status> [--idle-timeout 30m] [--shortcut-dir <dir>]',
     '  sessions <list|show|distill|harvest> ...',
@@ -527,10 +528,13 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
   if (command === 'init') {
     const { runOnboardInit } = await import('../src/onboard.mjs');
     try {
+      const installDesktop = flags['no-desktop']
+        ? false
+        : (flags.desktop !== undefined ? Boolean(flags.desktop) : !Boolean(process.env.CI));
       const report = runOnboardInit({
         clients: flags.clients || flags.client,
         workspace: flags.workspace ? String(flags.workspace) : undefined,
-        desktop: Boolean(flags.desktop),
+        desktop: installDesktop,
         idleTimeout: flags['idle-timeout'] !== undefined ? String(flags['idle-timeout']) : '30m',
         port: flags.port !== undefined ? Number(flags.port) : undefined,
         shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
@@ -544,8 +548,10 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       writeOut(
         report,
         asJson,
-        (r) =>
-          `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`
+        (r) => [
+          `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`,
+          ...(r.desktop?.shortcutPaths?.length ? [`Desktop Studio shortcut: ${r.desktop.shortcutPaths.join(', ')}`] : []),
+        ].join('\n')
       );
       return report.ok === false ? 1 : 0;
     } catch (err) {

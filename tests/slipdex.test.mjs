@@ -2413,8 +2413,28 @@ test('slipdex init configures all 6 agent harnesses inside isolated --home, reso
     const second = parseJsonSafe(cliSecond.stdout);
     assert.equal(second.workspace.changed, false, 'Second init run must not rewrite AGENTS.md');
     assert.equal(second.clients.every((c) => c.mcpChanged === false && c.skillChanged === false), true, 'Second init run must report 0 changes across all 6 harnesses');
+    assert.equal(second.desktop.ok, true, 'CLI slipdex init must install Desktop launcher by default outside CI');
     assert.equal(fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8'), codexToml);
     assert.equal(fs.readFileSync(path.join(workspaceDir, 'AGENTS.md'), 'utf8'), agentsMd);
+
+    // Passing --no-desktop skips desktop shortcut installation cleanly
+    const cliNoDesktop = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'init', '--clients', 'cursor', '--no-desktop', '--platform', 'linux', '--json'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...makeCleanHumanEnv(),
+          PATH: fakeBinDir,
+          Path: fakeBinDir,
+          SLIPDEX_HOME_OVERRIDE: fakeHome,
+          SLIPDEX_HOME: expectedHomeDataDir,
+        },
+      }
+    );
+    assert.equal(cliNoDesktop.status, 0, cliNoDesktop.stderr);
+    const noDesk = parseJsonSafe(cliNoDesktop.stdout);
+    assert.equal(noDesk.desktop, null, '--no-desktop must skip desktop launcher installation');
 
     // Fresh machine without global `slipdex` on PATH + explicit `--data-dir` must write runnable node + script path
     const freshHome = path.join(tmp, 'fresh-home');

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="./docs/demo/index.html"><strong>Interactive Studio Demo</strong></a> ·
+  <a href="https://phosphorhouse.github.io/slipdex/demo/"><strong>Live Interactive Studio Demo</strong></a> ·
   <a href="./assets/slipdex-launch.mp4"><strong>60fps Launch Reel (MP4)</strong></a> ·
   <a href="#one-command-agent-onboarding-slipdex-init"><strong>Quick Start (`slipdex init`)</strong></a> ·
   <a href="#historical-session-harvester-slipdex-harvest"><strong>Session Harvester</strong></a>
@@ -45,12 +45,21 @@ Slipdex stores memories as revisioned **slips** isolated into separate SQLite da
 Requires Node.js `>= 22.13.0` or Bun `>= 1.1.0`. No C++ compiler or native addons are needed.
 
 ```bash
-# Auto-detect installed coding agents, wire MCP + memory skill rules, and create Desktop Studio icon
-npx slipdex init --desktop
+# 1. Install globally directly from GitHub (0 npm runtime dependencies)
+npm install -g git+https://github.com/phosphorhouse/slipdex.git
 
-# Inject the idempotent Slipdex memory protocol into a team repository's AGENTS.md
-npx slipdex init --workspace .
+# 2. Auto-detect installed coding agents, wire MCP + memory rules, and place the Slipdex Studio icon on your Desktop
+slipdex init
+
+# Optional: also inject the idempotent Slipdex memory protocol into a repository's AGENTS.md
+slipdex init --workspace .
 ```
+
+**Installing with your coding agent:** paste this into Antigravity, Codex, Claude Code, Cursor, or OpenCode:
+
+> `Install git+https://github.com/phosphorhouse/slipdex.git globally with npm install -g, then run slipdex init.`
+
+`slipdex init` places a custom-icon **Slipdex Studio** launcher on your Desktop & Start Menu (Windows `.lnk`), Applications/Desktop (Linux `.desktop`), or `~/Applications` (macOS `.app`) automatically (pass `--no-desktop` to skip it). Studio stays closed at `0 MB` background RAM while agents read/write SQLite vaults; double-clicking the icon opens the local `127.0.0.1` Studio workbench and shuts it down cleanly after 30 minutes of inactivity (`--idle-timeout 0` keeps it resident).
 
 ## Historical Session Harvester (`slipdex harvest`)
 
@@ -171,10 +180,13 @@ Tek bir Markdown dosyasına veya tek bir SQLite tablosuna tüm notları doldurma
 ### Hızlı Kurulum ve Kullanım
 
 ```bash
-# Tüm ajanları bağla, hafıza kuralını öğret ve Masaüstü simgesini kur
-npx slipdex init --desktop
+# 1. Doğrudan GitHub üzerinden global kur (0 harici npm bağımlılığı)
+npm install -g git+https://github.com/phosphorhouse/slipdex.git
 
-# Son 30 günün geçmiş ajan oturumlarından otomatik bellek çıkar
+# 2. Kurulu ajanları bağla, hafıza kuralını öğret ve Masaüstü simgesini otomatik kur
+slipdex init
+
+# 3. Son 30 günün geçmiş ajan oturumlarından otomatik bellek çıkar
 slipdex harvest --since 30d
 
 # Görsel Studio'yu aç (veya masaüstündeki Slipdex Studio simgesine tıkla)
@@ -191,6 +203,12 @@ slipdex recall "yabanci anahtar sqlite" --no-touch
 # Bütçeli bağlam paketi üret
 slipdex context-pack "SQLite migration" --budget 1200
 ```
+
+Kodlama ajanına tek satırla kurdurmak istersen şu istemi verebilirsin:
+
+> `git+https://github.com/phosphorhouse/slipdex.git paketini npm install -g ile global kur ve slipdex init çalıştır.`
+
+Kurulum bitince masaüstünde ve Başlat Menüsünde (Linux'ta Uygulamalar, macOS'ta `~/Applications`) özel simgeli **Slipdex Studio** kısayolu otomatik oluşur (`--no-desktop` ile atlanabilir). Studio kapalıyken ajanlar arka planda sıfır RAM yüküyle doğrudan SQLite kasalarına yazar; görsel arayüzü görmek istediğinde masaüstündeki simgeye tıklaman yeterlidir.
 
 ### Güvenlik Sınırları (Mode A)
 
