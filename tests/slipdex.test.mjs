@@ -3890,6 +3890,27 @@ test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B 
       { encoding: 'utf8', env: { ...makeCleanHumanEnv(), CLAUDECODE: '1' } }
     );
     assert.notEqual(agentWriteDenied.status, 0, 'Unleased agent write on newly created default-gated vault must fail');
+
+    // 8. Proportional Hygiene score: 25 warning-only decisions (0 errors) must never collapse to 0/100
+    const warnOnlyDir = path.join(tmp, 'warn-score');
+    const warnStore = createSlipdexStore({ dataDir: warnOnlyDir });
+    try {
+      warnStore.withDeferredPackSync(() => {
+        for (let i = 1; i <= 25; i += 1) {
+          warnStore.rememberSlip(
+            { kind: 'decision', domain: `arch-${i}`, text: `Architecture milestone choice number ${i} without optional rationale metadata.` },
+            { actor: 'human', sessionId: 'h-warn', harness: 'cli' }
+          );
+        }
+      }, { actor: 'human', sessionId: 'h-warn', harness: 'cli' });
+      const warnAudit = warnStore.runAudit({ ctx: { actor: 'human' } });
+      assert.equal(warnAudit.errors, 0);
+      assert.equal(warnAudit.warnings, 25);
+      assert.equal(warnAudit.totalSlipsAudited, 25);
+      assert.ok(warnAudit.score >= 65 && warnAudit.score < 100, `Expected proportional warning score in 65..99, got ${warnAudit.score}`);
+    } finally {
+      warnStore.close();
+    }
   } finally {
     stack.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

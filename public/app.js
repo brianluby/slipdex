@@ -2869,19 +2869,30 @@
     return clamp(100 - errs * 20 - warns * 5, 0, 100);
   }
 
+  function parseFindingSource(source) {
+    const raw = String(source || '').trim();
+    const match = raw.match(/^([a-z0-9:_-]+)#(\d+)$/i);
+    if (!match) return null;
+    return { vault: match[1], id: Number(match[2]) };
+  }
+
   function renderHygiene() {
     const hygiene = state.hygiene || {};
     const audit = hygiene.audit || {};
     const stale = hygiene.stale || {};
     const doctor = hygiene.doctor || state.doctor || {};
     const score = auditScoreOf(audit);
+    const scoreTone = score >= 85 ? 'score-good' : score >= 60 ? 'score-warn' : 'score-bad';
+    const meterTone = score >= 85 ? 'meter-decisions' : score >= 60 ? 'meter-lease' : 'meter-gotchas';
     const findings = [
       ...all(audit.findings),
-      ...all(audit.errors).map((item) => (typeof item === 'string' ? { rule: 'BRAIN-ERR', severity: 'error', message: item } : { severity: 'error', ...item })),
-      ...all(audit.warnings).map((item) => (typeof item === 'string' ? { rule: 'BRAIN-WARN', severity: 'warning', message: item } : { severity: 'warning', ...item })),
+      ...all(audit.errors).map((item) => (typeof item === 'string' ? { ruleId: 'BRAIN-ERR', severity: 'error', message: item } : { severity: 'error', ...item })),
+      ...all(audit.warnings).map((item) => (typeof item === 'string' ? { ruleId: 'BRAIN-WARN', severity: 'warning', message: item } : { severity: 'warning', ...item })),
     ];
     const contradictions = all(stale.contradictionCandidates);
     const codeGates = all(stale.codeGateCandidates);
+    const visibleFindings = findings.slice(0, 12);
+    const hiddenFindingCount = Math.max(0, findings.length - visibleFindings.length);
 
     $('hygiene').replaceChildren(
       heading('hygiene', 'INTEGRITY & INTEROP', 'Hygiene & Bridge', 'Audit BRAIN-001..008 invariants, resolve contradictions, and sync across 8 agent ecosystems.',
@@ -2894,13 +2905,23 @@
         el('div', { className: 'stack' }, [
           panel('BRAIN-001..008 health & doctor', [
             el('div', { className: 'score-line' }, [
-              el('strong', { text: score + '/100' }),
+              el('strong', { className: scoreTone, text: score + '/100' }),
               mono((doctor.sqliteVersion ? 'SQLite ' + doctor.sqliteVersion + ' · ' : '') + (doctor.ok === false ? 'Advisory active' : 'Catalog & FTS5 rank=1 verified')),
             ]),
-            meter([[score / 100, score >= 90 ? 'meter-decisions' : 'meter-lease']], 'Hygiene score ' + score + ' of 100'),
-            findings.length ? el('ul', { className: 'report-list stack' }, findings.slice(0, 12).map((item) =>
-              el('li', {}, [badge(item.rule || item.code || item.severity || 'finding', item.severity === 'error' ? 'accent' : ''), ' ', item.message || item.detail || JSON.stringify(item)])))
-              : text('Zero BRAIN-001..008 errors or hygiene warnings detected.'),
+            audit.summary ? text(audit.summary, 'technical') : null,
+            meter([[score / 100, meterTone]], 'Hygiene score ' + score + ' of 100'),
+            findings.length ? el('ul', { className: 'report-list stack' }, visibleFindings.map((item) => {
+              const code = item.ruleId || item.rule || item.code || item.severity || 'finding';
+              const ref = parseFindingSource(item.source);
+              const detailText = [item.message || item.detail || '', item.snippet ? '"' + item.snippet + '"' : ''].filter(Boolean).join(': ');
+              return el('li', { className: 'report-row' }, [
+                badge(code, item.severity === 'error' ? 'accent' : ''),
+                item.source ? mono(item.source) : null,
+                el('span', { className: 'report-text', text: detailText || JSON.stringify(item) }),
+                ref ? button('Open #' + ref.id, () => showSlip(ref).catch((error) => notify(error.message))) : null,
+              ]);
+            })) : text('Zero BRAIN-001..008 errors or hygiene warnings detected.'),
+            hiddenFindingCount > 0 ? text('+' + hiddenFindingCount + ' more warning(s) via `slipdex audit`.', 'technical') : null,
           ], 'health'),
           panel('Contradiction resolver', contradictions.length ? contradictions.map((pair) => {
             const left = pair.a || pair.left || pair.first || {};

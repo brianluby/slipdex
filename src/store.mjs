@@ -5752,6 +5752,7 @@ export function createSlipdexStore(opts = {}) {
     const otr = isOffTheRecordActive(ctx);
     const actor = ctx.actor || 'agent';
     const findings = [];
+    let totalSlipsAudited = 0;
 
     function pushFinding(ruleId, severity, source, message, snippet, fix) {
       findings.push({
@@ -5803,6 +5804,7 @@ export function createSlipdexStore(opts = {}) {
 
           const allSlips = rows.map((row) => formatSlipRow(row, effV.name, effV.vaultId));
           const slips = allSlips.filter((s) => slipMatchesLeaseFilter(s, effV));
+          totalSlipsAudited += slips.length;
         const ftsCount = Number(db.prepare('SELECT COUNT(*) AS c FROM current_fts').get()?.c ?? 0);
         const ftsOk = allSlips.length === ftsCount && checkFtsRankIntegrity(db);
         if (!ftsOk) {
@@ -5944,7 +5946,10 @@ export function createSlipdexStore(opts = {}) {
 
     const errors = findings.filter((f) => f.severity === 'error').length;
     const warnings = findings.filter((f) => f.severity === 'warning').length;
-    const score = Math.max(0, Math.min(100, 100 - errors * 15 - warnings * 5));
+    const errorPenalty = errors * 15;
+    const warningDenominator = Math.max(10, totalSlipsAudited);
+    const warningPenalty = warnings === 0 ? 0 : Math.min(35, Math.max(2, Math.round((warnings / warningDenominator) * 40)));
+    const score = Math.max(0, Math.min(100, 100 - errorPenalty - warningPenalty));
     const ok = strict ? errors === 0 && warnings === 0 : errors === 0;
 
     return {
@@ -5952,6 +5957,7 @@ export function createSlipdexStore(opts = {}) {
       score,
       errors,
       warnings,
+      totalSlipsAudited,
       vaultsAudited: vaults.map((v) => v.name),
       findings,
       summary: `${errors} error(s), ${warnings} warning(s) across ${vaults.length} vault(s) (score ${score}/100)`,

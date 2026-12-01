@@ -227,7 +227,12 @@ input[type="checkbox"] { margin: 0; width: 17px; height: 17px; flex: 0 0 17px; }
 .turn::before { content: ""; position: absolute; left: -22px; top: 12px; width: 7px; height: 7px; background: var(--accent); border-radius: 50%; }
 .score-line { display: flex; align-items: baseline; gap: 10px; }
 .score-line strong { color: var(--green); font: 500 2.5rem/1.25 var(--mono); letter-spacing: -0.07em; }
-.report-list { padding-left: 20px; }
+.score-line strong.score-good { color: var(--green); }
+.score-line strong.score-warn { color: var(--gold); }
+.score-line strong.score-bad { color: var(--danger); }
+.report-list { padding-left: 0; list-style: none; }
+.report-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.report-text { flex: 1 1 220px; font-size: 0.78rem; color: var(--ink-soft); overflow-wrap: anywhere; }
 .studio-dialog { width: min(650px, calc(100% - 30px)); max-height: calc(100dvh - 34px); overflow: auto; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 15px 45px var(--shadow); padding: 0; }
 .studio-dialog::backdrop { background: oklch(0.20 0.017 65 / 0.57); }
 .studio-dialog[open] { animation: dialog-show 160ms var(--ease-out) both; }
