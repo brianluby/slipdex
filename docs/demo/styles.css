@@ -144,7 +144,7 @@ main { container-type: inline-size; padding: 29px clamp(20px, 3vw, 48px) 38px; }
 .edge-key li, .pack-key li { display: flex; align-items: center; gap: 6px; }
 .edge-mark { display: inline-block; width: 15px; border-top: 2px solid var(--accent); flex-shrink: 0; }
 .edge-mark.contradicts { border-top: 2px dashed var(--gold); }
-.edge-mark.relates { border-top: 1px solid var(--muted); }
+.edge-mark.relates { border-top: 1.5px solid var(--blue); }
 .edge-mark.verified { width: 10px; height: 10px; border: 3px double var(--green); border-radius: 50%; }
 .pack-body { display: grid; gap: 15px; padding: 15px; }
 .field { display: grid; gap: 6px; align-content: start; color: var(--secondary); font-size: 0.76rem; font-weight: 750; }
@@ -207,8 +207,10 @@ input[type="checkbox"] { margin: 0; width: 17px; height: 17px; flex: 0 0 17px; }
 .switch input:checked { border-color: var(--green); background: var(--green); }
 .switch input:checked::after { transform: translateX(14px); background: var(--paper); }
 .profile-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: center; }
+.profile-row h4 { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .profile-row p { color: var(--secondary); font-size: 0.76rem; }
 .profile-row .switch { justify-self: end; }
+.field-editor { display: grid; gap: 8px; padding-top: 6px; }
 .three-way { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .three-way > section { border-top: 2px solid var(--line); padding-top: 6px; display: grid; gap: 6px; align-content: start; }
 .three-way > section:last-child { border-color: var(--accent); }

@@ -6,7 +6,12 @@
   const kinds = ['fact', 'gotcha', 'decision', 'preference', 'pattern', 'wisdom'];
   const tiers = ['open', 'gated', 'encrypted'];
   const modes = ['read-write', 'on-demand'];
-  const fields = ['name', 'email', 'age', 'timezone', 'location', 'handles', 'languages', 'hardware'];
+  const fields = ['name', 'role', 'routine', 'focus', 'email', 'age', 'timezone', 'location', 'handles', 'languages', 'hardware'];
+  const fieldLabels = {
+    role: 'Role / Studies',
+    routine: 'Daily Routine & Schedule',
+    focus: 'Current Focus',
+  };
   const harnesses = ['antigravity', 'codex', 'claude-code', 'opencode'];
   const adapters = ['obsidian', 'opencode', 'antigravity', 'claude-memory', 'codex', 'cursor', 'mcp-memory', 'native-jsonl'];
   const edgeKinds = ['supersedes', 'contradicts', 'relates_to', 'derived_from', 'blocks'];
@@ -120,6 +125,7 @@
   function button(label, fn, options = {}) {
     return el('button', {
       type: 'button', className: 'button ' + (options.className || ''), disabled: options.disabled,
+      'aria-label': options.ariaLabel,
       'aria-pressed': options.pressed === undefined ? undefined : String(options.pressed), onclick: fn,
     }, [options.icon && icon(options.icon, 15), label]);
   }
@@ -295,7 +301,7 @@
     const labels = { opening: 'Opening workspace', live: 'Local session', static: 'Static workspace', unavailable: 'Disconnected' };
     $('mode-label').textContent = labels[mode];
     $('mode-signal').dataset.mode = mode;
-    $('release').textContent = 'v' + (state.version || '0.2.0');
+    $('release').textContent = 'v' + (state.version || '0.4.1');
     $('rail-format').textContent = state.storeFormat ? 'Store ' + state.storeFormat : 'Studio';
     $('privacy-banner').hidden = !state.offTheRecord;
   }
@@ -711,19 +717,149 @@
     });
     const domainGroups = [...domains].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
     const count = domainGroups.length;
-    const cols = Math.max(1, Math.min(count, Math.ceil(Math.sqrt(count * view.width / view.height))));
+    if (!count) {
+      graphGroups = [];
+      graphNodes = [];
+      graphLinks = [];
+      tagLinks = [];
+      hover = null;
+      graphSelection = null;
+      renderReadout();
+      requestGraph();
+      return;
+    }
+
+    const padX = view.width < 520 ? 18 : 28;
+    const padTop = view.height < 380 ? 30 : 38;
+    const padBottom = view.height < 380 ? 20 : 28;
+    const minGap = view.width < 520 ? 18 : 28;
+    const vGap = Math.max(minGap, 32);
+    const availW = Math.max(160, view.width - padX * 2);
+    const availH = Math.max(140, view.height - padTop - padBottom);
+
+    const unscaled = domainGroups.map(([domain, members], index) => {
+      const sorted = members.sort(dominant);
+      const baseRx = clamp(34 + 15.5 * Math.sqrt(sorted.length), 46, 148);
+      const baseRy = Math.round(baseRx * 0.85 * 10) / 10;
+      return { domain, members: sorted, index, baseRx, baseRy };
+    });
+
+    const cols = Math.max(1, Math.min(count, Math.ceil(Math.sqrt(count * (availW / availH) * 0.92))));
     const rows = Math.max(1, Math.ceil(count / cols));
-    const cellW = (view.width - 76) / cols;
-    const cellH = (view.height - 74) / rows;
-    graphGroups = domainGroups.map(([domain, members], index) => ({
-      domain, members: members.sort(dominant), index, rx: Math.min(cellW * 0.41, 124), ry: Math.min(cellH * 0.40, 102),
-      x: 38 + cellW * ((index % cols) + 0.5) + (index % 2 ? 4 : -3),
-      y: 38 + cellH * (Math.floor(index / cols) + 0.5) + (index % 2 ? -4 : 4),
-    }));
+    const buckets = Array.from({ length: rows }, () => ({ items: [], spanW: 0, maxRy: 0 }));
+    for (const item of unscaled) {
+      let best = buckets[0];
+      for (const bucket of buckets) {
+        if (bucket.items.length < cols && (best.items.length >= cols || bucket.spanW < best.spanW)) {
+          best = bucket;
+        }
+      }
+      if (best.items.length >= cols) {
+        best = buckets.reduce((a, b) => (a.spanW <= b.spanW ? a : b));
+      }
+      best.spanW += (best.items.length ? minGap : 0) + item.baseRx * 2;
+      best.maxRy = Math.max(best.maxRy, item.baseRy);
+      best.items.push(item);
+    }
+    const activeBuckets = buckets.filter((b) => b.items.length > 0);
+    const maxRowW = Math.max(...activeBuckets.map((b) => b.spanW), 1);
+    const totalColH = activeBuckets.reduce((sum, b, idx) => sum + b.maxRy * 2 + (idx ? vGap : 0), 0);
+    const totalBoxArea = unscaled.reduce((sum, g) => sum + (g.baseRx * 2 + minGap) * (g.baseRy * 2 + vGap), 0);
+
+    const scaleW = availW / maxRowW;
+    const scaleH = availH / Math.max(totalColH, 1);
+    const scaleArea = Math.sqrt((availW * availH * 0.78) / Math.max(totalBoxArea, 1));
+    const clusterScale = clamp(Math.min(1, scaleW, scaleH, scaleArea), 0.36, 1);
+    const gapX = Math.max(view.width < 520 ? 14 : 26, Math.round(minGap * clusterScale));
+    const gapY = Math.max(gapX + 4, Math.round(vGap * clusterScale));
+
+    const totalScaledH = activeBuckets.reduce((sum, b, idx) => sum + b.maxRy * clusterScale * 2 + (idx ? gapY : 0), 0);
+    let cursorY = padTop + Math.max(0, (availH - totalScaledH) / 2);
+
+    graphGroups = [];
+    activeBuckets.forEach((bucket, rowIdx) => {
+      const rowRy = bucket.maxRy * clusterScale;
+      const rowCenterY = cursorY + rowRy;
+      const rowScaledW = bucket.items.reduce((sum, item, idx) => sum + item.baseRx * clusterScale * 2 + (idx ? gapX : 0), 0);
+      let cursorX = padX + Math.max(0, (availW - rowScaledW) / 2);
+      bucket.items.forEach((item, colIdx) => {
+        const rx = Math.round(item.baseRx * clusterScale * 10) / 10;
+        const ry = Math.round(item.baseRy * clusterScale * 10) / 10;
+        const jitterY = activeBuckets.length > 1 ? ((colIdx + rowIdx) % 2 ? 4 : -4) * clusterScale : 0;
+        const anchorX = cursorX + rx;
+        const anchorY = rowCenterY + jitterY;
+        cursorX += rx * 2 + gapX;
+        graphGroups.push({
+          domain: item.domain,
+          members: item.members,
+          index: item.index,
+          rx,
+          ry,
+          x: anchorX,
+          y: anchorY,
+          anchorX,
+          anchorY,
+        });
+      });
+      cursorY += rowRy * 2 + gapY;
+    });
+    graphGroups.sort((a, b) => a.index - b.index);
+
+    for (let iter = 0; iter < 25; iter++) {
+      for (let i = 0; i < graphGroups.length; i++) {
+        const a = graphGroups[i];
+        const invA = 1 / Math.sqrt(Math.max(1, a.members.length));
+        for (let j = i + 1; j < graphGroups.length; j++) {
+          const b = graphGroups[j];
+          const invB = 1 / Math.sqrt(Math.max(1, b.members.length));
+          const sumRx = a.rx + b.rx + gapX;
+          const sumRy = a.ry + b.ry + gapY;
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let nd = Math.hypot(dx / sumRx, dy / sumRy);
+          if (nd >= 1) continue;
+          if (nd < 0.001) {
+            const ang = i * 2.39996 + j * 0.7;
+            dx = Math.cos(ang) * 0.01 * sumRx;
+            dy = Math.sin(ang) * 0.01 * sumRy;
+            nd = Math.hypot(dx / sumRx, dy / sumRy);
+          }
+          const factor = (1 / nd - 1) * 0.72;
+          const pushX = dx * factor;
+          const pushY = dy * factor;
+          const weightSum = invA + invB;
+          a.x -= pushX * (invA / weightSum);
+          a.y -= pushY * (invA / weightSum);
+          b.x += pushX * (invB / weightSum);
+          b.y += pushY * (invB / weightSum);
+        }
+      }
+      for (const g of graphGroups) {
+        if (iter < 16) {
+          g.x += (g.anchorX - g.x) * 0.04;
+          g.y += (g.anchorY - g.y) * 0.04;
+        }
+        const toolsW = view.width < 520 ? 54 : 50;
+        const toolsH = view.width < 520 ? 152 : 126;
+        if (g.x + g.rx > view.width - toolsW && g.y - g.ry - 22 < toolsH) {
+          const leftRoom = (g.x - g.rx) - padX;
+          if (leftRoom > 8) g.x -= Math.min(leftRoom, (g.x + g.rx) - (view.width - toolsW)) * 0.45;
+          else g.y += (toolsH - (g.y - g.ry - 22)) * 0.35;
+        }
+        const minX = padX + g.rx;
+        const maxX = Math.max(minX, view.width - padX - g.rx);
+        const minY = padTop + g.ry;
+        const maxY = Math.max(minY, view.height - padBottom - g.ry);
+        g.x = clamp(g.x, minX, maxX);
+        g.y = clamp(g.y, minY, maxY);
+      }
+    }
+
     graphNodes = graphGroups.flatMap((group) => group.members.map((slip, index) => {
       const key = keyOf(slip);
-      const angle = index * 2.39996 + group.index * 1.2;
-      const orbit = index ? 0.22 + 0.47 * Math.sqrt(index / group.members.length) : 0;
+      const len = group.members.length;
+      const angle = len === 2 ? index * Math.PI + 0.35 : index * 2.39996 + group.index * 1.2;
+      const orbit = len === 1 ? 0 : len === 2 ? 0.36 : (index === 0 ? 0 : 0.22 + 0.52 * Math.sqrt(index / len));
       const tx = group.x + Math.cos(angle) * group.rx * orbit;
       const ty = group.y + Math.sin(angle) * group.ry * orbit;
       const fixed = pinPositions.get(key);
@@ -754,7 +890,7 @@
       }
     });
     graphSteps = graphNodes.length > 200 ? 18 : 65;
-    for (let i = 0; i < (reduced.matches ? graphSteps : 14); i++) integrateGraph();
+    for (let i = 0; i < (reduced.matches ? graphSteps : 18); i++) integrateGraph();
     if (reduced.matches) graphSteps = 0;
     hover = null;
     if (graphSelection && !graphByKey.has(graphSelection.key)) graphSelection = null;
@@ -767,19 +903,21 @@
     const grid = new Map();
     const cell = 36;
     for (const node of graphNodes) {
-      node.vx += (node.tx - node.x) * 0.022;
-      node.vy += (node.ty - node.y) * 0.022;
+      node.vx += (node.tx - node.x) * 0.026;
+      node.vy += (node.ty - node.y) * 0.026;
       const gx = Math.floor(node.x / cell);
       const gy = Math.floor(node.y / cell);
       for (let x = gx - 1; x <= gx + 1; x++) {
         for (let y = gy - 1; y <= gy + 1; y++) {
           for (const other of grid.get(x + ':' + y) || []) {
+            if (node.group !== other.group) continue;
             const dx = node.x - other.x || 0.01;
             const dy = node.y - other.y || 0.01;
             const distance = Math.hypot(dx, dy);
-            const overlap = Math.min(cell, node.r + other.r + 15) - distance;
+            const densePad = node.group.members.length > 24 ? 8 : 13;
+            const overlap = Math.min(cell, node.r + other.r + densePad) - distance;
             if (overlap <= 0) continue;
-            const force = overlap * 0.12 / distance;
+            const force = overlap * 0.11 / distance;
             node.vx += dx * force;
             node.vy += dy * force;
             other.vx -= dx * force;
@@ -796,7 +934,8 @@
       const dx = to.x - from.x;
       const dy = to.y - from.y;
       const distance = Math.hypot(dx, dy);
-      const force = clamp((distance - 54) * 0.006, -0.15, 0.28);
+      const ideal = Math.min(48, from.group.rx * 0.62);
+      const force = clamp((distance - ideal) * 0.005, -0.14, 0.24);
       from.vx += dx * force / Math.max(distance, 1);
       from.vy += dy * force / Math.max(distance, 1);
       to.vx -= dx * force / Math.max(distance, 1);
@@ -806,6 +945,22 @@
       if (node.fixed) continue;
       node.x += node.vx *= 0.68;
       node.y += node.vy *= 0.68;
+      const maxRx = Math.max(node.r + 1, node.group.rx * 0.84);
+      const maxRy = Math.max(node.r + 1, node.group.ry * 0.84);
+      const dx = node.x - node.group.x;
+      const dy = node.y - node.group.y;
+      const norm = Math.hypot(dx / maxRx, dy / maxRy);
+      if (norm > 0.82) {
+        const pull = (norm - 0.82) * 0.22;
+        node.vx -= (dx / norm) * pull;
+        node.vy -= (dy / norm) * pull;
+      }
+      if (norm > 1) {
+        node.x = node.group.x + dx / norm;
+        node.y = node.group.y + dy / norm;
+        node.vx *= 0.3;
+        node.vy *= 0.3;
+      }
     }
   }
 
@@ -836,14 +991,26 @@
     ctx.globalAlpha = 1;
   }
 
-  function drawEdge(link, emphasis) {
+  function roundBox(x, y, w, h, r) {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, r);
+    else ctx.rect(x, y, w, h);
+  }
+
+  function clipLabel(value, maxChars) {
+    const str = String(value ?? '').trim();
+    return str.length <= maxChars ? str : str.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '\u2026';
+  }
+
+  function drawEdge(link, stateMode) {
     const { edge, from, to } = link;
     const kind = edge.edgeKind;
+    const intra = from.group === to.group;
     const dx = to.x - from.x;
     const dy = to.y - from.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 1) return;
-    const bend = clamp(dist * (kind === 'contradicts' ? 0.36 : 0.19), 10, 53);
+    const bend = clamp(dist * (kind === 'contradicts' ? 0.34 : (intra ? 0.20 : 0.14)), 10, 46);
     const offsetX = -dy / dist * bend;
     const offsetY = dx / dist * bend;
     const ax = from.x + dx * 0.28 + offsetX;
@@ -853,22 +1020,36 @@
     const angle = Math.atan2(to.y - by, to.x - bx);
     const endX = to.x - Math.cos(angle) * (to.r + 3);
     const endY = to.y - Math.sin(angle) * (to.r + 3);
-    const color = kind === 'contradicts' ? graphColors.gold : kind === 'supersedes' ? graphColors.accent : graphColors.muted;
-    ctx.globalAlpha = emphasis ? 0.83 : 0.12;
+
+    const spotlight = stateMode === 'spotlight';
+    const dimmed = stateMode === 'dim';
+    const color = kind === 'contradicts'
+      ? graphColors.gold
+      : kind === 'supersedes'
+        ? graphColors.accent
+        : kind === 'blocks' && spotlight
+          ? graphColors.violet
+          : spotlight
+            ? graphColors.blue
+            : graphColors.muted;
+    const alpha = spotlight ? 0.90 : dimmed ? 0.03 : (intra ? 0.22 : 0.085);
+    const lineWidth = spotlight ? 1.75 : dimmed ? 0.75 : (intra ? 1.0 : 0.85);
+    const arrowSize = spotlight ? 6 : dimmed ? 3 : (intra ? 4.2 : 3.5);
+
+    ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
-    ctx.lineWidth = kind === 'supersedes' ? 1.4 : 0.9;
+    ctx.lineWidth = lineWidth;
     ctx.setLineDash(kind === 'contradicts' ? [4, 3] : []);
     ctx.beginPath();
     ctx.moveTo(from.x, from.y);
     ctx.bezierCurveTo(ax, ay, bx, by, endX, endY);
     ctx.stroke();
     ctx.setLineDash([]);
-    const size = kind === 'relates_to' ? 4 : 6;
     ctx.beginPath();
     ctx.moveTo(endX, endY);
-    ctx.lineTo(endX - size * Math.cos(angle - 0.49), endY - size * Math.sin(angle - 0.49));
-    ctx.lineTo(endX - size * Math.cos(angle + 0.49), endY - size * Math.sin(angle + 0.49));
+    ctx.lineTo(endX - arrowSize * Math.cos(angle - 0.49), endY - arrowSize * Math.sin(angle - 0.49));
+    ctx.lineTo(endX - arrowSize * Math.cos(angle + 0.49), endY - arrowSize * Math.sin(angle + 0.49));
     ctx.fill();
     ctx.globalAlpha = 1;
   }
@@ -919,85 +1100,241 @@
   function drawMapContents() {
     const current = hover || graphSelection;
     const neighbors = new Set(current ? [current.key] : []);
+    const activeGroups = new Set();
+    if (current) {
+      activeGroups.add(current.group);
+      for (const link of graphLinks) {
+        if (link.from.key === current.key) {
+          neighbors.add(link.to.key);
+          activeGroups.add(link.to.group);
+        } else if (link.to.key === current.key) {
+          neighbors.add(link.from.key);
+          activeGroups.add(link.from.group);
+        }
+      }
+    }
     const packed = packedKeys();
     const idsInView = new Map();
     for (const node of graphNodes) idsInView.set(String(node.slip.id), (idsInView.get(String(node.slip.id)) || 0) + 1);
+
+    const u = 1 / camera.scale;
+    const headerScale = clamp(1 / Math.pow(camera.scale, 0.55), 0.45, 1.15);
+    const occupied = [];
+    const overlapsBox = (box, list, pad = 3 * u) => list.some((other) =>
+      box.x - pad < other.x + other.w &&
+      box.x + box.w + pad > other.x &&
+      box.y - pad < other.y + other.h &&
+      box.y + box.h + pad > other.y
+    );
+
     ctx.save();
     ctx.translate(camera.x, camera.y);
     ctx.scale(camera.scale, camera.scale);
+
     for (const group of graphGroups) {
       const color = groupColor(group.index);
-      ellipse(group.x, group.y, group.rx, group.ry, color, null, 0.045);
+      const groupOn = !current || activeGroups.has(group);
+      ellipse(group.x, group.y, group.rx, group.ry, color, null, groupOn ? 0.042 : 0.012);
       ctx.setLineDash([3, 5]);
-      ellipse(group.x, group.y, group.rx, group.ry, null, color, 0.29);
+      ellipse(group.x, group.y, group.rx, group.ry, null, color, groupOn ? 0.28 : 0.22 * 0.45);
       ctx.setLineDash([]);
+
+      const pillText = group.domain + ' \u00b7 ' + group.members.length;
+      ctx.font = '600 ' + (10 * headerScale) + 'px "JetBrains Mono", monospace';
+      const pillW = Math.ceil(ctx.measureText(pillText).width + 14 * headerScale);
+      const pillH = 18 * headerScale;
+      const pillCenterY = group.y - group.ry - 11 * headerScale;
+      const pillX = group.x - pillW / 2;
+      const pillY = pillCenterY - pillH / 2;
+      occupied.push({ x: pillX, y: pillY, w: pillW, h: pillH });
+
+      ctx.globalAlpha = groupOn ? 0.92 : 0.22;
+      ctx.fillStyle = graphColors.paper;
+      roundBox(pillX, pillY, pillW, pillH, 9 * headerScale);
+      ctx.fill();
+      ctx.globalAlpha = groupOn ? 0.35 : 0.14;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1 * headerScale;
+      ctx.stroke();
+      ctx.globalAlpha = groupOn ? 0.95 : 0.22;
       ctx.fillStyle = color;
-      ctx.font = '600 10px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
-      const label = group.domain + ' / ' + group.members.length;
-      ctx.fillText(label, group.x, group.y - group.ry + 15, Math.max(36, group.rx * 1.55));
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pillText, group.x, pillCenterY + 0.5 * headerScale);
     }
     ctx.textAlign = 'left';
-    ctx.strokeStyle = graphColors.muted;
-    ctx.lineWidth = 0.7;
-    ctx.globalAlpha = 0.14;
-    ctx.beginPath();
-    for (const [a, b] of tagLinks) {
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-    }
-    ctx.stroke();
+    ctx.textBaseline = 'alphabetic';
     ctx.globalAlpha = 1;
-    for (const link of graphLinks) {
-      const connected = current && (link.from.key === current.key || link.to.key === current.key);
-      if (connected) {
-        neighbors.add(link.from.key);
-        neighbors.add(link.to.key);
+
+    if (current) {
+      ctx.save();
+      ctx.strokeStyle = graphColors.muted;
+      ctx.lineWidth = 0.75 * u;
+      ctx.setLineDash([2 * u, 4 * u]);
+      ctx.globalAlpha = 0.22;
+      ctx.beginPath();
+      for (const [a, b] of tagLinks) {
+        if (a.key === current.key || b.key === current.key) {
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+        }
       }
-      drawEdge(link, !current || connected);
+      ctx.stroke();
+      ctx.restore();
     }
+
+    const spotlightLinks = [];
+    for (const link of graphLinks) {
+      if (!current) {
+        drawEdge(link, 'resting');
+      } else if (link.from.key === current.key || link.to.key === current.key) {
+        spotlightLinks.push(link);
+      } else {
+        drawEdge(link, 'dim');
+      }
+    }
+    for (const link of spotlightLinks) {
+      drawEdge(link, 'spotlight');
+    }
+
     for (const node of graphNodes) {
-      const on = !current || neighbors.has(node.key);
+      const isNeighbor = current ? neighbors.has(node.key) : false;
+      const on = !current || isNeighbor;
       const id = String(node.slip.id);
       const selected = packed.has(node.key) || (idsInView.get(id) === 1 && packed.has(id));
       const locked = flag(node.slip, 'humanVerified', 'human_verified') || flag(node.slip, 'legacyLocked', 'legacy_locked');
       const color = groupColor(node.group.index);
       if (selected) {
-        ctx.shadowBlur = 12;
+        ctx.shadowBlur = on ? 12 : 0;
         ctx.shadowColor = graphColors.gold;
-        ellipse(node.x, node.y, node.r + 8, node.r + 8, null, graphColors.gold, 0.9, 1.35);
+        ellipse(node.x, node.y, node.r + 7.5, node.r + 7.5, null, graphColors.gold, on ? 0.88 : 0.22, 1.3);
         ctx.shadowBlur = 0;
-        ellipse(node.x, node.y, node.r + 5.5, node.r + 5.5, null, graphColors.green, 0.9, 1);
+        ellipse(node.x, node.y, node.r + 5, node.r + 5, null, graphColors.green, on ? 0.88 : 0.22, 1);
       }
-      if (locked || current === node) {
-        ellipse(node.x, node.y, node.r + 3, node.r + 3, null, locked ? graphColors.green : color, on ? 0.84 : 0.25);
-        if (locked) ellipse(node.x, node.y, node.r + 5, node.r + 5, null, graphColors.green, on ? 0.62 : 0.16);
+      if (current && isNeighbor) {
+        ellipse(node.x, node.y, node.r + (current === node ? 5 : 3.5), node.r + (current === node ? 5 : 3.5),
+          color, null, current === node ? 0.16 : 0.10);
+        ellipse(node.x, node.y, node.r + (current === node ? 3.6 : 2.6), node.r + (current === node ? 3.6 : 2.6),
+          null, color, current === node ? 0.94 : 0.58, current === node ? 1.45 : 1.1);
       }
-      ellipse(node.x, node.y, node.r, node.r, color, graphColors.paper, on ? 0.94 : 0.25, 1.2);
+      if (locked) {
+        ellipse(node.x, node.y, node.r + 3, node.r + 3, null, graphColors.green, on ? 0.82 : 0.22);
+        ellipse(node.x, node.y, node.r + 5, node.r + 5, null, graphColors.green, on ? 0.58 : 0.14);
+      }
+      ellipse(node.x, node.y, node.r, node.r, color, graphColors.paper, current ? (isNeighbor ? 0.98 : 0.22) : 0.94, 1.2);
     }
-    const labels = graphNodes.filter((node) => current === node || (node.rank === 0 && node.group.rx > 25) ||
-      (camera.scale > 1.8 && graphNodes.length <= 100));
-    const drawn = [];
-    for (const node of labels) {
-      const activeLabel = current === node;
-      const label = titleOf(node.slip);
-      const shortened = label.length > 27 && !activeLabel ? label.slice(0, 25) + '…' : label;
-      const x = node.x + node.r + 7;
-      const y = node.y + 3.5;
-      ctx.font = (activeLabel ? '700' : '600') + ' 10px "Plus Jakarta Sans", sans-serif';
-      const width = Math.min(ctx.measureText(shortened).width, 160);
-      if (!activeLabel && drawn.some((labelBox) => Math.abs(labelBox.y - y) < 13 && x < labelBox.x + labelBox.width && x + width > labelBox.x)) continue;
-      drawn.push({ x, y, width });
-      ctx.lineWidth = 3.4;
-      ctx.strokeStyle = graphColors.rail;
-      ctx.fillStyle = activeLabel ? graphColors.ink : graphColors.secondary;
-      ctx.strokeText(shortened, x, y, 160);
-      ctx.fillText(shortened, x, y, 160);
+
+    const drawNodePill = (x, y, w, h, radiusPx, label, borderColor, primary) => {
+      ctx.globalAlpha = primary ? 0.96 : 0.90;
+      ctx.fillStyle = graphColors.paper;
+      roundBox(x, y, w, h, radiusPx);
+      ctx.fill();
+      ctx.globalAlpha = primary ? 0.85 : 0.42;
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = (primary ? 1.25 : 1) * u;
+      ctx.stroke();
+      ctx.globalAlpha = primary ? 1 : 0.92;
+      ctx.fillStyle = primary ? graphColors.ink : graphColors.secondary;
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, x + (primary ? 8 : 6) * u, y + h / 2 + 0.5 * u);
+      ctx.textBaseline = 'alphabetic';
+      ctx.globalAlpha = 1;
+    };
+
+    if (current) {
+      const worldLeft = -camera.x / camera.scale + 8 * u;
+      const worldRight = (view.width - camera.x) / camera.scale - 8 * u;
+      const worldTop = -camera.y / camera.scale + 8 * u;
+      const worldBottom = (view.height - camera.y) / camera.scale - 8 * u;
+
+      const curLabel = clipLabel(titleOf(current.slip), 46);
+      ctx.font = '700 ' + (11 * u) + 'px "Plus Jakarta Sans", sans-serif';
+      const curW = Math.ceil(ctx.measureText(curLabel).width + 16 * u);
+      const curH = 22 * u;
+      let curX = current.x + current.r + 8 * u;
+      if (curX + curW > worldRight) {
+        curX = Math.max(worldLeft, current.x - current.r - 8 * u - curW);
+      }
+      const curY = clamp(current.y - curH / 2, worldTop, Math.max(worldTop, worldBottom - curH));
+      const curBox = { x: curX, y: curY, w: curW, h: curH };
+      occupied.push(curBox);
+      occupied.push({ x: current.x - current.r - 2 * u, y: current.y - current.r - 2 * u, w: (current.r + 2 * u) * 2, h: (current.r + 2 * u) * 2 });
+      drawNodePill(curX, curY, curW, curH, 5 * u, curLabel, groupColor(current.group.index), true);
+
+      const neighborNodes = graphNodes
+        .filter((n) => n !== current && neighbors.has(n.key))
+        .sort((a, b) => Number(b.group !== current.group) - Number(a.group !== current.group) || b.r - a.r);
+
+      let shown = 0;
+      ctx.font = '600 ' + (10 * u) + 'px "Plus Jakarta Sans", sans-serif';
+      for (const nb of neighborNodes) {
+        if (shown >= 4) break;
+        const nbLabel = clipLabel(titleOf(nb.slip), 26);
+        const nbW = Math.ceil(ctx.measureText(nbLabel).width + 12 * u);
+        const nbH = 18 * u;
+        const candidates = [
+          { x: nb.x + nb.r + 6 * u, y: nb.y - nbH / 2 },
+          { x: nb.x - nb.r - 6 * u - nbW, y: nb.y - nbH / 2 },
+          { x: nb.x - nbW / 2, y: nb.y + nb.r + 5 * u },
+          { x: nb.x - nbW / 2, y: nb.y - nb.r - 5 * u - nbH },
+        ];
+        const placed = candidates
+          .map((pos) => ({
+            x: clamp(pos.x, worldLeft, Math.max(worldLeft, worldRight - nbW)),
+            y: clamp(pos.y, worldTop, Math.max(worldTop, worldBottom - nbH)),
+            w: nbW,
+            h: nbH,
+          }))
+          .find((box) => !overlapsBox(box, occupied, 3 * u));
+        if (!placed) continue;
+        occupied.push(placed);
+        drawNodePill(placed.x, placed.y, placed.w, placed.h, 4 * u, nbLabel, groupColor(nb.group.index), false);
+        shown++;
+      }
+    } else if (camera.scale < 1.42) {
+      const anchors = graphNodes.filter((node) => node.rank === 0 && node.group.rx >= 92 && node.group.members.length >= 4);
+      ctx.font = '600 ' + (9.5 * u) + 'px "Plus Jakarta Sans", sans-serif';
+      for (const node of anchors) {
+        const label = clipLabel(titleOf(node.slip), 20);
+        const w = Math.ceil(ctx.measureText(label).width + 12 * u);
+        const h = 16 * u;
+        if (w > node.group.rx * 1.56) continue;
+        const minX = node.group.x - node.group.rx * 0.78;
+        const maxX = node.group.x + node.group.rx * 0.78 - w;
+        const x = clamp(node.x - w / 2, minX, Math.max(minX, maxX));
+        const y = node.y + node.r + 4 * u;
+        const box = { x, y, w, h };
+        if (overlapsBox(box, occupied, 4 * u)) continue;
+        occupied.push(box);
+        drawNodePill(x, y, w, h, 4 * u, label, graphColors.line, false);
+      }
+    } else {
+      const dotBoxes = graphNodes.map((n) => ({ x: n.x - n.r, y: n.y - n.r, w: n.r * 2, h: n.r * 2 }));
+      const maxChars = camera.scale >= 2.2 ? 34 : 24;
+      const sortedNodes = [...graphNodes].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.rank - b.rank);
+      ctx.font = '600 ' + (10 * u) + 'px "Plus Jakarta Sans", sans-serif';
+      for (const node of sortedNodes) {
+        const label = clipLabel(titleOf(node.slip), maxChars);
+        const w = Math.ceil(ctx.measureText(label).width + 12 * u);
+        const h = 18 * u;
+        const candidates = [
+          { x: node.x + node.r + 6 * u, y: node.y - h / 2, w, h },
+          { x: node.x - node.r - 6 * u - w, y: node.y - h / 2, w, h },
+        ];
+        const placed = candidates.find((box) => !overlapsBox(box, occupied, 3 * u) && !overlapsBox(box, dotBoxes, 1 * u));
+        if (!placed) continue;
+        occupied.push(placed);
+        drawNodePill(placed.x, placed.y, placed.w, placed.h, 4 * u, label, groupColor(node.group.index), false);
+      }
     }
     ctx.restore();
   }
 
   function drawMinimap() {
+    if (view.width < 500) {
+      mini = null;
+      return;
+    }
     const width = Math.min(116, view.width * 0.28);
     const height = width * 0.62;
     const x = view.width - width - 12;
@@ -1728,10 +2065,14 @@
           ...(profile.encryptedLocked ? [empty('Private fields are locked. Use your profile passphrase when editing or sharing.')] : []),
           el('div', { id: 'profile-fields', className: 'stack lined' }, fields.map((key) => {
             const row = profile.fields?.[key] || {};
+            const friendly = fieldLabels[key];
             return el('div', { className: 'profile-row' }, [
-              el('div', {}, [el('h4', { text: key }), text(row.locked ? 'Locked' : displayValue(row.value) || 'Not set')]),
-              check('share-' + key, el('span', { className: 'visually-hidden', text: 'Share ' + key + ' with agents' }), Boolean(row.shareWithAgents), {
-                switch: true, ariaLabel: 'Share ' + key + ' with agents', disabled: !row.locked && row.value == null,
+              el('div', {}, [
+                el('h4', {}, friendly ? [friendly, ' ', mono(key)] : [key]),
+                text(row.locked ? 'Locked' : displayValue(row.value) || 'Not set'),
+              ]),
+              check('share-' + key, el('span', { className: 'visually-hidden', text: 'Share ' + (friendly || key) + ' with agents' }), Boolean(row.shareWithAgents), {
+                switch: true, ariaLabel: 'Share ' + (friendly || key) + ' with agents', disabled: !row.locked && row.value == null,
                 change: (event) => {
                   const checked = event.target.checked;
                   const requirePw = mode === 'live' && (row.locked || (checked && (profile.encryptedLocked || profile.cryptoMode === 'passphrase')));
@@ -1742,7 +2083,7 @@
                     () => { row.shareWithAgents = checked; }));
                 },
               }),
-              button('Edit', () => editProfileField(key, row), { ariaLabel: 'Edit ' + key }),
+              button('Edit', () => editProfileField(key, row), { ariaLabel: 'Edit ' + (friendly || key) }),
               el('div', { id: 'edit-field-' + key, className: 'span-all field-editor', hidden: true }),
             ]);
           })),
@@ -1829,13 +2170,30 @@
     }
     const raw = row.value;
     const structured = key === 'handles' || key === 'hardware';
+    const multilineNote = key === 'routine' || key === 'focus';
+    const controlLabel = structured
+      ? 'Value (JSON object)'
+      : key === 'languages'
+        ? 'Language tags (comma separated)'
+        : (fieldLabels[key] || 'Value');
     const valueControl = key === 'age' ? [
       field('Age', input('age', raw?.value, { type: 'number', min: 0, max: 150, required: true })),
       field('As of', input('asOf', raw?.asOf, { type: 'date', required: true })),
-    ] : [field(structured ? 'Value (JSON object)' : key === 'languages' ? 'Language tags (comma separated)' : 'Value',
+    ] : [field(controlLabel,
       structured ? area('value', raw == null ? '' : JSON.stringify(raw, null, 2), { required: true, maxlength: 8000 }) :
+        multilineNote ? area('value', raw ?? '', {
+          required: true,
+          maxlength: 320,
+          rows: 3,
+          placeholder: key === 'routine'
+            ? 'e.g. 09:00-12:30 deep engineering | Tue/Thu 14:00-16:00 lectures | async reviews after 17:00'
+            : 'e.g. Shipping Slipdex v0.4 lineage studio & SQLite FTS5 benchmarks',
+        }) :
         input('value', key === 'languages' && Array.isArray(raw) ? raw.join(', ') : raw ?? '', {
-          required: true, maxlength: 160, type: key === 'email' ? 'email' : 'text',
+          required: true,
+          maxlength: key === 'role' ? 320 : 160,
+          type: key === 'email' ? 'email' : 'text',
+          placeholder: key === 'role' ? 'e.g. Principal Systems Engineer & MSc Researcher' : undefined,
         }), true)];
     const editor = form([
       ...valueControl,
@@ -1844,6 +2202,10 @@
       ...(mode === 'live' && (state.profile?.encryptedLocked || state.profile?.cryptoMode === 'passphrase') ? [passphraseField(true)] : []),
     ], async (data, node) => {
       let value = clean(data.get('value'));
+      if (key === 'role' || key === 'routine' || key === 'focus') {
+        value = value.replace(/\s*[\r\n\t]+\s*/g, ' | ').replace(/\s{2,}/g, ' ').trim();
+        if (!value || value.length > 320) throw new Error('Enter up to 320 characters.');
+      }
       if (key === 'age') value = { value: Number(data.get('age')), asOf: data.get('asOf') };
       if (key === 'languages') value = tagsOf(value);
       if (structured) {
@@ -2015,13 +2377,30 @@
 
   function vaultDialog(vault) {
     const editing = Boolean(vault);
+    const defaultMode = vault?.mode || 'on-demand';
+    const defaultTier = vault?.encryptionTier || (defaultMode === 'on-demand' ? 'gated' : 'open');
+    let tierTouched = editing;
+    const tierControl = select('tier', tiers, defaultTier, {
+      onchange: () => {
+        tierTouched = true;
+      },
+    });
+    const modeControl = select('mode', modes, defaultMode, {
+      onchange: (event) => {
+        if (!tierTouched) {
+          tierControl.value = event.target.value === 'on-demand' ? 'gated' : 'open';
+        }
+      },
+    });
     modal(editing ? 'Edit ' + vault.name + ' policy' : 'Create vault', form([
       ...(!editing ? [field('Vault name', input('name', '', { required: true, maxlength: 72, autofocus: true }), true)] : []),
-      field('Access mode', select('mode', modes, vault?.mode || 'on-demand')),
-      field('Privacy tier', select('tier', tiers, vault?.encryptionTier || 'open')),
+      field('Access mode', modeControl),
+      field('Privacy tier', tierControl),
     ], async (data) => {
       requireWrite();
-      const payload = { mode: data.get('mode'), encryptionTier: data.get('tier') };
+      const selectedMode = data.get('mode') || 'on-demand';
+      const selectedTier = data.get('tier') || (selectedMode === 'on-demand' ? 'gated' : 'open');
+      const payload = { mode: selectedMode, encryptionTier: selectedTier };
       const rawName = editing ? vault.name : fold(data.get('name')).trim();
       const name = editing
         ? rawName
@@ -2308,7 +2687,7 @@
     const agyLink = sessionData.harness === 'antigravity' ? '\n- Source Link: conversation://' + sessionData.sessionId : '';
     const turnLines = turns.map((t) => '- **Turn #' + t.turnIndex + ' (' + t.role + '):** ' + (t.summary || t.textPreview || '')).join('\n');
     const slipLines = related.length
-      ? related.map((s) => '- `' + keyOf(s) + '` **' + titleOf(s) + '** — ' + (s.text || '')).join('\n')
+      ? related.map((s) => '- `' + keyOf(s) + '` **' + titleOf(s) + '**: ' + (s.text || '')).join('\n')
       : '- No active vault slips matched.';
     const starterPrompt = [
       'Continue from ' + sessionData.harness + ' session ' + sessionData.sessionId + ' at Turn #' + upToTurn + '.',
