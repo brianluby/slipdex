@@ -12,8 +12,9 @@ import { Worker } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
 
 import { openSqlite } from '../src/driver.mjs';
-import { foldTurkish, redactSecrets } from '../src/contracts.mjs';
+import { VERSION, foldTurkish, redactSecrets } from '../src/contracts.mjs';
 import { classifyIngest, enforceSecretGuard } from '../src/classifier.mjs';
+import { listMemoryPackIndex, syncMemoryPacks, updateHooklessClientPackIndexes } from '../src/packs.mjs';
 import { createSlipdexStore } from '../src/store.mjs';
 import { migrateLegacyBrainDb } from '../src/migrate.mjs';
 import {
@@ -46,8 +47,13 @@ import {
   renderIconSvg,
   uninstallDesktopLauncher,
 } from '../src/desktop.mjs';
-import { renderSlipdexSkillMarkdown, runOnboardInit } from '../src/onboard.mjs';
-import { buildMemoryRadar, runLifecycleHook } from '../src/radar.mjs';
+import {
+  isSymlinkOrJunctionInSkillPath,
+  renderCompactHookProtocolBlock,
+  renderSlipdexSkillMarkdown,
+  runOnboardInit,
+} from '../src/onboard.mjs';
+import { buildMemoryRadar, isReadOnlySubagentHook, runLifecycleHook } from '../src/radar.mjs';
 import { applyHarvestAgentPack, buildHarvestAgentPack, harvestSessions } from '../src/harvest.mjs';
 import zlib from 'node:zlib';
 
@@ -454,10 +460,18 @@ test('CLI enforces forbidden password flags, unknown flag exit 2, tag splitting,
       { encoding: 'utf8', env }
     );
     assert.equal(shimRes.status, 0, shimRes.stderr);
-    assert.match(shimRes.stderr, /deprecated/i);
+    assert.equal(shimRes.stderr, '', 'brain-shim --json must suppress stderr deprecation warning');
     const shimPayload = parseJsonSafe(shimRes.stdout);
     assert.equal(shimPayload.hits.length, 1);
     assert.ok(shimPayload.hits[0].text.includes('$5'));
+
+    const shimTextRes = spawnSync(
+      process.execPath,
+      [BRAIN_SHIM_BIN, 'recall', 'PowerShell'],
+      { encoding: 'utf8', env }
+    );
+    assert.equal(shimTextRes.status, 0);
+    assert.match(shimTextRes.stderr, /deprecated/i);
 
     // Regression check: symlinked / junction global npm bin entrypoints must execute CLI (realpathSync vs path.resolve)
     const linkParent = path.join(tmp, 'symlinked-pkg');
@@ -2769,7 +2783,7 @@ test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and
     assert.ok(radar.markdown.includes('"name":"Can"'), 'Consented shared name must appear in radar for Turn-1 greetings');
     assert.ok(radar.markdown.includes('local-llm(1)'), 'Existing domain counts must appear in radar');
     assert.ok(radar.markdown.includes('Benchmark cache-bias 0.5'), 'Active project handoff must appear in radar');
-    assert.ok(radar.estimatedTokens <= 240, `Radar must stay ultra-compact (got ${radar.estimatedTokens} tokens)`);
+    assert.ok(radar.estimatedTokens <= 380, `Radar must stay compact <= 380 tokens (got ${radar.estimatedTokens} tokens)`);
 
     // 3. Verify Antigravity + Claude Code lifecycle hooks (`session-start` + `pre-invocation` gating & cooldown)
     stack.close();
@@ -2819,7 +2833,7 @@ test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and
     const cliWrite = spawnSync(
       process.execPath,
       [SLIPDEX_BIN, 'gotcha', 'Inkling 2 Mini cache-bias 0.5 drops top-1 alignment to 85.4%', '--fix', 'Keep cache-bias <= 0.1 on Inkling', '--domain', 'local-llm', '--project', 'polystrata', '--data-dir', dataDir, '--json'],
-      { encoding: 'utf8', env: makeCleanHumanEnv() }
+      { encoding: 'utf8', env: { ...makeCleanHumanEnv(), SLIPDEX_SESSION_ID: 'conv-hook-42' } }
     );
     assert.equal(cliWrite.status, 0, cliWrite.stderr);
 
@@ -2830,7 +2844,7 @@ test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and
     });
     assert.deepEqual(afterWritePre, {}, 'Checkpoint hook must stay silent after agent records a slip in the session');
 
-    // Off-the-record sessions must NEVER persist session IDs into runtime/hook-sessions.json
+    // Off-the-record sessions must NEVER persist session IDs into runtime/leases.db hook_sessions (and hook-sessions.json must never exist)
     const otrLm = createLeaseManager({ dataDir });
     otrLm.startOffTheRecordSession({ sessionId: 'otr-secret-sess-888', ttlMs: 60_000 });
     runLifecycleHook({
@@ -2843,8 +2857,8 @@ test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and
       stdinText: JSON.stringify({ session_id: 'otr-secret-sess-888', cwd: repoDir, invocationNum: 10 }),
       dataDir,
     });
-    const hookStateRaw = fs.readFileSync(path.join(dataDir, 'runtime', 'hook-sessions.json'), 'utf8');
-    assert.equal(hookStateRaw.includes('otr-secret-sess-888'), false, 'Off-the-record hook run must never persist session ID to disk');
+    assert.equal(fs.existsSync(path.join(dataDir, 'runtime', 'hook-sessions.json')), false, 'Legacy hook-sessions.json must never be created');
+    assert.equal(otrLm.getHookSessionState('otr-secret-sess-888'), null, 'Off-the-record hook run must never persist session ID to leases.db');
     otrLm.stopOffTheRecordSession({ sessionId: 'otr-secret-sess-888' });
 
     // 4. Verify conflict-free `--merge` migration when target Slipdex store already has native slips at overlapping IDs + newer handoffs
@@ -2988,7 +3002,7 @@ test('16. Memory language defaults to English (en), supports optional native/ISO
     });
     assert.equal(initEn.ok, true);
     assert.equal(initEn.memoryLanguage, 'en');
-    assert.equal(renderSlipdexSkillMarkdown({ memoryLanguage: 'en' }).includes('Language (`en` default)'), true);
+    assert.equal(/Language \(`en` default\)/i.test(renderSlipdexSkillMarkdown({ memoryLanguage: 'en' })), true);
 
     const stack = createStack(dataDir);
     try {
@@ -3048,6 +3062,836 @@ test('16. Memory language defaults to English (en), supports optional native/ISO
       stack.close();
     }
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('17. v0.4 migrates legacy 8-field profile.db, routes routine/role/focus PII, auto-links slips, compiles read_file packs with See Also, and activates mid-session Radar once', () => {
+  const tmp = makeTempDir('slipdex-v04-');
+  const dataDir = path.join(tmp, 'data');
+  const profileDir = path.join(dataDir, 'profile');
+  const legacyProfileDbPath = path.join(profileDir, 'personal-profile.db');
+  const localKeyPath = path.join(profileDir, '.profile.key');
+  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+
+  assert.equal(VERSION, '0.4.1');
+
+  const CANARY_UNSHARED_EMAIL = 'canary-unshared-040@example.test';
+  const CANARY_GATED_PACK = 'CANARY_GATED_PACK_991122_NEVER_IN_MD';
+  const CANARY_SEALED_PACK = 'CANARY_SEALED_PACK_883344_NEVER_IN_MD';
+
+  // 1. Seed authentic pre-v0.4 personal-profile.db with legacy 8-field CHECK constraint
+  const localKey = crypto.randomBytes(32);
+  fs.writeFileSync(localKeyPath, localKey, { mode: 0o600 });
+  const keyCheck = encryptAead(
+    Buffer.from('slipdex-profile-key-check-v1', 'utf8'),
+    localKey,
+    Buffer.from('slipdex-profile-meta-v1', 'utf8')
+  );
+  const nameCipher = encryptAead(
+    Buffer.from(JSON.stringify('Can'), 'utf8'),
+    localKey,
+    Buffer.from('slipdex-profile-field-v1:name', 'utf8')
+  );
+  const emailCipher = encryptAead(
+    Buffer.from(JSON.stringify(CANARY_UNSHARED_EMAIL), 'utf8'),
+    localKey,
+    Buffer.from('slipdex-profile-field-v1:email', 'utf8')
+  );
+
+  const legacyDb = new DatabaseSync(legacyProfileDbPath);
+  try {
+    legacyDb.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE profile_settings (
+        id           INTEGER PRIMARY KEY CHECK (id = 1),
+        card_enabled INTEGER NOT NULL DEFAULT 0 CHECK (card_enabled IN (0,1)),
+        updated_at   INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE profile_fields (
+        field             TEXT PRIMARY KEY NOT NULL CHECK (field IN
+          ('name','email','age','timezone','location','handles','languages','hardware')),
+        value_ciphertext  BLOB,
+        shared_json       TEXT CHECK (shared_json IS NULL OR json_valid(shared_json)),
+        share_with_agents INTEGER NOT NULL DEFAULT 0 CHECK (share_with_agents IN (0,1)),
+        version           INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+        updated_at        INTEGER NOT NULL,
+        CHECK ((share_with_agents = 1) = (shared_json IS NOT NULL))
+      ) STRICT;
+      CREATE TABLE profile_candidates (
+        candidate_id        TEXT PRIMARY KEY NOT NULL,
+        field               TEXT NOT NULL,
+        proposed_json       TEXT NOT NULL CHECK (json_valid(proposed_json)),
+        proposed_ciphertext BLOB,
+        source_session_id   TEXT,
+        source_harness      TEXT,
+        status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+        created_at          INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE profile_crypto_meta (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        mode            TEXT NOT NULL CHECK (mode IN ('local-key','passphrase')),
+        kdf_params_json TEXT NOT NULL CHECK (json_valid(kdf_params_json)),
+        key_check       BLOB NOT NULL,
+        updated_at      INTEGER NOT NULL
+      ) STRICT;
+    `);
+    legacyDb.prepare('INSERT INTO profile_settings (id, card_enabled, updated_at) VALUES (1, 1, ?)').run(1700000000000);
+    legacyDb
+      .prepare('INSERT INTO profile_crypto_meta (id, mode, kdf_params_json, key_check, updated_at) VALUES (1, ?, ?, ?, ?)')
+      .run('local-key', JSON.stringify({ kdf: 'local-key', version: 1 }), keyCheck, 1700000000000);
+    legacyDb
+      .prepare(
+        'INSERT INTO profile_fields (field, value_ciphertext, shared_json, share_with_agents, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run('name', nameCipher, JSON.stringify('Can'), 1, 3, 1700000000111);
+    legacyDb
+      .prepare(
+        'INSERT INTO profile_fields (field, value_ciphertext, shared_json, share_with_agents, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run('email', emailCipher, null, 0, 2, 1700000000222);
+
+    // Prove the old 8-field CHECK constraint rejects 'routine' before migration
+    assert.throws(
+      () =>
+        legacyDb
+          .prepare(
+            'INSERT INTO profile_fields (field, value_ciphertext, shared_json, share_with_agents, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+          )
+          .run('routine', null, null, 0, 1, 1700000000333),
+      /CHECK constraint failed/i
+    );
+  } finally {
+    legacyDb.close();
+  }
+
+  const stack = createStack(dataDir);
+  try {
+    // Verify lossless migration on open preserved ciphertexts, versions, updatedAt, and share flags
+    const migratedHuman = stack.profileStore.getHumanView();
+    assert.equal(migratedHuman.cardEnabled, true);
+    assert.equal(migratedHuman.fields.name.value, 'Can');
+    assert.equal(migratedHuman.fields.name.shareWithAgents, true);
+    assert.equal(migratedHuman.fields.name.version, 3);
+    assert.equal(migratedHuman.fields.name.updatedAt, 1700000000111);
+    assert.equal(migratedHuman.fields.email.value, CANARY_UNSHARED_EMAIL);
+    assert.equal(migratedHuman.fields.email.shareWithAgents, false);
+    assert.equal(migratedHuman.fields.email.version, 2);
+    assert.equal(migratedHuman.fields.email.updatedAt, 1700000000222);
+
+    // Accept new role, routine, and focus fields with double-lock enforcement
+    stack.profileStore.setField('role', 'Computer Engineering student & systems builder', {
+      shareWithAgents: true,
+      confirmShare: true,
+      actor: 'human',
+    });
+    stack.profileStore.setField('focus', 'Shipping Slipdex v0.4 ambient memory', {
+      shareWithAgents: true,
+      confirmShare: true,
+      actor: 'human',
+    });
+    stack.profileStore.setField('routine', 'Tue classes end at 15:30', {
+      shareWithAgents: false,
+      actor: 'human',
+    });
+
+    const projBeforeShare = stack.profileStore.getAgentProjection();
+    assert.equal(projBeforeShare.name, 'Can');
+    assert.equal(projBeforeShare.role, 'Computer Engineering student & systems builder');
+    assert.equal(projBeforeShare.focus, 'Shipping Slipdex v0.4 ambient memory');
+    assert.equal('routine' in projBeforeShare, false, 'routine with shareWithAgents=false must stay hidden');
+    assert.equal('email' in projBeforeShare, false, 'email with shareWithAgents=false must stay hidden');
+
+    stack.profileStore.setCardEnabled(false, { actor: 'human' });
+    assert.equal(stack.profileStore.getAgentProjection(), null, 'card_enabled=0 must suppress all profile fields');
+    stack.profileStore.setCardEnabled(true, { actor: 'human' });
+
+    // 2. Verify Turkish & English routine/role/focus disclosures route to profile_candidates instead of open vaults
+    const trRoutineText = "Sal\u0131 g\u00fcnleri 15:30'da okuldan \u00e7\u0131k\u0131yorum";
+    const trRouted = stack.store.rememberSlip(
+      { text: trRoutineText, domain: 'general' },
+      { actor: 'agent', sessionId: 'sess-tr-routine', harness: 'antigravity' }
+    );
+    assert.equal(trRouted.action, 'profile-candidate');
+    assert.equal(trRouted.vault, 'personal-profile');
+    assert.equal(trRouted.candidate.field, 'routine');
+    assert.equal(trRouted.candidate.proposedValue, trRoutineText);
+    assert.equal(
+      stack.store.listSlips({ vault: 'engineering', state: 'active' }).items.length,
+      0,
+      'Personal routine disclosure must not enter open engineering vault'
+    );
+
+    const longEnRoutine = `My daily routine is ${'deep systems study and evening coding '.repeat(12)}`;
+    const enClass = classifyIngest({ text: longEnRoutine, targetVault: 'engineering' });
+    assert.equal(enClass.action, 'route-profile-candidate');
+    assert.equal(enClass.candidate.field, 'routine');
+    assert.ok(enClass.candidate.proposedValue.length <= 300, 'Extracted routine must be capped at <= 300 chars');
+
+    const roleClass = classifyIngest({ text: 'B\u00f6l\u00fcm\u00fcm Bilgisayar M\u00fchendisli\u011fi', targetVault: 'engineering' });
+    assert.equal(roleClass.action, 'route-profile-candidate');
+    assert.equal(roleClass.candidate.field, 'role');
+
+    const focusClass = classifyIngest({ text: '\u015eu anki oda\u011f\u0131m Slipdex v0.4 s\u00fcr\u00fcm\u00fc', targetVault: 'engineering' });
+    assert.equal(focusClass.action, 'route-profile-candidate');
+    assert.equal(focusClass.candidate.field, 'focus');
+
+    // Approve the queued Turkish routine candidate with agent sharing enabled
+    stack.profileStore.decideCandidate(trRouted.candidate.candidateId, {
+      outcome: 'approved',
+      shareWithAgents: true,
+      actor: 'human',
+    });
+    assert.equal(stack.profileStore.getAgentProjection().routine, trRoutineText);
+
+    // 3. Auto-linker + compiled read_file memory packs + See Also + canary & OTR isolation
+    stack.store.ensureVault('ops', { mode: 'on-demand', encryptionTier: 'gated' }, { actor: 'human' });
+    stack.store.rememberSlip(
+      { vault: 'ops', domain: 'ops', text: `Restricted ops deployment key slot ${CANARY_GATED_PACK}` },
+      { actor: 'human', sessionId: 'h-ops', harness: 'web-ui' }
+    );
+    stack.sealedStore.append(`Private journal reflection ${CANARY_SEALED_PACK}`);
+
+    const slipSocial = stack.store.rememberSlip(
+      {
+        kind: 'pattern',
+        domain: 'social-launch',
+        title: 'Schedule launch posts for peak developer windows',
+        text: 'Publish Reddit Show HN posts Tue-Thu 14:30-17:30 TRT after backend health checks pass.',
+        tags: ['launch-window', 'backend'],
+        files: ['src/scheduler.mjs'],
+        pinned: true,
+      },
+      { actor: 'agent', sessionId: 's-auto', harness: 'antigravity' }
+    );
+    const slipBackend = stack.store.rememberSlip(
+      {
+        kind: 'gotcha',
+        domain: 'backend',
+        title: 'Drain HTTP keep-alive sockets on deploy',
+        text: 'Close idle keep-alive connections during rolling deploy before social launch traffic spikes.',
+        fix: 'Call server.closeIdleConnections() inside SIGTERM handler.',
+        tags: ['launch-window', 'social-launch'],
+        files: ['src/scheduler.mjs'],
+      },
+      { actor: 'agent', sessionId: 's-auto', harness: 'antigravity' }
+    );
+
+    const backendDetail = stack.store.getSlip('engineering', slipBackend.slip.id);
+    assert.equal(
+      backendDetail.edges.some(
+        (e) =>
+          e.edgeKind === 'relates_to' &&
+          e.label === 'auto:shared-context' &&
+          e.fromId === slipBackend.slip.id &&
+          e.toId === slipSocial.slip.id
+      ),
+      true,
+      'autoLinkRelatedSlips must create cross-domain relates_to edge on shared tags/domain/files'
+    );
+
+    const socialPackPath = path.join(dataDir, 'packs', 'social-launch.md');
+    const backendPackPath = path.join(dataDir, 'packs', 'backend.md');
+    const opsPackPath = path.join(dataDir, 'packs', 'ops.md');
+    assert.equal(fs.existsSync(socialPackPath), true, 'Open domain social-launch.md pack must be compiled on write');
+    assert.equal(fs.existsSync(backendPackPath), true, 'Open domain backend.md pack must be compiled on write');
+    assert.equal(fs.existsSync(opsPackPath), false, 'Gated on-demand ops vault must never be compiled to packs/');
+
+    const socialPackMd = fs.readFileSync(socialPackPath, 'utf8');
+    const backendPackMd = fs.readFileSync(backendPackPath, 'utf8');
+    assert.ok(socialPackMd.includes('## See Also (Connected Packs)'));
+    assert.ok(socialPackMd.includes('[backend.md](./backend.md)'));
+    assert.ok(backendPackMd.includes('[social-launch.md](./social-launch.md)'));
+    assert.ok(backendPackMd.includes(`#${slipSocial.slip.id}`));
+    assert.ok(backendPackMd.includes('(relates_to)'));
+
+    const allPacksText = readAllFilesRecursive(path.join(dataDir, 'packs'));
+    assert.equal(allPacksText.includes(CANARY_GATED_PACK), false, 'Gated vault canary must never leak into packs/');
+    assert.equal(allPacksText.includes(CANARY_UNSHARED_EMAIL), false, 'Unshared profile canary must never leak into packs/');
+    assert.equal(allPacksText.includes(CANARY_SEALED_PACK), false, 'Sealed journal canary must never leak into packs/');
+    assert.equal(allPacksText.includes('\u2014') || allPacksText.includes('\u2013'), false, 'Pack markdown must contain zero em/en-dashes');
+
+    // Stale pack pruning when last active slip in a domain is archived
+    const tempSlip = stack.store.rememberSlip(
+      { kind: 'fact', domain: 'ephemeral-domain', text: 'Temporary domain note to verify pack pruning on archive.' },
+      { actor: 'agent', sessionId: 's-prune', harness: 'antigravity' }
+    );
+    const ephemeralPackPath = path.join(dataDir, 'packs', 'ephemeral-domain.md');
+    assert.equal(fs.existsSync(ephemeralPackPath), true);
+    stack.store.archiveSlip('engineering', tempSlip.slip.id, { ifRev: 1 }, { actor: 'agent', sessionId: 's-prune', harness: 'antigravity' });
+    assert.equal(fs.existsSync(ephemeralPackPath), false, 'Archiving last active slip in domain must remove stale .md pack');
+
+    // Off-the-record syncMemoryPacks performs 0 writes
+    const otrDataDir = path.join(tmp, 'otr-empty');
+    const otrStack = createStack(otrDataDir);
+    try {
+      const otrSync = syncMemoryPacks({ store: otrStack.store, dataDir: otrDataDir, offTheRecord: true });
+      assert.equal(otrSync.synced, false);
+      assert.equal(otrSync.skippedOffTheRecord, true);
+      assert.equal(fs.existsSync(path.join(otrDataDir, 'packs')), false, 'OTR syncMemoryPacks must perform 0 disk writes');
+    } finally {
+      otrStack.close();
+    }
+
+    // 4. Verify Ambient Radar fields (Local time, Shared identity, Recent pulse, Memory packs)
+    const fixedNow = Date.UTC(2026, 11, 1, 13, 0, 0);
+    const radar = buildMemoryRadar({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      cwd: tmp,
+      now: fixedNow,
+      timeZone: 'Europe/Istanbul',
+      ctx: { actor: 'agent', sessionId: 's-radar-040', harness: 'antigravity' },
+    });
+    assert.ok(radar.markdown.includes('Local time: Tue 2026-12-01 16:00 (Europe/Istanbul)'));
+    assert.ok(radar.markdown.includes('"role":"Computer Engineering student & systems builder"'));
+    assert.ok(radar.markdown.includes('"focus":"Shipping Slipdex v0.4 ambient memory"'));
+    assert.ok(radar.markdown.includes(trRoutineText));
+    assert.equal(radar.markdown.includes(CANARY_UNSHARED_EMAIL), false);
+    assert.equal(radar.markdown.includes(CANARY_GATED_PACK), false);
+    assert.equal(radar.markdown.includes(CANARY_SEALED_PACK), false);
+    assert.ok(radar.markdown.includes('Recent pulse:'));
+    assert.ok(radar.markdown.includes('Memory packs (read via read_file when relevant):'));
+    assert.ok(radar.markdown.includes('/packs/social-launch.md): 1 slip(s) - Schedule launch posts'));
+    assert.ok(radar.markdown.includes('/packs/backend.md): 1 slip(s) - Drain HTTP keep-alive'));
+    assert.ok(radar.estimatedTokens <= 540, `Radar must remain <= 540 tokens (got ${radar.estimatedTokens})`);
+
+    const packIndex = listMemoryPackIndex({ store: stack.store });
+    assert.equal(packIndex.length, 2);
+
+    // 5. Verify CLI `slipdex packs list`, hookless pack index upsert, `slipdex init` active session stdout, and mid-session Turn-1 Radar injection
+    stack.close();
+
+    const packsListCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'packs', 'list', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(packsListCli.status, 0, packsListCli.stderr);
+    assert.equal(parseJsonSafe(packsListCli.stdout).packs.length, 2);
+
+    // Mid-session continuity (Antigravity pre-invocation on session that missed session-start)
+    const midTurn1 = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'mid-open-session-1', cwd: tmp, invocationNum: 1 }),
+      dataDir,
+    });
+    assert.ok(Array.isArray(midTurn1.injectSteps) && midTurn1.injectSteps.length === 1);
+    assert.ok(midTurn1.injectSteps[0].systemMessage.systemMessage.includes('[Slipdex Memory Radar]'));
+    assert.ok(midTurn1.injectSteps[0].systemMessage.systemMessage.includes('/packs/social-launch.md'));
+
+    const midTurn2 = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'mid-open-session-1', cwd: tmp, invocationNum: 2 }),
+      dataDir,
+    });
+    assert.deepEqual(midTurn2, {}, 'Turn 2 after mid-session Radar injection must stay silent');
+
+    // Mid-session continuity for Claude Code UserPromptSubmit
+    const claudeMid1 = runLifecycleHook({
+      event: 'user-prompt-submit',
+      stdinText: JSON.stringify({ session_id: 'mid-claude-1', cwd: tmp, hook_event_name: 'UserPromptSubmit' }),
+      dataDir,
+    });
+    assert.equal(claudeMid1.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.ok(claudeMid1.hookSpecificOutput.additionalContext.includes('[Slipdex Memory Radar]'));
+
+    const claudeMid2 = runLifecycleHook({
+      event: 'user-prompt-submit',
+      stdinText: JSON.stringify({ session_id: 'mid-claude-1', cwd: tmp, hook_event_name: 'UserPromptSubmit' }),
+      dataDir,
+    });
+    assert.deepEqual(claudeMid2, {}, 'Second Claude UserPromptSubmit turn must stay silent');
+
+    // Onboarding inside isolated home emits [SLIPDEX ACTIVE IN CURRENT SESSION], Claude UserPromptSubmit hook, and hookless pack indexes
+    const isoHome = path.join(tmp, 'iso-home');
+    fs.mkdirSync(isoHome, { recursive: true });
+    const initHumanOut = spawnSync(
+      process.execPath,
+      [
+        SLIPDEX_BIN,
+        'init',
+        '--clients',
+        'claude-code,codex,cursor,opencode',
+        '--home',
+        isoHome,
+        '--data-dir',
+        dataDir,
+        '--no-desktop',
+        '--no-mcp',
+        '--platform',
+        'linux',
+      ],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(initHumanOut.status, 0, initHumanOut.stderr);
+    assert.ok(initHumanOut.stdout.includes('[SLIPDEX ACTIVE IN CURRENT SESSION]'));
+    assert.ok(initHumanOut.stdout.includes('[Slipdex Memory Radar]'));
+
+    const claudeSettings = JSON.parse(fs.readFileSync(path.join(isoHome, '.claude', 'settings.json'), 'utf8'));
+    assert.ok(Array.isArray(claudeSettings.hooks.SessionStart) && claudeSettings.hooks.SessionStart.length >= 1);
+    assert.ok(Array.isArray(claudeSettings.hooks.UserPromptSubmit) && claudeSettings.hooks.UserPromptSubmit.length >= 1);
+
+    const codexAgents = fs.readFileSync(path.join(isoHome, '.codex', 'AGENTS.md'), 'utf8');
+    const cursorMdc = fs.readFileSync(path.join(isoHome, '.cursor', 'rules', 'slipdex.mdc'), 'utf8');
+    const opencodeAgents = fs.readFileSync(path.join(isoHome, '.config', 'opencode', 'AGENTS.md'), 'utf8');
+    for (const docText of [codexAgents, cursorMdc, opencodeAgents]) {
+      assert.ok(docText.includes('<!-- slipdex:packs:start -->'));
+      assert.ok(docText.includes('/packs/social-launch.md'));
+      assert.ok(docText.includes('<!-- slipdex:packs:end -->'));
+    }
+
+    const reindexRes = updateHooklessClientPackIndexes({
+      packs: packIndex,
+      dataDir,
+      homeOverride: isoHome,
+    });
+    assert.equal(reindexRes.updated, false, 'Repeated updateHooklessClientPackIndexes with identical packs must be idempotent');
+  } finally {
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B rule hook, symlink preservation, O(1) batch pack sync, backup dedupe, and gated vault default', async () => {
+  const tmp = makeTempDir('slipdex-v041-');
+  const dataDir = path.join(tmp, 'data');
+  const stack = createStack(dataDir);
+
+  try {
+    assert.equal(VERSION, '0.4.1');
+
+    // 1. Read-only subagent detection & per-session hook_sessions in leases.db (Items #1 & #2)
+    assert.equal(isReadOnlySubagentHook({ subagentType: 'research' }, {}), true);
+    assert.equal(isReadOnlySubagentHook({ role: 'Pass-B Security Critic' }, {}), true);
+    assert.equal(isReadOnlySubagentHook({ availableTools: ['read_file', 'grep_search'] }, {}), true);
+    assert.equal(isReadOnlySubagentHook({ subagentType: 'self', availableTools: ['read_file', 'run_command'] }, {}), false);
+
+    stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'engineering',
+        title: 'Seed engineering baseline',
+        text: 'orbital cadence glacier prism waterfall shared across core architecture.',
+      },
+      { actor: 'human', sessionId: 'seed-human', harness: 'cli' }
+    );
+
+    runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ conversationId: 'sess-v041', cwd: tmp, lastUserInput: 'Prompt 1' }),
+      dataDir,
+    });
+    assert.equal(fs.existsSync(path.join(dataDir, 'runtime', 'hook-sessions.json')), false, 'hook-sessions.json must never be created');
+    assert.equal(stack.leaseManager.getHookSessionState('sess-v041')?.radarInjected, true);
+    assert.equal(stack.leaseManager.getHookSessionState('sess-v041')?.userTurnCount, 1);
+
+    // Same user prompt at invocationNum 8 (tool-step counter incremented within turn 1) must NOT fire checkpoint
+    const toolLoopSameTurn = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'sess-v041', cwd: tmp, invocationNum: 8, lastUserInput: 'Prompt 1' }),
+      dataDir,
+    });
+    assert.deepEqual(toolLoopSameTurn, {}, 'Tool loop on user turn 1 must not trigger deep-session checkpoint');
+
+    // Advance user prompts 2, 3, 4; verify read-only research subagent stays silent even on turn 4 + invocationNum 9
+    for (const [idx, promptText] of [[2, 'Prompt 2'], [3, 'Prompt 3'], [4, 'Prompt 4']]) {
+      runLifecycleHook({
+        event: 'pre-invocation',
+        stdinText: JSON.stringify({
+          conversationId: 'sess-v041',
+          cwd: tmp,
+          invocationNum: idx + 2,
+          lastUserInput: promptText,
+          subagentType: 'research',
+        }),
+        dataDir,
+      });
+    }
+    const roCheck = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'sess-v041',
+        cwd: tmp,
+        invocationNum: 9,
+        lastUserInput: 'Prompt 4',
+        subagentType: 'research',
+      }),
+      dataDir,
+    });
+    assert.deepEqual(roCheck, {}, 'Read-only research subagent must never receive write checkpoint nudge');
+
+    // Write-capable main agent on turn 4 + invocationNum 10 receives checkpoint once
+    const mainNudge1 = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'sess-v041',
+        cwd: tmp,
+        invocationNum: 10,
+        lastUserInput: 'Prompt 4',
+        subagentType: 'self',
+      }),
+      dataDir,
+    });
+    assert.ok(mainNudge1.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('[Slipdex Checkpoint]'));
+
+    // Writing a slip in a DIFFERENT session ('other-session') must NOT silence 'sess-v041' after cooldown
+    stack.store.rememberSlip(
+      { kind: 'fact', domain: 'backend', text: 'Unrelated session write should not silence sess-v041.' },
+      { actor: 'agent', sessionId: 'other-session', harness: 'antigravity' }
+    );
+    const mainNudge2 = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'sess-v041',
+        cwd: tmp,
+        invocationNum: 24,
+        lastUserInput: 'Prompt 5',
+        subagentType: 'self',
+      }),
+      dataDir,
+    });
+    assert.ok(
+      mainNudge2.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('[Slipdex Checkpoint]'),
+      'Slip saved by another session must not silence sess-v041 checkpoint'
+    );
+
+    // Writing a slip in 'sess-v041' silences future checkpoints for 'sess-v041'
+    stack.store.rememberSlip(
+      { kind: 'gotcha', domain: 'backend', text: 'Session-scoped write silences sess-v041.', fix: 'Verified per-session counter.' },
+      { actor: 'agent', sessionId: 'sess-v041', harness: 'antigravity' }
+    );
+    const afterOwnWrite = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'sess-v041',
+        cwd: tmp,
+        invocationNum: 40,
+        lastUserInput: 'Prompt 6',
+        subagentType: 'self',
+      }),
+      dataDir,
+    });
+    assert.deepEqual(afterOwnWrite, {}, 'Slip saved in sess-v041 must silence subsequent checkpoints');
+
+    // 2. RRF + BM25 + Tech Symbols + Punctuation Empty Guard (Item #3)
+    stack.store.rememberSlip(
+      {
+        kind: 'gotcha',
+        domain: '.github',
+        text: 'C++ move constructors, C# async streams, .NET native AOT, and Node.js worker threads need deterministic cleanup.',
+        fix: 'Dispose handles explicitly.',
+      },
+      { actor: 'agent', sessionId: 'sess-tech', harness: 'cli' }
+    );
+    stack.store.rememberSlip(
+      {
+        vault: 'project:tiny',
+        kind: 'fact',
+        domain: 'general',
+        text: 'orbital note inside tiny single-slip project vault.',
+      },
+      { actor: 'agent', sessionId: 'sess-tech', harness: 'cli' }
+    );
+
+    assert.deepEqual(stack.store.recallSlips('???', { noTouch: true }).hits, []);
+    assert.deepEqual(stack.store.recallSlips('***', { noTouch: true }).hits, []);
+    for (const sym of ['C++', 'C#', '.NET', 'Node.js']) {
+      const symHits = stack.store.recallSlips(sym, { noTouch: true }).hits;
+      assert.ok(symHits.length >= 1 && symHits[0].domain === '.github', `Tech query ${sym} must match .github slip`);
+    }
+    const multiWordHits = stack.store.recallSlips('orbital cadence glacier prism waterfall', {
+      project: 'tiny',
+      noTouch: true,
+    }).hits;
+    assert.equal(
+      multiWordHits[0].vault,
+      'engineering',
+      '5-word match in engineering must outrank 1-word match in project:tiny'
+    );
+
+    // 3. Batch O(1) Deferred Pack Sync, Safe Slugs (.github, con, project--tiny.md), & Policy Prune (Item #6 + Pass-B #1/#5)
+    assert.equal(fs.existsSync(path.join(dataDir, 'packs', 'github.md')), true);
+    assert.equal(fs.existsSync(path.join(dataDir, 'packs', 'project--tiny.md')), true);
+
+    stack.store.rememberSlip(
+      { kind: 'fact', domain: 'con', text: 'Windows reserved stem con must map to domain-con.md.' },
+      { actor: 'agent', sessionId: 'sess-tech', harness: 'cli' }
+    );
+    assert.equal(fs.existsSync(path.join(dataDir, 'packs', 'domain-con.md')), true);
+
+    let packWriteCalls = 0;
+    const origReaddirSync = fs.readdirSync;
+    fs.readdirSync = (targetDir, opts) => {
+      if (targetDir === stack.store.paths.packsDir && opts?.withFileTypes) {
+        packWriteCalls += 1;
+      }
+      return origReaddirSync(targetDir, opts);
+    };
+    try {
+      const batchRes = applyHarvestAgentPack({
+        store: stack.store,
+        rawJson: JSON.stringify([
+          { sessionId: 'harv-1', turnIndex: 1, domain: 'batch-sync', text: 'First harvested rule in deferred batch.' },
+          { sessionId: 'harv-1', turnIndex: 2, domain: 'batch-sync', text: 'Second harvested rule in deferred batch.' },
+          { sessionId: 'harv-1', turnIndex: 3, domain: 'batch-sync', text: 'Third harvested rule in deferred batch.' },
+        ]),
+        ctx: { actor: 'agent', sessionId: 'harv-1', harness: 'cli' },
+      });
+      assert.equal(batchRes.insertedCount, 3);
+      assert.equal(packWriteCalls, 1, 'Multi-item harvest pack apply must flush packs exactly once (O(1))');
+    } finally {
+      fs.readdirSync = origReaddirSync;
+    }
+
+    stack.store.setVaultPolicy('project:tiny', { mode: 'on-demand', encryptionTier: 'gated' }, { actor: 'human' });
+    assert.equal(
+      fs.existsSync(path.join(dataDir, 'packs', 'project--tiny.md')),
+      false,
+      'Locking project:tiny to on-demand/gated must immediately prune project--tiny.md'
+    );
+
+    // Regression (Pass-B P1): Concurrent pack sync compilation must never republish a vault locked mid-sync by a second store
+    stack.store.rememberSlip(
+      { vault: 'project:race', kind: 'fact', domain: 'general', text: 'Race condition regression fixture.' },
+      { actor: 'human', sessionId: 'h-race', harness: 'cli' }
+    );
+    const racePackPath = path.join(dataDir, 'packs', 'project--race.md');
+    assert.equal(fs.existsSync(racePackPath), true);
+    const secondStore = createSlipdexStore({ dataDir });
+    const origGetGraph = stack.store.getGraph;
+    try {
+      stack.store.getGraph = (args) => {
+        const res = origGetGraph(args);
+        if (args?.vault === 'project:race') {
+          secondStore.setVaultPolicy('project:race', { mode: 'on-demand', encryptionTier: 'gated' }, { actor: 'human' });
+        }
+        return res;
+      };
+      syncMemoryPacks({ store: stack.store, dataDir });
+      assert.equal(
+        fs.existsSync(racePackPath),
+        false,
+        'Concurrent syncMemoryPacks must not recreate project--race.md after secondStore gated project:race'
+      );
+    } finally {
+      stack.store.getGraph = origGetGraph;
+      secondStore.close();
+    }
+
+    // 4. Third-person routine/role/focus & --domain profile classifier + SQL code guard (Pass-B #2)
+    const thirdPerson = classifyIngest({ text: 'User has daily lectures Tue/Thu 09:00-15:30' });
+    assert.equal(thirdPerson.action, 'route-profile-candidate');
+    assert.equal(thirdPerson.candidate.field, 'routine');
+
+    const profileDomainRoute = classifyIngest({ domain: 'profile', text: 'Evening open-source engineering focus block' });
+    assert.equal(profileDomainRoute.action, 'route-profile-candidate');
+
+    const sqlInProfileDomain = classifyIngest({ domain: 'profile', text: 'SELECT 1;' });
+    assert.equal(sqlInProfileDomain.action, 'allow', 'SQL query must not be misrouted into profile candidates');
+
+    // 5. Concurrent profile reader waits on busy_timeout: 5000 + migrateLegacyBrainDb SHA-256 backup dedupe (Item #5)
+    stack.profileStore.setCardEnabled(true, { actor: 'human' });
+    stack.profileStore.setField('name', 'Can', { actor: 'human', shareWithAgents: true, confirmShare: true });
+    const profileDbPath = path.join(dataDir, 'profile', 'personal-profile.db');
+    const lockWorker = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
+       const { DatabaseSync } = require('node:sqlite');
+       const db = new DatabaseSync(workerData);
+       db.exec('BEGIN EXCLUSIVE');
+       parentPort.postMessage('locked');
+       setTimeout(() => { db.exec('ROLLBACK'); db.close(); }, 350);`,
+      { eval: true, workerData: profileDbPath }
+    );
+    try {
+      await new Promise((resolve, reject) => {
+        lockWorker.once('message', resolve);
+        lockWorker.once('error', reject);
+      });
+      const projected = stack.profileStore.getAgentProjection();
+      assert.deepEqual(projected, { name: 'Can' }, 'Read-only profile projection must wait out short writer lock');
+    } finally {
+      await lockWorker.terminate();
+    }
+
+    const legacySrc = path.join(tmp, 'legacy-dedupe.db');
+    const migTarget = path.join(tmp, 'mig-dedupe');
+    const ldb = openSqlite(legacySrc);
+    try {
+      ldb.exec(`
+        CREATE TABLE memories (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          content_hash TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL,
+          domain TEXT NOT NULL DEFAULT 'engineering',
+          project TEXT NOT NULL DEFAULT 'global',
+          text TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_accessed_at INTEGER NOT NULL
+        );
+      `);
+      ldb.prepare('INSERT INTO memories(content_hash, kind, text, created_at, updated_at, last_accessed_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('h-dedupe-1', 'fact', 'C++ deterministic RAII rule in legacy store', 100, 100, 100);
+    } finally {
+      ldb.close();
+    }
+    const mig1 = migrateLegacyBrainDb({ sourceDbPath: legacySrc, dataDir: migTarget });
+    const mig2 = migrateLegacyBrainDb({ sourceDbPath: legacySrc, dataDir: migTarget });
+    assert.equal(mig1.backupPath, mig2.backupPath, 'Unchanged legacy DB must reuse existing SHA-256 backup');
+    const backupFiles = fs.readdirSync(path.join(migTarget, 'backups')).filter((f) => f.endsWith('.db'));
+    assert.equal(backupFiles.length, 1, 'Repeated migration of unchanged DB must leave exactly 1 backup file');
+
+    // 6. Legacy untagged Cursor .mdc replacement, <=500B rule hook, canonical SKILL.md <=140 lines, & symlink preservation (Items #4, #8, #9)
+    const compactBlock = renderCompactHookProtocolBlock({ memoryLanguage: 'en' });
+    assert.ok(
+      Buffer.byteLength(compactBlock, 'utf8') <= 500,
+      `Compact hook protocol block must be <= 500 bytes (got ${Buffer.byteLength(compactBlock, 'utf8')})`
+    );
+    const skillLines = renderSlipdexSkillMarkdown({ memoryLanguage: 'en' }).trimEnd().split('\n');
+    assert.ok(skillLines.length <= 140, `Canonical SKILL.md must stay <= 140 lines (got ${skillLines.length})`);
+
+    const onboardHome = path.join(tmp, 'onboard-v041-home');
+    fs.mkdirSync(path.join(onboardHome, '.cursor', 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(onboardHome, '.codex', 'skills'), { recursive: true });
+    fs.mkdirSync(path.join(onboardHome, '.agents'), { recursive: true });
+
+    // Pre-seed legacy v0.3 untagged Cursor slipdex.mdc
+    const cursorRulePath = path.join(onboardHome, '.cursor', 'rules', 'slipdex.mdc');
+    fs.writeFileSync(
+      cursorRulePath,
+      [
+        '---',
+        'description: Slipdex dynamic memory radar and lineage protocol',
+        'alwaysApply: true',
+        '---',
+        '',
+        '## Slipdex Dynamic Memory Protocol',
+        'Legacy v0.3 untagged protocol text that must be replaced cleanly.',
+      ].join('\n'),
+      'utf8'
+    );
+
+    // Pre-seed an agent-kit directory junction/symlink at .codex/skills/slipdex
+    const externalAgentKitDir = path.join(tmp, 'external-agent-kit-slipdex');
+    fs.mkdirSync(externalAgentKitDir, { recursive: true });
+    const sentinelSkillText = '---\nname: slipdex\ndescription: Managed by agent-kit junction\n---\n# External Junction Sentinel\n';
+    fs.writeFileSync(path.join(externalAgentKitDir, 'SKILL.md'), sentinelSkillText, 'utf8');
+    const codexSkillDirLink = path.join(onboardHome, '.codex', 'skills', 'slipdex');
+    fs.symlinkSync(
+      externalAgentKitDir,
+      codexSkillDirLink,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    assert.equal(isSymlinkOrJunctionInSkillPath(path.join(codexSkillDirLink, 'SKILL.md'), onboardHome), true);
+
+    // OTR guard on runOnboardInit
+    assert.throws(
+      () =>
+        runOnboardInit({
+          clients: 'cursor',
+          homeOverride: onboardHome,
+          dataDir,
+          mcp: false,
+          desktop: false,
+          offTheRecord: true,
+          platform: 'linux',
+        }),
+      (err) => err.code === 'OFF_THE_RECORD_ACTIVE'
+    );
+
+    stack.close();
+
+    const initReport = runOnboardInit({
+      clients: 'antigravity,claude-code,codex,cursor',
+      homeOverride: onboardHome,
+      dataDir,
+      mcp: false,
+      hooks: true,
+      desktop: false,
+      platform: 'linux',
+    });
+    assert.equal(initReport.ok, true);
+
+    const updatedCursorMdc = fs.readFileSync(cursorRulePath, 'utf8');
+    const protoMatches = updatedCursorMdc.match(/## Slipdex Dynamic Memory Protocol/g) || [];
+    assert.equal(protoMatches.length, 1, 'Legacy untagged Cursor .mdc must be replaced cleanly without duplicate copy');
+    assert.equal(updatedCursorMdc.includes('Legacy v0.3 untagged protocol text'), false);
+
+    for (const ruleRel of [['.gemini', 'GEMINI.md'], ['.claude', 'CLAUDE.md']]) {
+      const ruleText = fs.readFileSync(path.join(onboardHome, ...ruleRel), 'utf8');
+      const m = ruleText.match(/<!-- slipdex:protocol:start -->[\s\S]*?<!-- slipdex:protocol:end -->/);
+      assert.ok(m, `${ruleRel.join('/')} must contain fenced protocol block`);
+      assert.ok(
+        Buffer.byteLength(m[0], 'utf8') <= 500,
+        `${ruleRel.join('/')} fenced block must be <= 500 bytes when hooks are enabled`
+      );
+    }
+    const codexAgentsFull = fs.readFileSync(path.join(onboardHome, '.codex', 'AGENTS.md'), 'utf8');
+    assert.ok(Buffer.byteLength(codexAgentsFull, 'utf8') > 1200, 'Hookless Codex AGENTS.md must retain full protocol');
+
+    // Verify .codex/skills/slipdex junction was preserved untouched and .agents/skills/slipdex/SKILL.md was synced
+    assert.equal(fs.lstatSync(codexSkillDirLink).isSymbolicLink(), true, 'agent-kit skill junction must remain a symlink');
+    assert.equal(fs.readFileSync(path.join(externalAgentKitDir, 'SKILL.md'), 'utf8'), sentinelSkillText);
+    assert.equal(fs.existsSync(path.join(onboardHome, '.agents', 'skills', 'slipdex', 'SKILL.md')), true);
+
+    // 7. Quiet brain-shim (--json & SLIPDEX_QUIET_SHIM=1) + named on-demand vault defaults to gated (Item #10 + Pass-B #4)
+    const shimJson = spawnSync(
+      process.execPath,
+      [BRAIN_SHIM_BIN, 'taxonomy', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(shimJson.status, 0, shimJson.stderr);
+    assert.equal(shimJson.stderr, '', 'brain-shim must emit 0 stderr bytes when --json is passed');
+
+    const shimQuietEnv = spawnSync(
+      process.execPath,
+      [BRAIN_SHIM_BIN, 'taxonomy', '--data-dir', dataDir],
+      { encoding: 'utf8', env: { ...makeCleanHumanEnv(), SLIPDEX_QUIET_SHIM: '1' } }
+    );
+    assert.equal(shimQuietEnv.status, 0, shimQuietEnv.stderr);
+    assert.equal(shimQuietEnv.stderr, '', 'brain-shim must emit 0 stderr bytes when SLIPDEX_QUIET_SHIM=1');
+
+    const vaultCreateCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'vault', 'create', 'ops-v041', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(vaultCreateCli.status, 0, vaultCreateCli.stderr);
+    const createdVault = parseJsonSafe(vaultCreateCli.stdout);
+    assert.equal(createdVault.vault?.mode || createdVault.mode, 'on-demand');
+    assert.equal(
+      createdVault.vault?.encryptionTier || createdVault.encryptionTier,
+      'gated',
+      'Named on-demand vault created without --tier must default to gated'
+    );
+
+    const verifyStore = createSlipdexStore({ dataDir });
+    try {
+      verifyStore.rememberSlip(
+        { vault: 'ops-v041', kind: 'fact', domain: 'ops', text: 'Gated ops secret tokencanary777' },
+        { actor: 'human', sessionId: 'human-seed', harness: 'web-ui' }
+      );
+    } finally {
+      verifyStore.close();
+    }
+
+    const agentRecallGated = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'recall', 'tokencanary777', '--vault', 'ops-v041', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: { ...makeCleanHumanEnv(), CLAUDECODE: '1' } }
+    );
+    assert.equal(agentRecallGated.status, 0, agentRecallGated.stderr);
+    assert.equal(parseJsonSafe(agentRecallGated.stdout).hits.length, 0, 'Unleased agent recall on default-gated vault must return 0 hits');
+
+    const agentWriteDenied = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'remember', 'Unauthorized write to default-gated vault', '--vault', 'ops-v041', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: { ...makeCleanHumanEnv(), CLAUDECODE: '1' } }
+    );
+    assert.notEqual(agentWriteDenied.status, 0, 'Unleased agent write on newly created default-gated vault must fail');
+  } finally {
+    stack.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
