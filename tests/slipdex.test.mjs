@@ -47,6 +47,7 @@ import {
   uninstallDesktopLauncher,
 } from '../src/desktop.mjs';
 import { runOnboardInit } from '../src/onboard.mjs';
+import { buildMemoryRadar, runLifecycleHook } from '../src/radar.mjs';
 import { applyHarvestAgentPack, buildHarvestAgentPack, harvestSessions } from '../src/harvest.mjs';
 import zlib from 'node:zlib';
 
@@ -240,6 +241,13 @@ test('Canary isolation excludes gated vault, share=0 profile, and sealed-journal
     const pack = stack.store.buildContextPack(`${CANARY_OPS} ${CANARY_SEALED} pagination`, { budget: 1200, ctx: agentCtx });
     const packExplicitOps = stack.store.buildContextPack(CANARY_OPS, { vault: 'ops', budget: 800, ctx: agentCtx });
     const stats = stack.store.getStats({ ctx: agentCtx });
+    const taxonomy = stack.store.getTaxonomy({ ctx: agentCtx });
+    const radar = buildMemoryRadar({ store: stack.store, profileStore: stack.profileStore, cwd: tmp, ctx: agentCtx });
+    const hookOut = runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ conversationId: 'canary-hook-conv', cwd: tmp, hookEventName: 'SessionStart' }),
+      dataDir,
+    });
     const audit = stack.store.runAudit({ ctx: agentCtx });
     const graph = stack.store.getGraph({ query: CANARY_OPS, ctx: agentCtx });
     const vaultsWithSealed = stack.store.listVaults({ includeSealed: true, sessionContext: agentCtx });
@@ -344,6 +352,9 @@ test('Canary isolation excludes gated vault, share=0 profile, and sealed-journal
         }),
       ],
       ['stats', JSON.stringify(stats)],
+      ['taxonomy', JSON.stringify(taxonomy)],
+      ['radar', JSON.stringify(radar)],
+      ['hook-session-start', JSON.stringify(hookOut)],
       ['audit', JSON.stringify(audit)],
       ['export-jsonl', jsonlText],
       ['export-obsidian', obsidianText],
@@ -447,6 +458,18 @@ test('CLI enforces forbidden password flags, unknown flag exit 2, tag splitting,
     const shimPayload = parseJsonSafe(shimRes.stdout);
     assert.equal(shimPayload.hits.length, 1);
     assert.ok(shimPayload.hits[0].text.includes('$5'));
+
+    // Regression check: symlinked / junction global npm bin entrypoints must execute CLI (realpathSync vs path.resolve)
+    const linkParent = path.join(tmp, 'symlinked-pkg');
+    try {
+      fs.symlinkSync(REPO_ROOT, linkParent, process.platform === 'win32' ? 'junction' : 'dir');
+      const linkedBin = path.join(linkParent, 'bin', path.basename(SLIPDEX_BIN));
+      const symRes = spawnSync(process.execPath, [linkedBin, '--version', '--json'], { encoding: 'utf8', env });
+      assert.equal(symRes.status, 0, symRes.stderr);
+      assert.equal(parseJsonSafe(symRes.stdout).name, 'slipdex');
+    } finally {
+      fs.rmSync(linkParent, { recursive: true, force: true });
+    }
 
     const agentEscalateHuman = spawnSync(
       process.execPath,
@@ -2412,10 +2435,38 @@ test('slipdex init configures all 6 agent harnesses inside isolated --home, reso
     assert.equal(cliSecond.status, 0, cliSecond.stderr);
     const second = parseJsonSafe(cliSecond.stdout);
     assert.equal(second.workspace.changed, false, 'Second init run must not rewrite AGENTS.md');
-    assert.equal(second.clients.every((c) => c.mcpChanged === false && c.skillChanged === false), true, 'Second init run must report 0 changes across all 6 harnesses');
+    assert.equal(
+      second.clients.every(
+        (c) => c.mcpChanged === false && c.skillChanged === false && c.globalRuleChanged === false && c.hooksChanged === false
+      ),
+      true,
+      'Second init run must report 0 changes across MCP, skills, global rules, and hooks'
+    );
     assert.equal(second.desktop.ok, true, 'CLI slipdex init must install Desktop launcher by default outside CI');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'GEMINI.md')), true, 'Antigravity global GEMINI.md must be created');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'hooks.json')), true, 'Antigravity hooks.json must be created');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'CLAUDE.md')), true, 'Claude Code global CLAUDE.md must be created');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'settings.json')), true, 'Claude Code settings.json hooks must be created');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.codex', 'AGENTS.md')), true, 'Codex global AGENTS.md must be created');
+    assert.equal(fs.existsSync(path.join(fakeHome, '.config', 'opencode', 'AGENTS.md')), true, 'OpenCode global AGENTS.md must be created');
     assert.equal(fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8'), codexToml);
     assert.equal(fs.readFileSync(path.join(workspaceDir, 'AGENTS.md'), 'utf8'), agentsMd);
+
+    // Zero-MCP CLI + Hooks mode (`--no-mcp`) must skip MCP config creation while wiring global rules and hooks
+    const noMcpHome = path.join(tmp, 'no-mcp-home');
+    fs.mkdirSync(noMcpHome, { recursive: true });
+    const noMcpRes = runOnboardInit({
+      clients: 'antigravity,claude-code',
+      homeOverride: noMcpHome,
+      mcp: false,
+      desktop: false,
+      platform: 'linux',
+      env: { PATH: fakeBinDir },
+    });
+    assert.equal(noMcpRes.mcpEnabled, false);
+    assert.equal(noMcpRes.clients.every((c) => c.mcpSkipped === true && c.mcpChanged === false), true);
+    assert.equal(fs.existsSync(path.join(noMcpHome, '.gemini', 'antigravity', 'mcp_config.json')), false, '--no-mcp must not create mcp_config.json');
+    assert.equal(fs.existsSync(path.join(noMcpHome, '.gemini', 'config', 'hooks.json')), true, '--no-mcp must still install lifecycle hooks');
 
     // Passing --no-desktop skips desktop shortcut installation cleanly
     const cliNoDesktop = spawnSync(
@@ -2637,6 +2688,276 @@ test('slipdex harvest extracts deterministic slips with secret redaction, 100% p
     }
   } finally {
     stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and lossless --merge brain.db reconciliation work end-to-end', () => {
+  const tmp = makeTempDir('slipdex-radar-merge-');
+  const dataDir = path.join(tmp, 'data');
+  const repoDir = path.join(tmp, 'polystrata');
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+
+  const stack = createStack(dataDir);
+  try {
+    // 1. Seed consented user name + unshared private email + 2 slips across existing categories
+    stack.profileStore.setCardEnabled(true, { actor: 'human' });
+    stack.profileStore.setField('name', 'Can', {
+      shareWithAgents: true,
+      confirmShare: true,
+      actor: 'human',
+    });
+    stack.profileStore.setField('languages', ['tr', 'en'], {
+      shareWithAgents: true,
+      confirmShare: true,
+      actor: 'human',
+    });
+    stack.profileStore.setField('email', 'private-never-share@example.test', {
+      shareWithAgents: false,
+      actor: 'human',
+    });
+
+    stack.store.rememberSlip(
+      {
+        kind: 'preference',
+        domain: 'workflow',
+        text: 'Keep MCP config empty on workstation and prefer zero-overhead CLI + lifecycle hooks.',
+        tags: ['cli', 'zero-mcp'],
+        pinned: true,
+      },
+      { actor: 'human', sessionId: 'h-init', harness: 'web-ui' }
+    );
+    stack.store.rememberSlip(
+      {
+        vault: 'project:polystrata',
+        kind: 'fact',
+        domain: 'local-llm',
+        text: 'RTX 5070 Ti 12GB runs Qwen3.6-35B-A3B Q4_K_M at 107 tok/s decode with --cache-bias 0.5 and 256K context.',
+        tags: ['qwen3.6', 'rtx-5070-ti'],
+      },
+      { actor: 'agent', sessionId: 's-poly', harness: 'antigravity' }
+    );
+    stack.store.handoffSave(
+      {
+        project: 'polystrata',
+        goal: 'Benchmark cache-bias 0.5 vs 0.35 on 256K context',
+        done: ['Enabled q8_0 KV cache'],
+        next: ['Compare Inkling 2 Mini'],
+      },
+      { actor: 'agent', sessionId: 's-poly', harness: 'antigravity' }
+    );
+
+    // 2. Verify getTaxonomy + ~130-token buildMemoryRadar
+    const agentCtx = { actor: 'agent', sessionId: 'conv-live-1', harness: 'antigravity' };
+    const tax = stack.store.getTaxonomy({ project: 'polystrata', ctx: agentCtx });
+    assert.deepEqual(
+      tax.domains.map((d) => d.domain).sort(),
+      ['local-llm', 'workflow']
+    );
+    assert.ok(tax.projects.includes('polystrata'));
+    assert.ok(tax.topTags.some((t) => t.tag === 'qwen3.6'));
+
+    const radar = buildMemoryRadar({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      cwd: repoDir,
+      ctx: agentCtx,
+    });
+    assert.equal(radar.projectSlug, 'polystrata');
+    assert.equal(radar.sharedProfile.name, 'Can');
+    assert.equal(radar.markdown.includes('private-never-share@example.test'), false, 'Unshared profile field must never appear in radar');
+    assert.ok(radar.markdown.includes('"name":"Can"'), 'Consented shared name must appear in radar for Turn-1 greetings');
+    assert.ok(radar.markdown.includes('local-llm(1)'), 'Existing domain counts must appear in radar');
+    assert.ok(radar.markdown.includes('Benchmark cache-bias 0.5'), 'Active project handoff must appear in radar');
+    assert.ok(radar.estimatedTokens <= 240, `Radar must stay ultra-compact (got ${radar.estimatedTokens} tokens)`);
+
+    // 3. Verify Antigravity + Claude Code lifecycle hooks (`session-start` + `pre-invocation` gating & cooldown)
+    stack.close();
+
+    const agyStart = runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ conversationId: 'conv-hook-42', cwd: repoDir, hookEventName: 'SessionStart' }),
+      dataDir,
+    });
+    assert.ok(Array.isArray(agyStart.injectSteps) && agyStart.injectSteps.length === 1);
+    assert.ok(agyStart.injectSteps[0].systemMessage.systemMessage.includes('"name":"Can"'));
+
+    const claudeStart = runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ session_id: 'claude-sess-42', cwd: repoDir, hook_event_name: 'SessionStart' }),
+      dataDir,
+    });
+    assert.equal(claudeStart.hookSpecificOutput.hookEventName, 'SessionStart');
+    assert.ok(claudeStart.hookSpecificOutput.additionalContext.includes('local-llm(1)'));
+
+    // Turns 1..5 must emit `{}` (zero tokens!)
+    const earlyPre = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'conv-hook-42', cwd: repoDir, invocationNum: 3 }),
+      dataDir,
+    });
+    assert.deepEqual(earlyPre, {});
+
+    // Turn 6 with 0 slips saved since SessionStart must emit a 1-time checkpoint nudge
+    const deepNudge = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'conv-hook-42', cwd: repoDir, invocationNum: 6 }),
+      dataDir,
+    });
+    assert.ok(Array.isArray(deepNudge.injectSteps) && deepNudge.injectSteps.length === 1);
+    assert.ok(deepNudge.injectSteps[0].systemMessage.systemMessage.includes('[Slipdex Checkpoint]'));
+
+    // Immediate next turn (invocation 7, within 12-step cooldown) must stay silent
+    const cooldownPre = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'conv-hook-42', cwd: repoDir, invocationNum: 7 }),
+      dataDir,
+    });
+    assert.deepEqual(cooldownPre, {});
+
+    // Once the agent records a memory in this session, even invocation 25 must stay silent!
+    const cliWrite = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'gotcha', 'Inkling 2 Mini cache-bias 0.5 drops top-1 alignment to 85.4%', '--fix', 'Keep cache-bias <= 0.1 on Inkling', '--domain', 'local-llm', '--project', 'polystrata', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(cliWrite.status, 0, cliWrite.stderr);
+
+    const afterWritePre = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'conv-hook-42', cwd: repoDir, invocationNum: 25 }),
+      dataDir,
+    });
+    assert.deepEqual(afterWritePre, {}, 'Checkpoint hook must stay silent after agent records a slip in the session');
+
+    // Off-the-record sessions must NEVER persist session IDs into runtime/hook-sessions.json
+    const otrLm = createLeaseManager({ dataDir });
+    otrLm.startOffTheRecordSession({ sessionId: 'otr-secret-sess-888', ttlMs: 60_000 });
+    runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ session_id: 'otr-secret-sess-888', cwd: repoDir, hook_event_name: 'SessionStart' }),
+      dataDir,
+    });
+    runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ session_id: 'otr-secret-sess-888', cwd: repoDir, invocationNum: 10 }),
+      dataDir,
+    });
+    const hookStateRaw = fs.readFileSync(path.join(dataDir, 'runtime', 'hook-sessions.json'), 'utf8');
+    assert.equal(hookStateRaw.includes('otr-secret-sess-888'), false, 'Off-the-record hook run must never persist session ID to disk');
+    otrLm.stopOffTheRecordSession({ sessionId: 'otr-secret-sess-888' });
+
+    // 4. Verify conflict-free `--merge` migration when target Slipdex store already has native slips at overlapping IDs + newer handoffs
+    const legacyDbPath = path.join(tmp, 'legacy-brain.db');
+    const legacyHandoffsDir = path.join(tmp, 'legacy-handoffs');
+    fs.mkdirSync(legacyHandoffsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyHandoffsDir, 'polystrata.json'),
+      JSON.stringify({ project: 'polystrata', goal: 'Older legacy goal', updatedAt: '2020-01-01T00:00:00.000Z' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(legacyHandoffsDir, 'wiretok.json'),
+      JSON.stringify({ project: 'wiretok', goal: 'Preserve legacy wiretok handoff', updatedAt: '2026-11-25T00:00:00.000Z' }),
+      'utf8'
+    );
+
+    const ldb = new DatabaseSync(legacyDbPath);
+    try {
+      ldb.exec(`
+        CREATE TABLE memories (
+          id INTEGER PRIMARY KEY,
+          kind TEXT NOT NULL,
+          domain TEXT NOT NULL,
+          project TEXT NOT NULL,
+          text TEXT NOT NULL,
+          superseded_by INTEGER,
+          immutable INTEGER DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      const now = Date.now();
+      // ID 1 collides with native slip #1 already in engineering.db!
+      ldb.prepare('INSERT INTO memories(id, kind, domain, project, text, superseded_by, immutable, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        1, 'decision', 'backend', 'global', 'Old offset pagination rule', 2, 0, now - 5000, now - 4000
+      );
+      ldb.prepare('INSERT INTO memories(id, kind, domain, project, text, superseded_by, immutable, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        2, 'decision', 'backend', 'global', 'New keyset pagination rule replacing id 1', null, 1, now - 3000, now - 2000
+      );
+    } finally {
+      ldb.close();
+    }
+
+    const mergeRes1 = migrateLegacyBrainDb({
+      sourceDbPath: legacyDbPath,
+      sourceHandoffsDir: legacyHandoffsDir,
+      dataDir,
+      mergeExisting: true,
+    });
+    assert.equal(mergeRes1.reconciled, true);
+    assert.equal(mergeRes1.migratedCounts.total, 2);
+    assert.equal(mergeRes1.migratedCounts.edges, 1);
+
+    // Re-running `--merge` after superseding #2 -> #3 and matching an unlocked native slip with immutable=1 must transition #2 to superseded and lock the matching native slip!
+    const unlockStack = createStack(dataDir);
+    unlockStack.store.rememberSlip(
+      {
+        kind: 'preference',
+        domain: 'security',
+        text: 'Bind local Studio servers strictly to 127.0.0.1.',
+      },
+      { actor: 'agent', sessionId: 's-unlocked', harness: 'codex' }
+    );
+    unlockStack.close();
+
+    const ldb2 = new DatabaseSync(legacyDbPath);
+    try {
+      const now2 = Date.now();
+      ldb2.prepare('UPDATE memories SET superseded_by = ? WHERE id = 2').run(3);
+      ldb2.prepare('INSERT INTO memories(id, kind, domain, project, text, superseded_by, immutable, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        3, 'decision', 'backend', 'global', 'Cursor pagination with deterministic tie-breaker', null, 1, now2, now2
+      );
+      ldb2.prepare('INSERT INTO memories(id, kind, domain, project, text, superseded_by, immutable, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        4, 'preference', 'security', 'global', 'Bind local Studio servers strictly to 127.0.0.1.', null, 1, now2, now2
+      );
+    } finally {
+      ldb2.close();
+    }
+
+    const mergeRes2 = migrateLegacyBrainDb({
+      sourceDbPath: legacyDbPath,
+      sourceHandoffsDir: legacyHandoffsDir,
+      dataDir,
+      mergeExisting: true,
+    });
+    assert.equal(mergeRes2.reconciled, true);
+    assert.equal(mergeRes2.migratedCounts.active, 2);
+    assert.equal(mergeRes2.migratedCounts.superseded, 2);
+
+    const verifyStack = createStack(dataDir);
+    try {
+      const engItems = verifyStack.store.listSlips({ vault: 'engineering', state: 'active', ctx: { actor: 'human' } }).items;
+      assert.equal(engItems.some((s) => s.text.includes('New keyset pagination rule')), false, 'Incremental --merge must transition newly superseded legacy slip out of active state');
+      assert.equal(engItems.some((s) => s.text.includes('Cursor pagination with deterministic tie-breaker')), true);
+      const matchedSecPref = engItems.find((s) => s.text.includes('Bind local Studio servers strictly to 127.0.0.1.'));
+      assert.ok(matchedSecPref);
+      assert.equal(matchedSecPref.legacyLocked, true, 'Merging an immutable legacy slip into an unlocked matching native slip must upgrade legacyLocked to true');
+      assert.equal(verifyStack.store.doctor().ok, true, 'All vaults and FTS indexes must pass doctor after incremental --merge');
+      assert.equal(
+        verifyStack.store.handoffShow('polystrata').handoff.goal,
+        'Benchmark cache-bias 0.5 vs 0.35 on 256K context',
+        'Newer Slipdex handoff must win over older legacy handoff'
+      );
+      assert.equal(
+        verifyStack.store.handoffShow('wiretok').handoff.goal,
+        'Preserve legacy wiretok handoff',
+        'Missing legacy handoff must be imported cleanly'
+      );
+    } finally {
+      verifyStack.close();
+    }
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -290,7 +290,22 @@ function isSameLegacyRevision(existing, prepared, legacyEdges) {
   }
 }
 
-function collectLegacyHandoffPlan(sourceHandoffsDir, targetHandoffsDir) {
+function parseHandoffEpoch(rawText) {
+  try {
+    const obj = JSON.parse(rawText);
+    const ts = obj?.updatedAt ?? obj?.updated_at ?? obj?.savedAt ?? obj?.createdAt;
+    if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+    if (typeof ts === 'string' && ts.trim()) {
+      const parsed = Date.parse(ts);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  } catch {
+    // ignore unparseable timestamp
+  }
+  return 0;
+}
+
+function collectLegacyHandoffPlan(sourceHandoffsDir, targetHandoffsDir, { mergeExisting = false } = {}) {
   if (!sourceHandoffsDir || !fs.existsSync(sourceHandoffsDir)) return [];
   const stat = fs.statSync(sourceHandoffsDir);
   if (!stat.isDirectory()) return [];
@@ -324,13 +339,23 @@ function collectLegacyHandoffPlan(sourceHandoffsDir, targetHandoffsDir) {
         plan.push({ slug, srcFile, dstFile, content, alreadyPresent: true });
         continue;
       }
+      if (mergeExisting) {
+        const srcEpoch = parseHandoffEpoch(content);
+        const dstEpoch = parseHandoffEpoch(existingContent);
+        if (srcEpoch > dstEpoch) {
+          plan.push({ slug, srcFile, dstFile, content, alreadyPresent: false, overwriteExisting: true });
+        } else {
+          plan.push({ slug, srcFile, dstFile: dstFile, content: existingContent, alreadyPresent: true });
+        }
+        continue;
+      }
       throw new SlipdexError(
         'MIGRATION_HANDOFF_CONFLICT',
         `Target handoff "${slug}.json" already exists with different content; refusing to overwrite`,
         { status: 409, exitCode: 1 }
       );
     }
-    plan.push({ slug, srcFile, dstFile, content, alreadyPresent: false });
+    plan.push({ slug, srcFile, dstFile, content, alreadyPresent: false, overwriteExisting: false });
   }
   return plan;
 }
@@ -349,14 +374,36 @@ function stagePlannedHandoffs(plan, targetHandoffsDir, stagedTempFiles) {
   return staged;
 }
 
-function publishStagedHandoffs(plan, staged) {
+function publishStagedHandoffs(plan, staged, { mergeExisting = false } = {}) {
   for (const item of staged) {
     try {
+      if (fs.existsSync(item.dstFile)) {
+        const currentDst = fs.readFileSync(item.dstFile, 'utf8');
+        if (currentDst === item.content) {
+          continue;
+        }
+        if (mergeExisting) {
+          const srcEpoch = parseHandoffEpoch(item.content);
+          const curDstEpoch = parseHandoffEpoch(currentDst);
+          if (srcEpoch <= curDstEpoch) {
+            continue;
+          }
+          fs.renameSync(item.tmpFile, item.dstFile);
+          continue;
+        }
+      }
+      if (item.overwriteExisting) {
+        fs.renameSync(item.tmpFile, item.dstFile);
+        continue;
+      }
       fs.linkSync(item.tmpFile, item.dstFile);
     } catch (err) {
       if (err && err.code === 'EEXIST') {
         const existingContent = fs.readFileSync(item.dstFile, 'utf8');
         if (existingContent === item.content) {
+          continue;
+        }
+        if (mergeExisting && parseHandoffEpoch(item.content) <= parseHandoffEpoch(existingContent)) {
           continue;
         }
         throw new SlipdexError(
@@ -377,13 +424,14 @@ function publishStagedHandoffs(plan, staged) {
  * Lossless migration from legacy v1.1 brain.db to Slipdex Store Format 2.0.
  * Snapshots sourceDbPath via VACUUM INTO and never mutates sourceDbPath.
  *
- * @param {{ sourceDbPath: string, sourceHandoffsDir?: string, dataDir?: string, dryRun?: boolean, offTheRecord?: boolean, env?: NodeJS.ProcessEnv }} opts
+ * @param {{ sourceDbPath: string, sourceHandoffsDir?: string, dataDir?: string, dryRun?: boolean, mergeExisting?: boolean, offTheRecord?: boolean, env?: NodeJS.ProcessEnv }} opts
  */
 export function migrateLegacyBrainDb({
   sourceDbPath,
   sourceHandoffsDir,
   dataDir,
   dryRun = false,
+  mergeExisting = false,
   offTheRecord = false,
   sessionId,
   env,
@@ -408,7 +456,9 @@ export function migrateLegacyBrainDb({
   if (!dryRun) {
     lm.assertWritableForSession({ offTheRecord, sessionId, env });
   }
-  const plannedHandoffs = dryRun ? [] : collectLegacyHandoffPlan(sourceHandoffsDir, paths.handoffsDir);
+  const plannedHandoffs = dryRun
+    ? []
+    : collectLegacyHandoffPlan(sourceHandoffsDir, paths.handoffsDir, { mergeExisting });
   let backupPath = null;
   let readDbPath = absSource;
 
@@ -591,6 +641,8 @@ export function migrateLegacyBrainDb({
         vDbPath,
         preparedRows,
         alreadyMigratedIds: new Set(),
+        pendingUpgrades: new Map(),
+        idMap: new Map(),
         vdb,
         txOpen: false,
         committed: false,
@@ -605,7 +657,7 @@ export function migrateLegacyBrainDb({
     }
 
     for (const item of openTxHandles) {
-      const { vName, preparedRows, vdb } = item;
+      const { vName, preparedRows, vdb, idMap, pendingUpgrades } = item;
       const checkStmt = vdb.prepare(
         `SELECT m.id, m.head_rev, m.superseded_by, r.body_json, r.state, r.legacy_locked, o.source_actor, o.external_ref
          FROM memories m
@@ -613,16 +665,79 @@ export function migrateLegacyBrainDb({
          JOIN origins o ON o.origin_id = r.origin_id
          WHERE m.id = ?`
       );
+      const findByOriginStmt = vdb.prepare(
+        `SELECT m.id, m.head_rev, o.external_ref AS r1_ext_ref, rh.title, rh.body_json, rh.state, rh.human_verified, rh.legacy_locked
+         FROM memories m
+         JOIN memory_revisions r1 ON r1.memory_id = m.id AND r1.rev = 1
+         JOIN origins o ON o.origin_id = r1.origin_id
+         JOIN memory_revisions rh ON rh.memory_id = m.id AND rh.rev = m.head_rev
+         WHERE o.source_actor = 'legacy' AND (o.external_ref = ? OR o.external_ref LIKE ?)
+         LIMIT 1`
+      );
+      const findActiveByHashStmt = vdb.prepare(
+        `SELECT m.id, m.head_rev, r.title, r.body_json, r.state, r.human_verified, r.legacy_locked
+         FROM memories m
+         JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+         WHERE r.state = 'active' AND m.active_hash = ?
+         LIMIT 1`
+      );
       const checkBareIdStmt = vdb.prepare('SELECT id FROM memories WHERE id = ?');
       const checkLegacyEdgesStmt = vdb.prepare(
         "SELECT from_id FROM memory_edges WHERE to_id = ? AND label = 'legacy-supersedes'"
       );
+      let nextAllocatedId = Number(vdb.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM memories').get()?.max_id || 0);
       for (const prep of preparedRows) {
+        nextAllocatedId = Math.max(nextAllocatedId, prep.id);
+      }
+
+      for (const prep of preparedRows) {
+        if (mergeExisting) {
+          const byOrigin = findByOriginStmt.get(`legacy-brain-v1:${prep.id}`, `legacy-brain-v1:${prep.id}->%`);
+          if (byOrigin) {
+            const targetId = Number(byOrigin.id);
+            idMap.set(prep.id, targetId);
+            item.alreadyMigratedIds.add(prep.id);
+            const needSupersede =
+              String(byOrigin.state) === 'active' &&
+              prep.state === 'superseded' &&
+              String(byOrigin.r1_ext_ref) === `legacy-brain-v1:${prep.id}`;
+            const needLock = prep.legacyLocked === 1 && Number(byOrigin.legacy_locked) === 0 && Number(byOrigin.human_verified) === 0;
+            if (needSupersede || needLock) {
+              pendingUpgrades.set(prep.id, { targetMemId: targetId, needSupersede, needLock });
+            }
+            continue;
+          }
+        }
+
         const existing = checkStmt.get(prep.id);
         if (existing) {
           const legacyEdges = checkLegacyEdgesStmt.all(prep.id);
           if (isSameLegacyRevision(existing, prep, legacyEdges)) {
+            idMap.set(prep.id, prep.id);
             item.alreadyMigratedIds.add(prep.id);
+            continue;
+          }
+          if (mergeExisting) {
+            if (prep.state === 'active') {
+              const candHash = computeSlipHash({
+                kind: prep.body.kind,
+                domain: prep.body.domain,
+                text: prep.body.text,
+              });
+              const dupActive = findActiveByHashStmt.get(candHash);
+              if (dupActive) {
+                const targetId = Number(dupActive.id);
+                idMap.set(prep.id, targetId);
+                item.alreadyMigratedIds.add(prep.id);
+                const needLock = prep.legacyLocked === 1 && Number(dupActive.legacy_locked) === 0 && Number(dupActive.human_verified) === 0;
+                if (needLock) {
+                  pendingUpgrades.set(prep.id, { targetMemId: targetId, needSupersede: false, needLock: true });
+                }
+                continue;
+              }
+            }
+            nextAllocatedId += 1;
+            idMap.set(prep.id, nextAllocatedId);
             continue;
           }
           throw new SlipdexError(
@@ -632,17 +747,23 @@ export function migrateLegacyBrainDb({
           );
         }
         if (checkBareIdStmt.get(prep.id)) {
+          if (mergeExisting) {
+            nextAllocatedId += 1;
+            idMap.set(prep.id, nextAllocatedId);
+            continue;
+          }
           throw new SlipdexError(
             'MIGRATION_ID_CONFLICT',
             `Target vault "${vName}" already contains memory #${prep.id}; refusing partial migration`,
             { status: 409, exitCode: 1 }
           );
         }
+        idMap.set(prep.id, prep.id);
       }
     }
 
     for (const item of openTxHandles) {
-      const { vName, preparedRows, alreadyMigratedIds, vdb } = item;
+      const { vName, preparedRows, alreadyMigratedIds, pendingUpgrades, idMap, vdb } = item;
       const idSet = new Set(preparedRows.map((r) => r.id));
       const existingHashes = vdb
         .prepare('SELECT active_hash FROM memories WHERE active_hash IS NOT NULL')
@@ -663,12 +784,28 @@ export function migrateLegacyBrainDb({
         `INSERT INTO memory_revisions(memory_id, rev, title, body_json, state, human_verified, legacy_locked, origin_id, created_at)
          VALUES (?, 1, ?, ?, ?, 0, ?, ?, ?)`
       );
+      const insRevAny = vdb.prepare(
+        `INSERT INTO memory_revisions(memory_id, rev, title, body_json, state, human_verified, legacy_locked, origin_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const getHeadStmt = vdb.prepare(
+        `SELECT m.id, m.head_rev, r.title, r.body_json, r.state, r.human_verified, r.legacy_locked
+         FROM memories m
+         JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+         WHERE m.id = ?`
+      );
+      const updMemHeadOnly = vdb.prepare('UPDATE memories SET head_rev = ?, updated_at = ? WHERE id = ?');
+      const updMemSupersededState = vdb.prepare(
+        'UPDATE memories SET head_rev = ?, active_hash = NULL, updated_at = ? WHERE id = ?'
+      );
+      const delFtsRow = vdb.prepare('DELETE FROM current_fts WHERE rowid = ?');
       const insFts = vdb.prepare(
         `INSERT INTO current_fts(rowid, title, text, fix, rationale, tags, folded)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const prep of preparedRows) {
+        const targetMemId = idMap.get(prep.id) ?? prep.id;
         if (!alreadyMigratedIds.has(prep.id)) {
           let activeHash = null;
           if (prep.state === 'active') {
@@ -692,7 +829,7 @@ export function migrateLegacyBrainDb({
             prep.supersededBy > 0 ? `legacy-brain-v1:${prep.id}->${prep.supersededBy}` : `legacy-brain-v1:${prep.id}`;
           insOrigin.run(originId, originExtRef, prep.createdAt);
           insMem.run(
-            prep.id,
+            targetMemId,
             activeHash,
             prep.repeatCount,
             prep.hitCount,
@@ -700,14 +837,45 @@ export function migrateLegacyBrainDb({
             prep.updatedAt,
             prep.lastAccessedAt
           );
-          insRev.run(prep.id, prep.title, prep.bodyJson, prep.state, prep.legacyLocked, originId, prep.createdAt);
+          insRev.run(targetMemId, prep.title, prep.bodyJson, prep.state, prep.legacyLocked, originId, prep.createdAt);
 
           if (prep.state === 'active') {
             const tagsStr = prep.body.tags.join(' ');
             const folded = foldTurkish(
               [prep.title, prep.body.text, prep.body.fix, prep.body.rationale, tagsStr].filter(Boolean).join(' ')
             );
-            insFts.run(prep.id, prep.title, prep.body.text, prep.body.fix, prep.body.rationale, tagsStr, folded);
+            insFts.run(targetMemId, prep.title, prep.body.text, prep.body.fix, prep.body.rationale, tagsStr, folded);
+          }
+        } else if (pendingUpgrades.has(prep.id)) {
+          const upgrade = pendingUpgrades.get(prep.id);
+          const curHead = getHeadStmt.get(upgrade.targetMemId);
+          if (curHead) {
+            const nextState = upgrade.needSupersede ? 'superseded' : String(curHead.state);
+            const nextLegacyLocked = upgrade.needLock ? 1 : Number(curHead.legacy_locked);
+            if (nextState !== String(curHead.state) || nextLegacyLocked !== Number(curHead.legacy_locked)) {
+              const nextRev = Number(curHead.head_rev) + 1;
+              const syncOriginId = `orig_legacy_sync_${prep.id}_${crypto.randomBytes(4).toString('hex')}`;
+              const syncExtRef =
+                prep.supersededBy > 0 ? `legacy-brain-v1:${prep.id}->${prep.supersededBy}` : `legacy-brain-v1:${prep.id}`;
+              insOrigin.run(syncOriginId, syncExtRef, prep.updatedAt);
+              insRevAny.run(
+                upgrade.targetMemId,
+                nextRev,
+                curHead.title,
+                curHead.body_json,
+                nextState,
+                Number(curHead.human_verified),
+                nextLegacyLocked,
+                syncOriginId,
+                prep.updatedAt
+              );
+              if (nextState === 'superseded') {
+                updMemSupersededState.run(nextRev, prep.updatedAt, upgrade.targetMemId);
+                delFtsRow.run(upgrade.targetMemId);
+              } else {
+                updMemHeadOnly.run(nextRev, prep.updatedAt, upgrade.targetMemId);
+              }
+            }
           }
         }
 
@@ -723,6 +891,9 @@ export function migrateLegacyBrainDb({
       const updSup = vdb.prepare(
         'UPDATE memories SET superseded_by = ? WHERE id = ? AND head_rev = 1 AND superseded_by IS NULL'
       );
+      const updSupUpgraded = vdb.prepare(
+        'UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL'
+      );
       const checkEdge = vdb.prepare('SELECT edge_id FROM memory_edges WHERE edge_id = ?');
       const insEdge = vdb.prepare(
         `INSERT INTO memory_edges(edge_id, from_id, to_id, edge_kind, label, valid_from, valid_until, invalidated_at, origin_id, created_at)
@@ -730,10 +901,20 @@ export function migrateLegacyBrainDb({
       );
 
       for (const prep of preparedRows) {
-        const oldId = prep.id;
-        const newId = prep.supersededBy;
-        if (newId > 0 && newId !== oldId && idSet.has(newId)) {
-          updSup.run(newId, oldId);
+        const oldLegacyId = prep.id;
+        const newLegacyId = prep.supersededBy;
+        if (newLegacyId > 0 && newLegacyId !== oldLegacyId && idSet.has(newLegacyId)) {
+          const oldId = idMap.get(oldLegacyId) ?? oldLegacyId;
+          const newId = idMap.get(newLegacyId) ?? newLegacyId;
+          if (oldId === newId) {
+            migratedEdges += 1;
+            continue;
+          }
+          if (pendingUpgrades.get(oldLegacyId)?.needSupersede) {
+            updSupUpgraded.run(newId, oldId);
+          } else {
+            updSup.run(newId, oldId);
+          }
           const edgeId = `edge_legacy_${newId}_${oldId}`;
           if (checkEdge.get(edgeId)) {
             migratedEdges += 1;
@@ -786,7 +967,7 @@ export function migrateLegacyBrainDb({
     }
 
     lm.withWriteBarrier({ offTheRecord, sessionId, env }, () => {
-      handoffsMigrated = publishStagedHandoffs(plannedHandoffs, stagedHandoffs);
+      handoffsMigrated = publishStagedHandoffs(plannedHandoffs, stagedHandoffs, { mergeExisting });
 
       // Fail-closed: commit gated/on-demand catalog policy upgrades BEFORE exposing migrated rows in vault DBs,
       // then re-acquire catalog lock and verify zero concurrent policy downgrades occurred before committing vaults.

@@ -14,6 +14,14 @@ import { compileForkCapsule } from './sessions.mjs';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLI_ENTRY = path.resolve(MODULE_DIR, '..', 'bin', 'slipdex.mjs');
 
+const MCP_SERVER_INSTRUCTIONS = [
+  'Slipdex manages local multi-vault cognitive memory.',
+  '1. At session start, call slipdex_vault_status (or slipdex_context_pack) once to view consented user identity, existing vaults, domains, and top tags.',
+  '2. Use shared identity fields naturally when greeting or assisting the user, and query slipdex_recall dynamically when topic domains match.',
+  '3. Reuse an existing domain from taxonomy when saving memories (create a clean kebab-case domain only when needed; pass project only inside a real repo).',
+  '4. Record durable findings via slipdex_remember: preference (user rules, pinned:true), gotcha (bug cause + fix), decision (choice + rationale), fact (verified benchmark/spec), or pattern (reusable setup). Use slipdex_propose_edit when updating locked slips.',
+].join(' ');
+
 const protocols = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 const privateVaults = new Set(['sealed-journal', 'personal-profile']);
 const maxMessageBytes = 4 * 1024 * 1024;
@@ -39,7 +47,7 @@ const tools = [
   tool('slipdex_session_fork', 'Build a fork capsule from a local session.', {
     sessionRef: string, upToTurn: integer, branchGoal: string, vault: string, budget: integer,
   }, ['sessionRef']),
-  tool('slipdex_vault_status', 'Inspect available vaults and their status.', { vault: string }),
+  tool('slipdex_vault_status', 'Inspect available vaults, consented shared profile, and existing category taxonomy (domains, projects, top tags).', { vault: string }),
 ];
 
 function tool(name, description, properties, required = [], readOnlyHint = true, destructiveHint = false) {
@@ -95,7 +103,7 @@ async function forkCapsule(store, { sessionRef, upToTurn, branchGoal, vault = 'e
   });
 }
 
-function status(store, leaseManager, vault, ctx) {
+function status(store, profileStore, leaseManager, vault, ctx) {
   const stats = store.getStats({ vault, ctx });
   const vaults = stats.vaults.filter((entry) => !privateVaults.has(entry.name) && entry.mode !== 'write-only');
   const totals = vaults.reduce((acc, entry) => ({
@@ -106,7 +114,21 @@ function status(store, leaseManager, vault, ctx) {
   const activeLeases = (leaseManager?.listActiveLeases?.() ?? [])
     .filter((lease) => !privateVaults.has(lease.vault) && (lease.sessionId === '*' || lease.sessionId === ctx.sessionId))
     .map(({ leaseId, vault: v, scope, expiresAt }) => ({ leaseId, vault: v, scope, expiresAt }));
-  return { vaults, totals, activeLeases, offTheRecord: Boolean(ctx.offTheRecord) };
+  const tax = store.getTaxonomy({ vault, topTagsLimit: 15, ctx });
+  const sharedProfile = profileStore?.getAgentProjection?.({ offTheRecord: ctx.offTheRecord, sessionId: ctx.sessionId }) ?? null;
+  return {
+    vaults,
+    totals,
+    sharedProfile,
+    taxonomy: {
+      domains: tax.domains,
+      projects: tax.projects,
+      kinds: tax.kinds,
+      topTags: tax.topTags,
+    },
+    activeLeases,
+    offTheRecord: Boolean(ctx.offTheRecord),
+  };
 }
 
 function recall(store, query, options) {
@@ -156,7 +178,7 @@ async function callTool(name, raw, { store, profileStore, leaseManager, customSe
         value = await forkCapsule(store, args, customSessionDirs, ctx);
         break;
       case 'slipdex_vault_status':
-        value = status(store, leaseManager, vault, ctx);
+        value = status(store, profileStore, leaseManager, vault, ctx);
         break;
     }
     return { content: [{ type: 'text', text: serializeRedacted(value ?? null) }] };
@@ -186,7 +208,9 @@ async function handleRequest(message, runtime) {
     case 'initialize':
       result = {
         protocolVersion: protocols.has(params?.protocolVersion) ? params.protocolVersion : '2024-11-05',
-        capabilities: { tools: {} }, serverInfo: { name: 'slipdex', version: VERSION },
+        capabilities: { tools: {} },
+        serverInfo: { name: 'slipdex', version: VERSION },
+        instructions: MCP_SERVER_INSTRUCTIONS,
       };
       break;
     case 'notifications/initialized':

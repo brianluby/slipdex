@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
@@ -12,6 +13,8 @@ const LEGACY_BRAIN_COMMANDS = new Set([
   'supersede',
   'recall',
   'context-pack',
+  'taxonomy',
+  'radar',
   'audit',
   'audit-stale',
   'handoff',
@@ -78,7 +81,16 @@ export async function runBrainShim(rawArgs = process.argv.slice(2)) {
   return runSlipdexCli(translated);
 }
 
-const isDirectEntry = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function isCliEntrypoint(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return metaUrl === pathToFileURL(fs.realpathSync(argv1)).href;
+  } catch {
+    return metaUrl === pathToFileURL(path.resolve(argv1)).href;
+  }
+}
+
+const isDirectEntry = isCliEntrypoint(import.meta.url, process.argv[1]);
 if (isDirectEntry) {
   runBrainShim().then(
     (code) => process.exit(code),

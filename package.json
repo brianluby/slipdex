@@ -1,7 +1,7 @@
 {
   "name": "slipdex",
-  "version": "0.2.0",
-  "description": "Local-first multi-vault agent memory, revision lineage, out-of-band session leases, turn fork capsules, session harvester, and visual studio on zero-dependency SQLite WAL + FTS5.",
+  "version": "0.3.0",
+  "description": "Local-first multi-vault agent memory, dynamic taxonomy radar, lifecycle hooks, revision lineage, session harvester, and visual studio on zero-dependency SQLite WAL + FTS5.",
   "license": "MIT",
   "author": "phosphorhouse <phosphorhouse@users.noreply.github.com>",
   "repository": {
@@ -13,7 +13,8 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "slipdex": "./bin/slipdex.mjs"
+    "slipdex": "./bin/slipdex.mjs",
+    "brain": "./bin/brain-shim.mjs"
   },
   "files": [
     "assets/",
@@ -25,7 +26,7 @@
   ],
   "scripts": {
     "start": "node ./bin/slipdex.mjs ui --no-open",
-    "build": "node --check ./bin/slipdex.mjs && node --check ./src/contracts.mjs && node --check ./src/store.mjs && node --check ./src/server.mjs && node --check ./src/desktop.mjs && node --check ./src/onboard.mjs && node --check ./src/harvest.mjs",
+    "build": "node --check ./bin/slipdex.mjs && node --check ./bin/brain-shim.mjs && node --check ./src/contracts.mjs && node --check ./src/store.mjs && node --check ./src/radar.mjs && node --check ./src/server.mjs && node --check ./src/desktop.mjs && node --check ./src/onboard.mjs && node --check ./src/harvest.mjs",
     "test": "node --test ./tests/*.test.mjs",
     "demo": "node ./bin/slipdex.mjs ui --demo"
   },

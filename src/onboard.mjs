@@ -5,8 +5,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { SlipdexError, resolveDataPaths } from './contracts.mjs';
 import { installDesktopLauncher } from './desktop.mjs';
-import { resolveMcpClientConfigPath, setupMcpClient } from './mcp.mjs';
+import { resolveDefaultMcpServerCommand, resolveMcpClientConfigPath, setupMcpClient } from './mcp.mjs';
 import { createLeaseManager } from './leases.mjs';
+import { migrateLegacyBrainDb } from './migrate.mjs';
 import { createProfileStore } from './profile.mjs';
 import { createSealedStore } from './sealed.mjs';
 import { createSlipdexStore } from './store.mjs';
@@ -25,26 +26,26 @@ export const PROTOCOL_END_MARKER = '<!-- slipdex:protocol:end -->';
 
 function buildProtocolBody() {
   return [
-    '## Slipdex Memory Protocol',
+    '## Slipdex Dynamic Memory Protocol',
     '',
-    'Use Slipdex to recall verified context at task start and record durable engineering lessons without bloating prompt history.',
+    'Use Slipdex for low-token context recall, consented user awareness, and structured cross-session memory.',
     '',
-    '### 1. Turn-0 Recall',
-    '- Before architectural changes, cross-module edits, or non-trivial debugging, call MCP `slipdex_context_pack` (`query`, `budget: 800`) or run:',
-    '  `slipdex context-pack "<task summary>" --budget 800 --json`',
-    '- For targeted lookups on a specific module or error code, call `slipdex_recall` or run `slipdex recall "<keywords>" --no-touch --json`.',
+    '### 1. Zero-Bloat Read & Dynamic Lookup',
+    '- If `[Slipdex Memory Radar]` is not already injected at session start, run `slipdex radar` (or call MCP `slipdex_vault_status` / `slipdex_context_pack` with `budget: 800`) once to load consented user identity, pinned preferences, active handoff, and existing categories (`vaults`, `domains`, `tags`).',
+    '- When `Shared identity` (e.g. `name`, `languages`) or pinned preferences are present, honor them naturally in greetings and work without extra tool calls.',
+    '- Query dynamically when a task touches an indexed domain or project: `slipdex recall "<keywords>" --domain <domain> --no-touch --json` or `slipdex context-pack "<task summary>" --budget 800 --json` (or MCP `slipdex_recall` / `slipdex_context_pack`).',
     '',
-    '### 2. Automatic Write Triggers',
-    '- **Bug Root Causes (`gotcha`):** After reproducing and fixing a non-trivial bug, immediately record the root cause and fix via `slipdex_remember` (`kind: "gotcha"`, `fix`, `files`) or `slipdex gotcha "<root cause>" --fix "<remediation>" --files "<path>"`.',
-    '- **Architectural Trade-offs (`decision`):** When locking a schema, protocol, dependency, or concurrency design, record the choice and rationale via `slipdex_remember` (`kind: "decision"`, `rationale`, `files`) or `slipdex decision "<choice>" --rationale "<why>"`.',
-    '- **Explicit Workflow Rules (`preference`):** When the user states a persistent coding or workflow preference, record it via `slipdex_remember` (`kind: "preference"`, `pinned: true`) or `slipdex prefer "<rule>" --pinned`.',
-    '- Never store API keys, tokens, passwords, or private credentials in memory vaults.',
+    '### 2. Category Hygiene (Check Existing Taxonomy First)',
+    '- Inspect existing `domains` in the Radar (`slipdex taxonomy`) first and reuse an existing domain whenever it fits; otherwise create a clean lowercase `kebab-case` domain.',
+    '- Pass `--project <repo-slug>` ONLY when working inside an actual project repository; store cross-project knowledge in default `engineering`.',
     '',
-    '### 3. Evolution, Lineage & Session Harvesting',
-    '- When an older decision changes, preserve history with `slipdex supersede <id> "<updated rule>"` instead of creating conflicting duplicates.',
-    '- Update mutable notes safely with CAS revision checks: `slipdex edit <id> --if-rev <n> --text "<updated>"` (or `slipdex_propose_edit` on human-verified slips).',
-    '- Connect related or contradicting slips with `slipdex link <fromId> <toId> --kind relates_to|supersedes|contradicts`.',
-    '- Distill historical chat transcripts idempotently with `slipdex harvest` (or `slipdex harvest --agent-pack <out.md>` followed by `slipdex harvest --apply-pack <in.json>`).',
+    '### 3. Concrete Write Triggers (Save Immediately When Verified)',
+    '- **`preference`:** Persistent user workflow rule, stack choice, or style constraint -> `slipdex prefer "<rule>" --domain <d> --pinned` (or `slipdex_remember` with `kind: "preference"`, `pinned: true`).',
+    '- **`gotcha`:** Reproduced bug root cause, library/OS/SQLite quirk, or config pitfall -> `slipdex gotcha "<cause>" --fix "<verified fix>" --domain <d> --files "<path>"`.',
+    '- **`decision`:** Locked architectural, schema, config, or model/routing trade-off -> `slipdex decision "<choice>" --rationale "<why>" --domain <d>`.',
+    '- **`fact`:** Empirically measured benchmark, hardware spec, or environment limit -> `slipdex remember "<verified fact>" --kind fact --domain <d>`.',
+    '- **`pattern`:** Reusable multi-step setup, launch script, or integration recipe -> `slipdex remember "<recipe>" --kind pattern --fix "<commands/steps>" --domain <d>`.',
+    '- **Lineage & Hygiene:** Update evolved rules via `slipdex supersede <id> "<new rule>"` or `slipdex edit <id> --if-rev <n>` (use `slipdex_propose_edit` on human-verified slips). Never store API keys, tokens, passwords, transient chat filler, or unverified guesses.',
   ].join('\n');
 }
 
@@ -53,9 +54,9 @@ export function renderSlipdexSkillMarkdown() {
     '---',
     'name: slipdex',
     'description: >-',
-    '  Local multi-vault agent memory, hybrid FTS5 recall, revision lineage, and',
-    '  session harvesting via Slipdex MCP and CLI. Activate at task start for context',
-    '  recall and whenever recording bug gotchas, architectural decisions, or user preferences.',
+    '  Local multi-vault agent memory, dynamic taxonomy radar, hybrid FTS5 recall, revision',
+    '  lineage, and session harvesting via Slipdex CLI and MCP. Activate for context recall,',
+    '  category inspection, and recording verified preferences, gotchas, decisions, facts, and patterns.',
     '---',
     '',
     '# Slipdex Skill',
@@ -68,7 +69,7 @@ export function renderSlipdexSkillMarkdown() {
 export function renderCursorRuleMdc() {
   return [
     '---',
-    'description: Slipdex Turn-0 recall, automatic gotcha/decision capture, and lineage protocol',
+    'description: Slipdex dynamic memory radar, taxonomy-aware filing, and lineage protocol',
     'globs: "**/*"',
     'alwaysApply: true',
     '---',
@@ -155,7 +156,7 @@ function atomicWriteTextIfChanged(filePath, content, mode = 0o600) {
   return { written: true, path: target };
 }
 
-function resolveCompanionSkillSpec(client, { home, isolated, env, platform }) {
+function resolveCompanionSkillSpec(client, { home, isolated, env }) {
   const configHome = isolated ? path.join(home, '.config') : (env.XDG_CONFIG_HOME || path.join(home, '.config'));
   switch (client) {
     case 'antigravity':
@@ -175,6 +176,188 @@ function resolveCompanionSkillSpec(client, { home, isolated, env, platform }) {
     default:
       return null;
   }
+}
+
+function resolveGlobalRulePath(client, { home, isolated, env }) {
+  const configHome = isolated ? path.join(home, '.config') : (env.XDG_CONFIG_HOME || path.join(home, '.config'));
+  switch (client) {
+    case 'antigravity':
+      return path.join(home, '.gemini', 'GEMINI.md');
+    case 'codex': {
+      const codexRoot = isolated ? path.join(home, '.codex') : (env.CODEX_HOME || path.join(home, '.codex'));
+      return path.join(codexRoot, 'AGENTS.md');
+    }
+    case 'claude-code':
+      return path.join(home, '.claude', 'CLAUDE.md');
+    case 'opencode':
+      return path.join(configHome, 'opencode', 'AGENTS.md');
+    default:
+      return null;
+  }
+}
+
+function upsertFencedProtocolInMarkdownFile(targetPath, { defaultHeading = '# Agent Instructions', maxBytes = 23_500, dryRun = false } = {}) {
+  const existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
+  const nl = existing.includes('\r\n') ? '\r\n' : '\n';
+  const block = renderAgentsProtocolBlock();
+  const normalizedBlock = nl === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+
+  let nextContent;
+  const startIdx = existing.indexOf(PROTOCOL_START_MARKER);
+  const endIdx = existing.indexOf(PROTOCOL_END_MARKER);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const afterEnd = endIdx + PROTOCOL_END_MARKER.length;
+    nextContent = existing.slice(0, startIdx) + normalizedBlock + existing.slice(afterEnd);
+  } else if (existing.trim().length > 0) {
+    nextContent = `${existing.trimEnd()}${nl}${nl}${normalizedBlock}${nl}`;
+  } else {
+    nextContent = `${defaultHeading}${nl}${nl}${normalizedBlock}${nl}`;
+  }
+
+  if (maxBytes > 0 && Buffer.byteLength(nextContent, 'utf8') > maxBytes) {
+    return { path: targetPath, changed: false, skippedForBudget: true };
+  }
+
+  const changed = nextContent !== existing;
+  if (!dryRun && changed) {
+    atomicWriteTextIfChanged(targetPath, nextContent, 0o644);
+  }
+  return { path: targetPath, changed, skippedForBudget: false };
+}
+
+function quoteShellToken(tok, platform) {
+  const s = String(tok);
+  if (!/[\s"'$`\\]/.test(s)) return s;
+  if (platform === 'win32') {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function buildHookShellCommand({ subEvent, harness, dataDir, dbPath, env, platform }) {
+  const resolved = resolveDefaultMcpServerCommand({ dataDir, dbPath, env, platform });
+  // Strip trailing `['mcp', 'serve', ...]` down to the extra store flags (`--data-dir` / `--db`)
+  const mcpIdx = resolved.args.indexOf('mcp');
+  const prefixArgs = mcpIdx >= 0 ? resolved.args.slice(0, mcpIdx) : [];
+  const storeFlags = mcpIdx >= 0 ? resolved.args.slice(mcpIdx + 2) : [];
+  const fullTokens = [
+    resolved.command,
+    ...prefixArgs,
+    'hook',
+    subEvent,
+    '--harness',
+    harness,
+    ...storeFlags,
+  ];
+  return fullTokens.map((t) => quoteShellToken(t, platform)).join(' ');
+}
+
+function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platform, dryRun = false }) {
+  if (client === 'antigravity') {
+    const hooksPath = path.join(home, '.gemini', 'config', 'hooks.json');
+    let currentObj = {};
+    let rawExisting = null;
+    if (fs.existsSync(hooksPath)) {
+      rawExisting = fs.readFileSync(hooksPath, 'utf8');
+      try {
+        const parsed = JSON.parse(rawExisting);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          currentObj = parsed;
+        }
+      } catch {
+        return { hooksPath, changed: false, skippedInvalidJson: true };
+      }
+    }
+
+    const sessionCmd = buildHookShellCommand({
+      subEvent: 'session-start',
+      harness: 'antigravity',
+      dataDir,
+      dbPath,
+      env,
+      platform,
+    });
+    const preInvCmd = buildHookShellCommand({
+      subEvent: 'pre-invocation',
+      harness: 'antigravity',
+      dataDir,
+      dbPath,
+      env,
+      platform,
+    });
+
+    const nextObj = {
+      ...currentObj,
+      'slipdex-radar': {
+        SessionStart: [{ type: 'command', command: sessionCmd, timeout: 5 }],
+        PreInvocation: [{ type: 'command', command: preInvCmd, timeout: 5 }],
+      },
+    };
+    const nextText = `${JSON.stringify(nextObj, null, 2)}\n`;
+    const changed = rawExisting !== nextText;
+    if (!dryRun && changed) {
+      atomicWriteTextIfChanged(hooksPath, nextText, 0o600);
+    }
+    return { hooksPath, changed };
+  }
+
+  if (client === 'claude-code') {
+    const settingsPath = path.join(home, '.claude', 'settings.json');
+    let currentObj = {};
+    let rawExisting = null;
+    if (fs.existsSync(settingsPath)) {
+      rawExisting = fs.readFileSync(settingsPath, 'utf8');
+      try {
+        const parsed = JSON.parse(rawExisting);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          currentObj = parsed;
+        }
+      } catch {
+        return { hooksPath: settingsPath, changed: false, skippedInvalidJson: true };
+      }
+    }
+
+    const sessionCmd = buildHookShellCommand({
+      subEvent: 'session-start',
+      harness: 'claude-code',
+      dataDir,
+      dbPath,
+      env,
+      platform,
+    });
+
+    const prevHooks = currentObj.hooks && typeof currentObj.hooks === 'object' && !Array.isArray(currentObj.hooks)
+      ? currentObj.hooks
+      : {};
+    const prevSessionStart = Array.isArray(prevHooks.SessionStart) ? prevHooks.SessionStart : [];
+    const filteredSessionStart = prevSessionStart.filter((group) => {
+      const inner = Array.isArray(group?.hooks) ? group.hooks : [];
+      return !inner.some((h) => typeof h?.command === 'string' && h.command.includes('hook session-start --harness claude-code'));
+    });
+
+    const nextSessionStart = [
+      ...filteredSessionStart,
+      {
+        hooks: [{ type: 'command', command: sessionCmd, timeout: 5 }],
+      },
+    ];
+
+    const nextObj = {
+      ...currentObj,
+      hooks: {
+        ...prevHooks,
+        SessionStart: nextSessionStart,
+      },
+    };
+    const nextText = `${JSON.stringify(nextObj, null, 2)}\n`;
+    const changed = rawExisting !== nextText;
+    if (!dryRun && changed) {
+      atomicWriteTextIfChanged(settingsPath, nextText, 0o600);
+    }
+    return { hooksPath: settingsPath, changed };
+  }
+
+  return null;
 }
 
 /**
@@ -272,32 +455,16 @@ export function injectWorkspaceAgentsProtocol(workspaceDir, { dryRun = false } =
     }
   }
 
-  const block = renderAgentsProtocolBlock();
-  const existing = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, 'utf8') : '';
-  const nl = existing.includes('\r\n') ? '\r\n' : '\n';
-  const normalizedBlock = nl === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
-
-  let nextContent;
-  const startIdx = existing.indexOf(PROTOCOL_START_MARKER);
-  const endIdx = existing.indexOf(PROTOCOL_END_MARKER);
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const afterEnd = endIdx + PROTOCOL_END_MARKER.length;
-    nextContent = existing.slice(0, startIdx) + normalizedBlock + existing.slice(afterEnd);
-  } else if (existing.trim().length > 0) {
-    nextContent = `${existing.trimEnd()}${nl}${nl}${normalizedBlock}${nl}`;
-  } else {
-    nextContent = `# Workspace Agent Instructions${nl}${nl}${normalizedBlock}${nl}`;
-  }
-
-  const changed = nextContent !== existing;
-  if (!dryRun && changed) {
-    atomicWriteTextIfChanged(agentsPath, nextContent, 0o644);
-  }
+  const res = upsertFencedProtocolInMarkdownFile(agentsPath, {
+    defaultHeading: '# Workspace Agent Instructions',
+    maxBytes: 0,
+    dryRun,
+  });
 
   return {
     workspaceDir: realWorkspace,
     agentsPath,
-    changed,
+    changed: res.changed,
     dryRun: Boolean(dryRun),
   };
 }
@@ -309,6 +476,9 @@ export function runOnboardInit({
   clients,
   workspace,
   desktop = false,
+  mcp = true,
+  hooks = true,
+  globalRules = true,
   idleTimeout = '30m',
   port,
   shortcutDir,
@@ -337,6 +507,8 @@ export function runOnboardInit({
     || env.SLIPDEX_HOME
     || (isolated ? path.join(targetHome, '.slipdex') : undefined);
   const dataPaths = resolveDataPaths({ dataDir: effectiveDataDir, dbPath, env });
+  const customStoreDataDir = hasCustomStoreTarget && !dbPath ? dataPaths.dataRoot : undefined;
+  const customStoreDbPath = dbPath ? path.resolve(dbPath) : undefined;
 
   const { detectedClients, selectedClients } = parseRequestedClients(clients, {
     homeDir: isolated ? targetHome : undefined,
@@ -346,21 +518,23 @@ export function runOnboardInit({
 
   const clientReports = [];
   for (const client of selectedClients) {
-    const mcpReport = setupMcpClient({
-      client,
-      dryRun,
-      homeDir: isolated ? targetHome : undefined,
-      dataDir: hasCustomStoreTarget && !dbPath ? dataPaths.dataRoot : undefined,
-      dbPath: dbPath ? path.resolve(dbPath) : undefined,
-      env,
-      platform,
-    });
+    let mcpReport = { configPath: null, changed: false, backupPath: null, skipped: true };
+    if (mcp) {
+      mcpReport = setupMcpClient({
+        client,
+        dryRun,
+        homeDir: isolated ? targetHome : undefined,
+        dataDir: customStoreDataDir,
+        dbPath: customStoreDbPath,
+        env,
+        platform,
+      });
+    }
 
     const skillSpec = resolveCompanionSkillSpec(client, {
       home: targetHome,
       isolated,
       env,
-      platform,
     });
     let skillPath = null;
     let skillChanged = false;
@@ -375,19 +549,78 @@ export function runOnboardInit({
       }
     }
 
+    let globalRulePath = null;
+    let globalRuleChanged = false;
+    if (globalRules) {
+      const candidateGlobalRule = resolveGlobalRulePath(client, {
+        home: targetHome,
+        isolated,
+        env,
+      });
+      if (candidateGlobalRule) {
+        const ruleRes = upsertFencedProtocolInMarkdownFile(candidateGlobalRule, {
+          defaultHeading: '# Global Agent Instructions',
+          maxBytes: client === 'antigravity' ? 23_500 : 0,
+          dryRun,
+        });
+        globalRulePath = ruleRes.path;
+        globalRuleChanged = Boolean(ruleRes.changed);
+      }
+    }
+
+    let hookReport = null;
+    if (hooks) {
+      hookReport = installClientLifecycleHooks(client, {
+        home: targetHome,
+        dataDir: customStoreDataDir,
+        dbPath: customStoreDbPath,
+        env,
+        platform,
+        dryRun,
+      });
+    }
+
     clientReports.push({
       client,
       mcpConfigPath: mcpReport.configPath,
       mcpChanged: Boolean(mcpReport.changed),
+      mcpSkipped: Boolean(!mcp),
       backupPath: mcpReport.backupPath,
       skillPath,
       skillChanged,
+      globalRulePath,
+      globalRuleChanged,
+      hooksPath: hookReport?.hooksPath ?? null,
+      hooksChanged: Boolean(hookReport?.changed),
     });
   }
 
   let workspaceReport = null;
   if (workspace) {
     workspaceReport = injectWorkspaceAgentsProtocol(workspace, { dryRun });
+  }
+
+  let legacyMigration = null;
+  const candidateLegacyDb = path.join(targetHome, '.gemini', 'config', 'vault', 'brain.db');
+  const candidateLegacyHandoffs = path.join(targetHome, '.gemini', 'config', 'vault', 'handoffs');
+  if (!dbPath && fs.existsSync(candidateLegacyDb)) {
+    try {
+      const mig = migrateLegacyBrainDb({
+        sourceDbPath: candidateLegacyDb,
+        sourceHandoffsDir: fs.existsSync(candidateLegacyHandoffs) ? candidateLegacyHandoffs : undefined,
+        dataDir: dataPaths.dataRoot,
+        dryRun,
+        mergeExisting: true,
+        env,
+      });
+      legacyMigration = {
+        reconciled: Boolean(mig.reconciled),
+        total: mig.migratedCounts?.total ?? 0,
+        handoffsMigrated: mig.handoffsMigrated ?? 0,
+      };
+    } catch {
+      legacyMigration = { reconciled: false, skipped: true };
+    }
   }
 
   let vaultInitialized = false;
@@ -433,10 +666,14 @@ export function runOnboardInit({
   return {
     ok: doctorOk,
     dryRun: Boolean(dryRun),
+    mcpEnabled: Boolean(mcp),
+    hooksEnabled: Boolean(hooks),
+    globalRulesEnabled: Boolean(globalRules),
     homeDir: targetHome,
     dataDir: dataPaths.dataRoot,
     vaultInitialized,
     doctorOk,
+    legacyMigration,
     detectedClients,
     configuredClients: selectedClients,
     clients: clientReports,

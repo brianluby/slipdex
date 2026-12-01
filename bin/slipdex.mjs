@@ -91,6 +91,10 @@ const BOOLEAN_FLAGS = new Set([
   'singleton',
   'desktop',
   'no-desktop',
+  'no-mcp',
+  'no-hooks',
+  'no-global-rules',
+  'merge',
 ]);
 
 const REPEATABLE_FLAGS = new Set([
@@ -171,13 +175,19 @@ const COMMAND_ALLOWED_FLAGS = {
   ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
   studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
   desktop: ['idle-timeout', 'port', 'shortcut-dir', 'platform', 'no-open', 'dry-run'],
-  init: ['clients', 'client', 'workspace', 'desktop', 'no-desktop', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run'],
+  init: [
+    'clients', 'client', 'workspace', 'desktop', 'no-desktop', 'no-mcp', 'no-hooks',
+    'no-global-rules', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run',
+  ],
+  taxonomy: ['vault', 'project', 'limit'],
+  radar: ['cwd', 'project'],
+  hook: ['harness'],
   audit: ['vault', 'workspace-root', 'strict'],
   'audit-stale': ['vault', 'project', 'domain'],
   handoff: ['project', 'goal', 'summary', 'done', 'next', 'files', 'file', 'branch', 'out', 'stdin', 'input-json'],
   stats: ['vault'],
   doctor: [],
-  'migrate-v1': ['source', 'handoffs-dir', 'dry-run'],
+  'migrate-v1': ['source', 'handoffs-dir', 'dry-run', 'merge'],
   setup: ['client', 'dry-run', 'config'],
   help: [],
 };
@@ -433,7 +443,9 @@ function printHelp(VERSION) {
     '  supersede <id> [newText]  Supersede slip with new head & lineage edge',
     '  link <fromId> <toId>      Create directed edge (--kind supersedes|relates_to|contradicts|...)',
     '',
-    'RETRIEVAL & PROPOSALS:',
+    'RETRIEVAL, RADAR, TAXONOMY & PROPOSALS:',
+    '  radar                     Compile ~130-token Session Radar (identity, prefs, handoff, categories)',
+    '  taxonomy                  Inspect existing vaults, domains, projects, kinds, and top tags',
     '  recall <query>            Hybrid FTS5 BM25 + recency RRF search (--vault, --limit, --no-touch)',
     '  context-pack [query]      Compile token-budgeted briefing (--project, --budget, --files)',
     '  proposals <list|approve|reject> [proposalId] [--vault <name>]',
@@ -445,8 +457,9 @@ function printHelp(VERSION) {
     '  lease <list|grant|revoke> | unlock <vault> | request-access <vault> | lock',
     '  session <start|stop|status> [--off-the-record]',
     '',
-    'SESSIONS, HARVESTING, ONBOARDING, DESKTOP & STUDIO UI:',
-    '  init                      Configure MCP + SKILL.md + Desktop icon across harnesses (--clients, --workspace, --no-desktop)',
+    'SESSIONS, HARVESTING, ONBOARDING, HOOKS, DESKTOP & STUDIO UI:',
+    '  init                      Configure rules, hooks, MCP & Desktop icon (--no-mcp, --no-hooks, --no-desktop)',
+    '  hook <session-start|pre-invocation> [--harness antigravity|claude-code]',
     '  harvest                   Idempotently harvest past chat sessions (--since, --agent-pack, --apply-pack)',
     '  desktop <install|uninstall|open|status> [--idle-timeout 30m] [--shortcut-dir <dir>]',
     '  sessions <list|show|distill|harvest> ...',
@@ -524,6 +537,67 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
     return 0;
   }
 
+  // Lifecycle hook fast-path (fail-open `{}` on any error; bounded stdin read so unclosed Windows pipes never hang)
+  if (command === 'hook') {
+    const { runLifecycleHook } = await import('../src/radar.mjs');
+    const subEvent = cmdArgs[0] || 'session-start';
+    const stdinText = await new Promise((resolve) => {
+      if (process.stdin.isTTY) {
+        resolve('');
+        return;
+      }
+      const chunks = [];
+      let settled = false;
+      const isCompleteJsonObject = (str) => {
+        try {
+          const v = JSON.parse(str);
+          return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+        } catch {
+          return false;
+        }
+      };
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.stdin.removeListener('data', onData);
+        process.stdin.removeListener('end', onEnd);
+        process.stdin.removeListener('error', onErr);
+        if (typeof process.stdin.pause === 'function') {
+          process.stdin.pause();
+        }
+        resolve(val);
+      };
+      const onData = (chunk) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const current = Buffer.concat(chunks).toString('utf8').trim();
+        if (current.startsWith('{') && current.endsWith('}') && isCompleteJsonObject(current)) {
+          done(current);
+        }
+      };
+      const onEnd = () => done(Buffer.concat(chunks).toString('utf8'));
+      const onErr = () => done('');
+      const timer = setTimeout(() => {
+        done(chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '');
+      }, 120);
+      timer.unref();
+      process.stdin.on('data', onData);
+      process.stdin.once('end', onEnd);
+      process.stdin.once('error', onErr);
+      process.stdin.resume();
+    });
+    const out = runLifecycleHook({
+      event: subEvent,
+      stdinText,
+      harnessOverride: flags.harness ? String(flags.harness) : undefined,
+      dataDir: flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined,
+      dbPath: flags.db ? String(flags.db) : undefined,
+      env: process.env,
+    });
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return 0;
+  }
+
   // Commands that do not need local SQLite store opened upfront
   if (command === 'init') {
     const { runOnboardInit } = await import('../src/onboard.mjs');
@@ -535,6 +609,9 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         clients: flags.clients || flags.client,
         workspace: flags.workspace ? String(flags.workspace) : undefined,
         desktop: installDesktop,
+        mcp: !flags['no-mcp'],
+        hooks: !flags['no-hooks'],
+        globalRules: !flags['no-global-rules'],
         idleTimeout: flags['idle-timeout'] !== undefined ? String(flags['idle-timeout']) : '30m',
         port: flags.port !== undefined ? Number(flags.port) : undefined,
         shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
@@ -549,7 +626,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         report,
         asJson,
         (r) => [
-          `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`,
+          `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.mcpEnabled ? '' : ' (CLI + hooks mode, MCP off)'}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`,
+          ...(r.legacyMigration?.reconciled ? [`Reconciled legacy brain.db (${r.legacyMigration.total} memories, ${r.legacyMigration.handoffsMigrated} handoffs)`] : []),
           ...(r.desktop?.shortcutPaths?.length ? [`Desktop Studio shortcut: ${r.desktop.shortcutPaths.join(', ')}`] : []),
         ].join('\n')
       );
@@ -752,6 +830,7 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         sourceHandoffsDir,
         dataDir,
         dryRun: Boolean(flags['dry-run']),
+        mergeExisting: Boolean(flags.merge),
         offTheRecord: Boolean(flags['off-the-record']),
         sessionId: flags['session-id'] ? String(flags['session-id']) : undefined,
         env: process.env,
@@ -1870,6 +1949,40 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       return 2;
     }
 
+    if (command === 'taxonomy') {
+      const tax = store.getTaxonomy({
+        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
+        project: flags.project ? String(flags.project) : undefined,
+        topTagsLimit: flags.limit !== undefined ? Number(flags.limit) : 15,
+        ctx,
+      });
+      writeOut(
+        tax,
+        asJson,
+        (t) => [
+          `Slipdex Taxonomy (${t.totalActive} active slips across ${t.vaults.length} vault(s))`,
+          `  Vaults  : ${t.vaults.map((v) => `${v.name}(${v.activeCount})`).join(', ') || 'none'}`,
+          `  Domains : ${t.domains.map((d) => `${d.domain}(${d.count})`).join(', ') || 'none'}`,
+          `  Projects: ${t.projects.join(', ') || 'none'}`,
+          `  Top tags: ${t.topTags.map((x) => `${x.tag}(${x.count})`).join(', ') || 'none'}`,
+        ].join('\n')
+      );
+      return 0;
+    }
+
+    if (command === 'radar') {
+      const { buildMemoryRadar } = await import('../src/radar.mjs');
+      const radar = buildMemoryRadar({
+        store,
+        profileStore,
+        cwd: flags.cwd ? String(flags.cwd) : process.cwd(),
+        project: flags.project ? String(flags.project) : undefined,
+        ctx,
+      });
+      writeOut(radar, asJson, (r) => r.markdown);
+      return 0;
+    }
+
     if (command === 'stats') {
       writeOut(store.getStats({
         vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
@@ -1906,7 +2019,16 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
   }
 }
 
-const isDirectEntry = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function isCliEntrypoint(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return metaUrl === pathToFileURL(fs.realpathSync(argv1)).href;
+  } catch {
+    return metaUrl === pathToFileURL(path.resolve(argv1)).href;
+  }
+}
+
+const isDirectEntry = isCliEntrypoint(import.meta.url, process.argv[1]);
 if (isDirectEntry) {
   runSlipdexCli().then(
     (code) => process.exit(code),

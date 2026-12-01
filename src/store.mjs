@@ -586,36 +586,40 @@ function parseListInput(raw, delimiterRe) {
 }
 
 function renderHandoffMarkdown(record) {
+  const done = Array.isArray(record?.done) ? record.done : [];
+  const next = Array.isArray(record?.next) ? record.next : [];
+  const files = Array.isArray(record?.files) ? record.files : [];
+  const blockers = Array.isArray(record?.blockers) ? record.blockers : [];
   const lines = [
-    `# Session Handoff (${record.project})`,
+    `# Session Handoff (${record?.project || 'global'})`,
     '',
-    `- **Updated:** ${record.updatedAt}`,
-    `- **Goal:** ${record.goal}`,
+    `- **Updated:** ${record?.updatedAt || 'unknown'}`,
+    `- **Goal:** ${record?.goal || record?.summary || ''}`,
     '',
     '## Completed',
   ];
-  if (record.done.length === 0) {
+  if (done.length === 0) {
     lines.push('- (none recorded)');
   } else {
-    for (const step of record.done) lines.push(`- [x] ${step}`);
+    for (const step of done) lines.push(`- [x] ${step}`);
   }
   lines.push('', '## Next Steps');
-  if (record.next.length === 0) {
+  if (next.length === 0) {
     lines.push('- (none recorded)');
   } else {
-    record.next.forEach((step, idx) => lines.push(`${idx + 1}. ${step}`));
+    next.forEach((step, idx) => lines.push(`${idx + 1}. ${step}`));
   }
   lines.push('', '## Touched Files');
-  if (record.files.length === 0) {
+  if (files.length === 0) {
     lines.push('- (none listed)');
   } else {
-    for (const f of record.files) lines.push(`- \`${f}\``);
+    for (const f of files) lines.push(`- \`${f}\``);
   }
   lines.push('', '## Blockers');
-  if (record.blockers.length === 0) {
+  if (blockers.length === 0) {
     lines.push('- None');
   } else {
-    for (const b of record.blockers) lines.push(`- ${b}`);
+    for (const b of blockers) lines.push(`- ${b}`);
   }
   return lines.join('\n') + '\n';
 }
@@ -5026,6 +5030,8 @@ export function createSlipdexStore(opts = {}) {
     const sha256 = crypto.createHash('sha256').update(bodyMd, 'utf8').digest('hex').slice(0, 16);
     const markdown = `<!-- slipdex:context-pack sha256=${sha256} -->\n${bodyMd}${bodyMd ? '\n' : ''}`;
 
+    const taxonomy = getTaxonomy({ vault, project, topTagsLimit: 10, ctx });
+
     return {
       query: String(query || ''),
       budgetTokens: totalBudget,
@@ -5033,6 +5039,12 @@ export function createSlipdexStore(opts = {}) {
       sha256,
       vaultsQueried: authorized.map((v) => v.name),
       sharedProfile: includedSharedProfile,
+      taxonomy: {
+        vaults: taxonomy.vaults,
+        domains: taxonomy.domains,
+        projects: taxonomy.projects,
+        topTags: taxonomy.topTags,
+      },
       sections: {
         preferences: prefFill.chosen,
         gotchas: gotchaFill.chosen,
@@ -5398,6 +5410,145 @@ export function createSlipdexStore(opts = {}) {
     }
 
     return { vaults: vaultStats, totals };
+  }
+
+  function getTaxonomy({ vault, project, topTagsLimit = 15, ctx = {} } = {}) {
+    const otr = isOffTheRecordActive(ctx);
+    const actor = ctx.actor || 'agent';
+    const maxTags = Math.max(1, Math.min(100, Math.trunc(Number(topTagsLimit) || 15)));
+
+    let vaults = [];
+    if (vault || project) {
+      vaults = authorizeVaults({
+        requestedVault: vault,
+        project,
+        explicitVault: Boolean(vault),
+        operation: 'read',
+        actor,
+        sessionId: ctx.sessionId,
+        offTheRecord: otr,
+      });
+    } else {
+      const readOnly = otr || (!catalogRw && fs.existsSync(paths.catalogPath));
+      if (!otr || fs.existsSync(paths.catalogPath)) {
+        const rows = getAllVaultRows({ readOnly });
+        for (const row of rows) {
+          if (row.store_kind !== 'text') continue;
+          const access = checkVaultLease(row, {
+            explicitVault: actor === 'human',
+            operation: 'read',
+            actor,
+            sessionId: ctx.sessionId,
+          });
+          if (access.allowed) {
+            vaults.push(toVaultMeta(row, { locked: false, filterTags: access.filterTags }));
+          }
+        }
+      }
+    }
+
+    const domainCounts = new Map();
+    const kindCounts = Object.fromEntries(VALID_KINDS.map((k) => [k, 0]));
+    const tagCounts = new Map();
+    const vaultSummaries = [];
+    const projectSet = new Set();
+    let totalActive = 0;
+    let totalRevisions = 0;
+
+    const explicitVaultFlag = Boolean(vault || actor === 'human');
+    for (const v of vaults) {
+      if (v.name.startsWith('project:')) {
+        projectSet.add(v.name.slice('project:'.length));
+      }
+      const readOnly = otr || !vaultRwHandles.has(v.vaultId);
+      const summary = withAuthorizedVaultRead(
+        v,
+        {
+          readOnly,
+          explicitVault: explicitVaultFlag || Boolean(project && v.name === `project:${slugifyProject(project)}`),
+          ctx: { actor, sessionId: ctx.sessionId },
+          throwOnDeny: false,
+        },
+        (db, effV) => {
+          const filterSet = effV._filterTags?.length > 0 ? new Set(effV._filterTags) : null;
+          const rows = db
+            .prepare(
+              `SELECT m.head_rev, r.body_json
+               FROM memories m
+               JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+               WHERE r.state = 'active'`
+            )
+            .all();
+
+          let activeInVault = 0;
+          let revSumInVault = 0;
+          for (const row of rows) {
+            const body = safeJsonParse(row.body_json, {});
+            const tags = Array.isArray(body.tags) ? body.tags : [];
+            if (filterSet && !tags.some((t) => filterSet.has(t))) {
+              continue;
+            }
+            activeInVault += 1;
+            revSumInVault += Math.max(1, Number(row.head_rev) || 1);
+            const dom = String(body.domain || 'general').trim() || 'general';
+            domainCounts.set(dom, (domainCounts.get(dom) || 0) + 1);
+            const k = String(body.kind || 'fact').trim();
+            if (Object.hasOwn(kindCounts, k)) {
+              kindCounts[k] += 1;
+            }
+            for (const tag of tags) {
+              if (filterSet && !filterSet.has(tag)) continue;
+              const cleanTag = String(tag || '').trim();
+              if (!cleanTag) continue;
+              tagCounts.set(cleanTag, (tagCounts.get(cleanTag) || 0) + 1);
+            }
+          }
+
+          if (!filterSet) {
+            const totalRevRow = db.prepare('SELECT COUNT(*) AS c FROM memory_revisions').get();
+            revSumInVault = Number(totalRevRow?.c ?? revSumInVault);
+          }
+
+          return {
+            name: effV.name,
+            mode: effV.mode,
+            encryptionTier: effV.encryptionTier,
+            activeCount: activeInVault,
+            revisionCount: revSumInVault,
+          };
+        }
+      );
+
+      if (summary) {
+        vaultSummaries.push({
+          name: summary.name,
+          mode: summary.mode,
+          encryptionTier: summary.encryptionTier,
+          activeCount: summary.activeCount,
+        });
+        totalActive += summary.activeCount;
+        totalRevisions += summary.revisionCount;
+      }
+    }
+
+    const domains = [...domainCounts.entries()]
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.domain.localeCompare(b.domain)));
+
+    const topTags = [...tagCounts.entries()]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.tag.localeCompare(b.tag)))
+      .slice(0, maxTags);
+
+    return {
+      vaults: vaultSummaries,
+      projects: [...projectSet].sort(),
+      domains,
+      kinds: kindCounts,
+      topTags,
+      totalActive,
+      totalRevisions,
+    };
   }
 
   function runAudit({ target, vault, workspaceRoot, strict = false, ctx = {} } = {}) {
@@ -5940,6 +6091,7 @@ export function createSlipdexStore(opts = {}) {
     buildContextPack,
     getGraph,
     getStats,
+    getTaxonomy,
     runAudit,
     runAuditStale,
     handoffSave,
