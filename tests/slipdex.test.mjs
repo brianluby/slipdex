@@ -3051,3 +3051,114 @@ test('16. Memory language defaults to English (en), supports optional native/ISO
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('17. PreInvocation and UserPromptSubmit dynamically auto-recall prompt-matched slips once per session with zero noise on casual chat', () => {
+  const tmp = makeTempDir('slipdex-auto-recall-');
+  const dataDir = path.join(tmp, 'data');
+
+  const stack = createStack(dataDir);
+  try {
+    stack.store.rememberSlip(
+      {
+        kind: 'preference',
+        domain: 'frontend',
+        text: 'Keep SKILL.md files concise.',
+        pinned: true,
+      },
+      { actor: 'human', sessionId: 'h-seed', harness: 'web-ui' }
+    );
+    stack.store.rememberSlip(
+      {
+        kind: 'pattern',
+        domain: 'social-launch',
+        title: 'Empirical Global Tech & Social Launch Windows in TRT',
+        text: 'Reddit AI/dev subs peak Tue-Thu 14:30-17:30 TRT; X and Threads peak 16:00-19:00 TRT.',
+        fix: 'Stagger posts by 45-60m starting with Reddit.',
+        tags: ['schedule', 'posting-hours', 'reddit', 'sosyal-medya', 'saatler'],
+      },
+      { actor: 'agent', sessionId: 's-seed', harness: 'antigravity' }
+    );
+    stack.close();
+
+    // 1. SessionStart primes baseline & pinned prefs
+    const startOut = runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ conversationId: 'conv-auto-1', cwd: tmp, hookEventName: 'SessionStart' }),
+      dataDir,
+    });
+    assert.ok(startOut.injectSteps[0].systemMessage.systemMessage.includes('social-launch(1)'));
+
+    // 2. Casual Turkish filler prompt must return `{}` (0 tokens injected)
+    const casualOut = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'conv-auto-1',
+        cwd: tmp,
+        invocationNum: 1,
+        lastUserInput: 'tamam kanka hadi devam edelim simdi',
+      }),
+      dataDir,
+    });
+    assert.deepEqual(casualOut, {});
+
+    // 3. Relevant Turkish prompt ("reddite post atarken saatleri neydi") must auto-inject the English slip with 0 tool calls!
+    const matchedOut = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'conv-auto-1',
+        cwd: tmp,
+        invocationNum: 2,
+        lastUserInput: '<USER_REQUEST>kanka reddite post atarken sosyal medya saatleri neydi?</USER_REQUEST>',
+      }),
+      dataDir,
+    });
+    assert.equal(Array.isArray(matchedOut.injectSteps), true);
+    const injectedMsg = matchedOut.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(injectedMsg.includes('[Slipdex Matched Memories]'));
+    assert.ok(injectedMsg.includes('14:30-17:30 TRT'));
+    assert.equal(injectedMsg.includes('Keep SKILL.md files concise'), false, 'Already-shown SessionStart pinned pref must not be duplicated');
+
+    // 4. Intermediate tool step in same turn (same lastUserInput) AND later turn asking about same slip must not re-inject it
+    const sameTurnStep = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'conv-auto-1',
+        cwd: tmp,
+        invocationNum: 3,
+        lastUserInput: '<USER_REQUEST>kanka reddite post atarken sosyal medya saatleri neydi?</USER_REQUEST>',
+      }),
+      dataDir,
+    });
+    assert.deepEqual(sameTurnStep, {});
+
+    const repeatTopicTurn = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({
+        conversationId: 'conv-auto-1',
+        cwd: tmp,
+        invocationNum: 4,
+        lastUserInput: 'peki reddit saatleri kesin mi?',
+      }),
+      dataDir,
+    });
+    assert.deepEqual(repeatTopicTurn, {});
+
+    // 5. Claude Code UserPromptSubmit (`prompt`) also auto-recalls cleanly for a fresh Claude session
+    const claudePromptOut = runLifecycleHook({
+      event: 'user-prompt-submit',
+      stdinText: JSON.stringify({
+        session_id: 'claude-auto-1',
+        cwd: tmp,
+        hook_event_name: 'UserPromptSubmit',
+        prompt: 'What are our Reddit posting hours in TRT?',
+      }),
+      dataDir,
+    });
+    assert.equal(claudePromptOut.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+    assert.ok(claudePromptOut.hookSpecificOutput.additionalContext.includes('[Slipdex Matched Memories]'));
+    assert.ok(claudePromptOut.hookSpecificOutput.additionalContext.includes('14:30-17:30 TRT'));
+  } finally {
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

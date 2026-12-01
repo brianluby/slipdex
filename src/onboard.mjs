@@ -340,6 +340,14 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
       env,
       platform,
     });
+    const promptCmd = buildHookShellCommand({
+      subEvent: 'pre-invocation',
+      harness: 'claude-code',
+      dataDir,
+      dbPath,
+      env,
+      platform,
+    });
 
     const prevHooks = currentObj.hooks && typeof currentObj.hooks === 'object' && !Array.isArray(currentObj.hooks)
       ? currentObj.hooks
@@ -350,10 +358,22 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
       return !inner.some((h) => typeof h?.command === 'string' && h.command.includes('hook session-start --harness claude-code'));
     });
 
+    const prevPromptSubmit = Array.isArray(prevHooks.UserPromptSubmit) ? prevHooks.UserPromptSubmit : [];
+    const filteredPromptSubmit = prevPromptSubmit.filter((group) => {
+      const inner = Array.isArray(group?.hooks) ? group.hooks : [];
+      return !inner.some((h) => typeof h?.command === 'string' && h.command.includes('hook pre-invocation --harness claude-code'));
+    });
+
     const nextSessionStart = [
       ...filteredSessionStart,
       {
         hooks: [{ type: 'command', command: sessionCmd, timeout: 5 }],
+      },
+    ];
+    const nextPromptSubmit = [
+      ...filteredPromptSubmit,
+      {
+        hooks: [{ type: 'command', command: promptCmd, timeout: 5 }],
       },
     ];
 
@@ -362,6 +382,7 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
       hooks: {
         ...prevHooks,
         SessionStart: nextSessionStart,
+        UserPromptSubmit: nextPromptSubmit,
       },
     };
     const nextText = `${JSON.stringify(nextObj, null, 2)}\n`;

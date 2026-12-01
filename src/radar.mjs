@@ -5,6 +5,7 @@ import path from 'node:path';
 import process from 'node:process';
 import {
   estimateTokens,
+  foldTurkish,
   normalizeMemoryLanguage,
   readSlipdexConfig,
   redactValueDeep,
@@ -18,6 +19,145 @@ import { createSlipdexStore } from './store.mjs';
 
 const HOOK_STATE_FILENAME = 'hook-sessions.json';
 const MAX_TRACKED_SESSIONS = 64;
+const MAX_INJECTED_PER_SESSION = 48;
+
+const PROMPT_STOPWORDS = new Set([
+  // English conversational & generic coding verbs
+  'the', 'and', 'for', 'with', 'this', 'that', 'from', 'have', 'has', 'had',
+  'what', 'when', 'where', 'which', 'who', 'how', 'why', 'can', 'could', 'would',
+  'should', 'will', 'you', 'your', 'our', 'are', 'was', 'were', 'been', 'into',
+  'onto', 'about', 'please', 'make', 'let', 'lets', 'just', 'now', 'yes', 'yeah',
+  'okay', 'sure', 'good', 'great', 'nice', 'look', 'check', 'run', 'fix', 'add',
+  'update', 'file', 'files', 'code', 'test', 'tests', 'work', 'working', 'need',
+  'want', 'like', 'also', 'some', 'more', 'than', 'then', 'there', 'here', 'very',
+  'much', 'hello', 'thanks', 'thank', 'help', 'build', 'write', 'read', 'use', 'using',
+  // Turkish conversational filler
+  'kanka', 'ortak', 'hocam', 'tamam', 'evet', 'hayir', 'simdi', 'sonra', 'bunu',
+  'sunu', 'onun', 'boyle', 'soyle', 'gibi', 'daha', 'cok', 'biraz', 'bir', 'sey',
+  'seyler', 'var', 'yok', 'ama', 'fakat', 'lakin', 'neyse', 'hadi', 'yapalim',
+  'bakalim', 'edelim', 'olsun', 'nedir', 'neydi', 'nasil', 'neden', 'niye', 'olan',
+  'olarak', 'icin', 'ile', 'miyiz', 'misin', 'musun', 'bana', 'sana', 'benim',
+  'senin', 'bizim', 'attigim', 'yazdigim', 'suan', 'bence', 'acaba', 'peki',
+  'devam', 'olur', 'oldu', 'zaten', 'hepsi', 'hepsini', 'kalan', 'ilgili', 'tarzi',
+]);
+
+const BILINGUAL_CONCEPT_BRIDGES = Object.freeze({
+  saat: ['schedule', 'posting-hours'],
+  saatler: ['schedule', 'posting-hours'],
+  zaman: ['schedule'],
+  paylasim: ['social-launch', 'schedule'],
+  post: ['social-launch'],
+  sosyal: ['social-launch'],
+  medya: ['social-launch'],
+  algoritma: ['algorithm', 'social-launch'],
+  borsa: ['trading', 'hermes-quant', 'gex'],
+  hisse: ['trading', 'hermes-quant'],
+  hafiza: ['slipdex', 'memory'],
+  bellek: ['slipdex', 'memory'],
+  veritabani: ['sqlite', 'backend', 'schema'],
+});
+
+function extractCleanUserPrompt(payload) {
+  const raw = String(payload?.lastUserInput ?? payload?.prompt ?? payload?.userPrompt ?? '').trim();
+  if (!raw) return '';
+  return raw
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
+    .replace(/<\/?USER_REQUEST>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+}
+
+function stripTurkishSuffix(token) {
+  const stem = token.replace(
+    /(?:lari|leri|larin|lerin|lardan|lerden|larda|lerde|asinin|esinin|isinin|usunun|nin|nun|ina|ine|ini|unu|dan|den|tan|ten|lar|ler|dir|tir|lik|luk|siz|suz|daki|deki|larken|lerken|yla|yle|ya|ye|da|de|ta|te|in|un|yi|yu|i|u|e|a)$/,
+    ''
+  );
+  return stem.length >= 4 ? stem : token;
+}
+
+function extractPromptRecallTokens(cleanPrompt) {
+  if (!cleanPrompt) return { baseTokens: [], queryTokens: [] };
+  const folded = foldTurkish(cleanPrompt);
+  const rawWords = folded.match(/[a-z0-9][a-z0-9._-]{2,}/g) || [];
+  const baseSet = new Set();
+  const querySet = new Set();
+
+  for (const w of rawWords) {
+    const clean = w.replace(/^[._-]+|[._-]+$/g, '');
+    if (clean.length < 3 || PROMPT_STOPWORDS.has(clean)) continue;
+    const stem = clean.length >= 5 ? stripTurkishSuffix(clean) : clean;
+    if (PROMPT_STOPWORDS.has(stem)) continue;
+
+    baseSet.add(clean);
+    querySet.add(clean);
+    if (stem !== clean && stem.length >= 4) {
+      baseSet.add(stem);
+      querySet.add(stem);
+    }
+    const bridged = BILINGUAL_CONCEPT_BRIDGES[clean] || BILINGUAL_CONCEPT_BRIDGES[stem];
+    if (bridged) {
+      for (const b of bridged) querySet.add(b);
+    }
+    if (baseSet.size >= 10) break;
+  }
+
+  return {
+    baseTokens: [...baseSet],
+    queryTokens: [...querySet].slice(0, 14),
+  };
+}
+
+function isStrongPromptMatch(hit, baseTokens, queryTokens) {
+  const headerHaystack = foldTurkish([hit.title, hit.domain, ...(hit.tags || [])].join(' '));
+  const bodyHaystack = foldTurkish([hit.text, hit.fix, hit.rationale].join(' '));
+  const headerWords = headerHaystack.match(/[a-z0-9._-]{3,}/g) || [];
+  const bodyWords = bodyHaystack.match(/[a-z0-9._-]{3,}/g) || [];
+
+  const matchesWordPrefix = (words, tok) =>
+    words.some((hw) => hw === tok || (tok.length >= 4 && hw.startsWith(tok)) || (hw.length >= 4 && tok.startsWith(hw)));
+
+  let headerMatches = 0;
+  let bodyMatches = 0;
+  let maxMatchedLen = 0;
+
+  for (const tok of queryTokens) {
+    const inHeader = matchesWordPrefix(headerWords, tok);
+    const inBody = matchesWordPrefix(bodyWords, tok);
+    if (inHeader) {
+      headerMatches += 1;
+      if (tok.length > maxMatchedLen) maxMatchedLen = tok.length;
+    } else if (inBody && baseTokens.includes(tok)) {
+      bodyMatches += 1;
+      if (tok.length > maxMatchedLen) maxMatchedLen = tok.length;
+    }
+  }
+
+  if (headerMatches >= 1) return true;
+  if (bodyMatches >= 2) return true;
+  if (bodyMatches >= 1 && maxMatchedLen >= 6) return true;
+  return false;
+}
+
+function formatAutoRecalledSlips(hits, maxTokens = 260) {
+  if (!Array.isArray(hits) || hits.length === 0) return '';
+  const lines = ['[Slipdex Matched Memories]'];
+  let usedTokens = estimateTokens(lines[0]);
+
+  for (const hit of hits.slice(0, 3)) {
+    const fixPart = hit.fix ? ` | Fix: ${truncateClean(hit.fix, 150)}` : '';
+    const ratPart = !hit.fix && hit.rationale ? ` | Rationale: ${truncateClean(hit.rationale, 130)}` : '';
+    const line = `- [${hit.vault}#${hit.id} · ${hit.kind} · ${hit.domain}] ${truncateClean(hit.text, 280)}${fixPart}${ratPart}`;
+    const lineTokens = estimateTokens(line);
+    if (lines.length > 1 && usedTokens + lineTokens > maxTokens) {
+      break;
+    }
+    lines.push(line);
+    usedTokens += lineTokens;
+  }
+
+  return lines.length > 1 ? redactValueDeep(lines.join('\n')) : '';
+}
 const GENERIC_FOLDER_NAMES = new Set([
   'desktop',
   'documents',
@@ -333,6 +473,8 @@ export function runLifecycleHook({
           state[sessionId] = {
             baselineRevisions: radar.taxonomy.totalRevisions,
             lastNudgedInvocation: 0,
+            lastPromptHash: null,
+            injectedSlips: [],
             updatedAt: Date.now(),
           };
           writeHookState(paths.runtimeDir, state);
@@ -358,66 +500,120 @@ export function runLifecycleHook({
         };
       }
 
-      if (normalizedEvent === 'pre-invocation' || normalizedEvent === 'preinvocation') {
+      if (
+        normalizedEvent === 'pre-invocation' ||
+        normalizedEvent === 'preinvocation' ||
+        normalizedEvent === 'user-prompt-submit' ||
+        normalizedEvent === 'userpromptsubmit'
+      ) {
         if (isOtr) {
           return {};
         }
-        const invocationNum = Number(payload.invocationNum ?? payload.invocation_num ?? 0);
-        if (!Number.isFinite(invocationNum) || invocationNum < 6) {
-          return {};
-        }
 
-        const state = fs.existsSync(paths.catalogPath) ? readHookState(paths.runtimeDir) : {};
-        const prev = state[sessionId] || { baselineRevisions: null, lastNudgedInvocation: 0 };
-        if (prev.lastNudgedInvocation > 0 && invocationNum - prev.lastNudgedInvocation < 12) {
-          return {};
-        }
-
+        const hasCatalog = fs.existsSync(paths.catalogPath);
+        const state = hasCatalog ? readHookState(paths.runtimeDir) : {};
+        const prev = state[sessionId] || {
+          baselineRevisions: null,
+          lastNudgedInvocation: 0,
+          lastPromptHash: null,
+          injectedSlips: [],
+        };
+        const injectedSet = new Set(Array.isArray(prev.injectedSlips) ? prev.injectedSlips : []);
         const detected = detectWorkspaceProject(cwd);
-        const tax = store.getTaxonomy({
-          project: detected.projectSlug || undefined,
-          topTagsLimit: 6,
-          ctx: hookCtx,
-        });
+        const messageBlocks = [];
+        let stateMutated = false;
 
-        if (prev.baselineRevisions === null) {
-          state[sessionId] = {
-            baselineRevisions: tax.totalRevisions,
-            lastNudgedInvocation: 0,
-            updatedAt: Date.now(),
-          };
-          if (fs.existsSync(paths.catalogPath)) writeHookState(paths.runtimeDir, state);
-          return {};
+        // 1. Dynamic zero-turn prompt auto-recall (runs once per unique user message; skips intermediate tool loops)
+        const cleanPrompt = extractCleanUserPrompt(payload);
+        if (cleanPrompt && hasCatalog) {
+          const promptHash = crypto.createHash('sha256').update(cleanPrompt).digest('hex').slice(0, 16);
+          if (promptHash !== prev.lastPromptHash) {
+            prev.lastPromptHash = promptHash;
+            stateMutated = true;
+
+            const { baseTokens, queryTokens } = extractPromptRecallTokens(cleanPrompt);
+            if (baseTokens.length > 0 && queryTokens.length > 0) {
+              const recalled = store.recallSlips(queryTokens.join(' '), {
+                project: detected.projectSlug || undefined,
+                limit: 6,
+                noTouch: true,
+                ctx: hookCtx,
+              });
+
+              const freshMatches = (recalled.hits || []).filter((hit) => {
+                const slipKey = `${hit.vault}#${hit.id}`;
+                if (injectedSet.has(slipKey)) return false;
+                if (prev.baselineRevisions !== null && hit.pinned && hit.vault === 'engineering' && hit.kind === 'preference') {
+                  return false;
+                }
+                return isStrongPromptMatch(hit, baseTokens, queryTokens);
+              });
+
+              const chosen = freshMatches.slice(0, 3);
+              const autoBlock = formatAutoRecalledSlips(chosen);
+              if (autoBlock) {
+                for (const hit of chosen) {
+                  injectedSet.add(`${hit.vault}#${hit.id}`);
+                }
+                messageBlocks.push(autoBlock);
+              }
+            }
+          }
         }
 
-        // Agent already saved or updated at least 1 slip in this session -> stay silent!
-        if (tax.totalRevisions > prev.baselineRevisions) {
+        // 2. Deep-session write checkpoint (invocationNum >= 6 with 0 slips saved yet)
+        const invocationNum = Number(payload.invocationNum ?? payload.invocation_num ?? 0);
+        if (Number.isFinite(invocationNum) && invocationNum >= 6) {
+          const cooldownClear = prev.lastNudgedInvocation === 0 || invocationNum - prev.lastNudgedInvocation >= 12;
+          if (cooldownClear) {
+            const tax = store.getTaxonomy({
+              project: detected.projectSlug || undefined,
+              topTagsLimit: 6,
+              ctx: hookCtx,
+            });
+
+            if (prev.baselineRevisions === null) {
+              prev.baselineRevisions = tax.totalRevisions;
+              stateMutated = true;
+            } else if (tax.totalRevisions > prev.baselineRevisions) {
+              prev.baselineRevisions = tax.totalRevisions;
+              stateMutated = true;
+            } else {
+              prev.baselineRevisions = tax.totalRevisions;
+              prev.lastNudgedInvocation = invocationNum;
+              stateMutated = true;
+
+              const topDomains =
+                tax.domains.slice(0, 8).map((d) => d.domain).join(', ') || 'engineering, backend, frontend';
+              const projHint = detected.projectSlug ? ` (--project ${detected.projectSlug} for repo-specific notes)` : '';
+              messageBlocks.push(
+                `[Slipdex Checkpoint] Deep session active with 0 slips recorded so far. Before wrapping up, save any verified gotcha (--fix), decision (--rationale), benchmark/hardware fact, setup pattern, or user preference into an existing domain (${topDomains}) or a clean new kebab-case domain${projHint}.`
+              );
+            }
+          }
+        }
+
+        if (stateMutated && hasCatalog) {
           state[sessionId] = {
-            baselineRevisions: tax.totalRevisions,
+            baselineRevisions: prev.baselineRevisions,
             lastNudgedInvocation: prev.lastNudgedInvocation,
+            lastPromptHash: prev.lastPromptHash,
+            injectedSlips: [...injectedSet].slice(-MAX_INJECTED_PER_SESSION),
             updatedAt: Date.now(),
           };
           writeHookState(paths.runtimeDir, state);
+        }
+
+        if (messageBlocks.length === 0) {
           return {};
         }
 
-        state[sessionId] = {
-          baselineRevisions: tax.totalRevisions,
-          lastNudgedInvocation: invocationNum,
-          updatedAt: Date.now(),
-        };
-        if (fs.existsSync(paths.catalogPath)) writeHookState(paths.runtimeDir, state);
-
-        const topDomains = tax.domains.slice(0, 8).map((d) => d.domain).join(', ') || 'engineering, backend, frontend';
-        const projHint = detected.projectSlug ? ` (--project ${detected.projectSlug} for repo-specific notes)` : '';
-        const checkpointMsg =
-          `[Slipdex Checkpoint] Deep session active with 0 slips recorded so far. Before wrapping up, save any verified gotcha (--fix), decision (--rationale), benchmark/hardware fact, setup pattern, or user preference into an existing domain (${topDomains}) or a clean new kebab-case domain${projHint}.`;
-
+        const combinedText = messageBlocks.join('\n\n');
         if (isClaudeCode) {
           return {
             hookSpecificOutput: {
               hookEventName: 'UserPromptSubmit',
-              additionalContext: checkpointMsg,
+              additionalContext: combinedText,
             },
           };
         }
@@ -426,7 +622,7 @@ export function runLifecycleHook({
           injectSteps: [
             {
               systemMessage: {
-                systemMessage: checkpointMsg,
+                systemMessage: combinedText,
               },
             },
           ],
