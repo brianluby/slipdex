@@ -1,7 +1,7 @@
-# Slipdex (`v0.2.0`)
+# Slipdex (`v0.3.0`)
 
 <p align="center">
-  <img src="./assets/hero-banner.webp" alt="Slipdex v0.2 local multi-vault memory for coding agents" width="100%" />
+  <img src="./assets/hero-banner.webp" alt="Slipdex v0.3 local multi-vault memory for coding agents" width="100%" />
 </p>
 
 <p align="center">
@@ -29,7 +29,9 @@ Slipdex stores memories as revisioned **slips** isolated into separate SQLite da
 
 ## Key Capabilities
 
-- **One-Command Multi-Agent Onboarding (`slipdex init`):** Auto-detects installed agent harnesses (`Antigravity`, `OpenAI Codex`, `Claude Code`, `Claude Desktop`, `Cursor`, and `OpenCode`), wires `slipdex` MCP configs non-destructively, and installs the idempotent Slipdex memory skill/rules so agents automatically recall context at task start and record verified bug fixes and architectural decisions.
+- **Zero-Bloat Session Radar & Lifecycle Hooks (`slipdex radar` / `slipdex hook`):** Compiles a `~130-token` session briefing (`< 35 ms`, `0` LLM cost) containing your consented shared identity (so agents greet and assist you with full awareness on Turn 1 without burning a tool call), pinned preferences, active repo handoff, and live category taxonomy (`vaults`, `domains`, `topTags`). `slipdex init` wires native `SessionStart` and deep-session `PreInvocation` hooks into Antigravity (`hooks.json`) and Claude Code (`settings.json`), plus compact always-on global rules across Codex, OpenCode, and Cursor.
+- **One-Command Multi-Agent Onboarding (`slipdex init`):** Auto-detects installed agent harnesses (`Antigravity`, `OpenAI Codex`, `Claude Code`, `Claude Desktop`, `Cursor`, and `OpenCode`), wires MCP (`--no-mcp` available for pure CLI + Hooks setups), installs global memory rules + `SKILL.md`, creates the Desktop Studio shortcut, and automatically reconciles any legacy `~/.gemini/config/vault/brain.db` store with `0` data loss.
+- **Category Taxonomy Directory (`slipdex taxonomy`):** Exposes existing vaults, domain counts, active projects, and canonical tags so agents file new `preference`, `gotcha`, `decision`, `fact`, and `pattern` slips into your existing categories instead of inventing fragmented names.
 - **Historical Session Harvester (`slipdex harvest`):** Scans local session transcripts across Antigravity, Codex, Claude Code, and OpenCode to extract structured preferences, root-cause fixes, and decisions with `BRAIN-001` secret scrubbing and 100% provenance idempotency (plus `--agent-pack` / `--apply-pack` for deep agent-assisted distillation).
 - **One-Click Desktop Studio Launcher (`slipdex desktop`):** Installs a native OS launcher (`Slipdex Studio.lnk` + `.ico` without a console flash on Windows, `.desktop` on Linux, `.app` on macOS). Clicking the icon reuses an already-running Studio instance in `< 150 ms` via a constant-time single-use launch token, and auto-closes cleanly after `--idle-timeout` (default `30m`, or `0` to stay resident).
 - **Multi-Vault Isolation (`Store Format 2.0`):** Separate `STRICT` SQLite WAL databases per vault (`engineering`, `project:<slug>`, named `on-demand` vaults, `personal-profile`, and `sealed-journal`).
@@ -48,8 +50,11 @@ Requires Node.js `>= 22.13.0` or Bun `>= 1.1.0`. No C++ compiler or native addon
 # 1. Install globally directly from GitHub (0 npm runtime dependencies)
 npm install -g git+https://github.com/phosphorhouse/slipdex.git
 
-# 2. Auto-detect installed coding agents, wire MCP + memory rules, and place the Slipdex Studio icon on your Desktop
+# 2. Auto-detect installed coding agents, wire rules + lifecycle hooks + MCP, and place the Slipdex Studio icon on your Desktop
 slipdex init
+
+# Zero-MCP CLI + Hooks mode (0 MCP tool-schema overhead; agents use CLI + SessionStart/PreInvocation hooks)
+slipdex init --no-mcp
 
 # Optional: also inject the idempotent Slipdex memory protocol into a repository's AGENTS.md
 slipdex init --workspace .
@@ -118,7 +123,10 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 
 | Command | Purpose |
 | :--- | :--- |
-| `slipdex init` | Auto-configure MCP + `SKILL.md` / rules across detected harnesses (`--clients`, `--workspace`, `--desktop`). |
+| `slipdex init` | Auto-configure global rules, lifecycle hooks, MCP, `SKILL.md`, and Desktop icon (`--no-mcp`, `--no-hooks`, `--no-desktop`, `--workspace`). |
+| `slipdex radar` | Compile the `~130-token` Session Radar (consented identity, pinned preferences, repo handoff, and category map). |
+| `slipdex taxonomy` | Inspect existing vaults, domain counts, active projects, kinds, and canonical tags. |
+| `slipdex hook session-start\|pre-invocation` | Fast fail-open lifecycle hook handlers for Antigravity (`hooks.json`) and Claude Code (`settings.json`). |
 | `slipdex harvest` | Extract slips from past agent sessions (`--since`, `--dry-run`, `--agent-pack`, `--apply-pack`). |
 | `slipdex desktop install\|open\|status\|uninstall` | Manage the zero-console OS shortcut and singleton Studio lifecycle (`--idle-timeout`). |
 | `slipdex remember\|gotcha\|decision\|prefer` | Capture a slip (`--stdin` and `--input-json` supported; `BRAIN-001` secret guard active). |
@@ -137,7 +145,7 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 | `slipdex ui` (alias `studio`) | Start or reuse hardened `127.0.0.1` Visual Studio (`--singleton`, `--idle-timeout`, `--demo`). |
 | `slipdex export-static <dir>` | Emit a static, CSP-clean studio bundle (`index.html`, `styles.css`, `app.js`, `demo-data.js`). |
 | `slipdex audit` / `slipdex audit-stale` / `slipdex doctor` | Run `BRAIN-001..008` hygiene checks, contradiction detection, and SQLite health checks. |
-| `slipdex migrate-v1 <legacy-brain.db>` | Snapshot via `VACUUM INTO` and migrate legacy v1.1 stores losslessly (`--dry-run` supported). |
+| `slipdex migrate-v1 [legacy-brain.db]` | Snapshot via `VACUUM INTO` and migrate or merge (`--merge`) legacy v1.1 stores losslessly (`--dry-run` supported; `brain` shim included). |
 | `slipdex setup --client <name>` / `slipdex --mcp` | Merge MCP config with `.bak` backup or launch the 6-tool JSON-RPC 2.0 stdio server. |
 
 ## Security Model (Honest Boundaries)
@@ -167,13 +175,14 @@ MIT. See [LICENSE](./LICENSE).
 
 ### Slipdex Nedir?
 
-Slipdex (`v0.2.0`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
+Slipdex (`v0.3.0`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, dinamik kategori radarı, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
 
 Tek bir Markdown dosyasına veya tek bir SQLite tablosuna tüm notları doldurmak zamanla bağlam kirliliğine, yanlışlıkla silinen kurallara ve kişisel bilgilerin kodlama istemlerine sızmasına yol açar. Slipdex bu sorunu her kapsamı ayrı `STRICT` SQLite WAL + FTS5 veritabanlarına bölerek çözer.
 
-### `v0.2.0` ile Gelen Yenilikler
+### `v0.3.0` ile Gelen Yenilikler
 
-- **Tek Komutla Çoklu Ajan Kurulumu (`slipdex init`):** Bilgisayarındaki `Antigravity`, `OpenAI Codex`, `Claude Code`, `Claude Desktop`, `Cursor` ve `OpenCode` ortamlarını otomatik algılar; MCP ayarlarını bozmadan ekler ve her ajanın kendi `SKILL.md` / kural dizinine ne zaman bağlam okuyup ne zaman bellek yazacağını öğreten protokolü kurar.
+- **Sıfır Şişkinlikli Oturum Radarı ve Kancalar (`slipdex radar` / `slipdex hook`):** Oturum başlarken `< 35 ms` içinde sadece `~130 token` harcayarak paylaştığın kimlik kartı alanlarını (ör. adın, dil tercihlerin), sabitlenmiş kuralları, aktif proje devir notunu ve mevcut kategori haritasını (`vaults`, `domains`, `tags`) ajana verir. Böylece ajan daha ilk mesajda ("Merhaba") seni tanır, içeride hangi kategorilerin olduğunu bilir ve uzun oturumlarda (`PreInvocation` kontrol noktasıyla) yeni bulguları (`preference`, `gotcha`, `decision`, `fact`, `pattern`) kaydetmeyi unutmaz.
+- **Tek Komutla Çoklu Ajan Kurulumu (`slipdex init` ve `--no-mcp`):** Bilgisayarındaki `Antigravity`, `OpenAI Codex`, `Claude Code`, `Claude Desktop`, `Cursor` ve `OpenCode` ortamlarını algılar; global kural dosyalarını, yaşam döngüsü kancalarını (`hooks.json` / `settings.json`), masaüstü simgesini ve isteğe bağlı MCP ayarlarını kurar (`--no-mcp` ile sıfır MCP yüküyle sadece CLI + Hook modunda da çalışır). Eski `brain.db` veritabanı varsa sıfır kayıpla otomatik birleştirir ve `brain` uyumluluk komutunu kurar.
 - **Geçmiş Oturumlardan Otomatik Hafıza Hasadı (`slipdex harvest`):** Eski ajan konuşmalarını tarayıp tekrar eden kullanıcı tercihlerini, hata kök neden/çözümlerini ve mimari kararları gizli anahtarları temizleyerek (`BRAIN-001`) ilgili kasalara aktarır (`--agent-pack` ve `--apply-pack` ile derin ajan damıtma modunu da destekler).
 - **Tek-Tık Masaüstü Kısayolu (`slipdex desktop install`):** Masaüstüne özel `.ico` simgeli **Slipdex Studio** kısayolu kurar (Linux `.desktop` ve macOS `.app` destekli). Studio kapalıyken ajanlar `0 MB` arka plan yüküyle doğrudan SQLite kasalarına yazar; simgeye tıkladığında mevcut çalışan sunucu varsa `< 150 ms` içinde yeni sekme açar ve varsayılan `30m` boşta kalma süresinden sonra kendi kendini kapatır (`--idle-timeout 0` ile sürekli açık da bırakılabilir).
 
