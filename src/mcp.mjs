@@ -7,20 +7,25 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import {
   VERSION, VALID_KINDS, SlipdexError, detectProvenance, findSecretFingerprints,
-  normalizeVaultName, redactValueDeep,
+  normalizeVaultName, readSlipdexConfig, redactValueDeep,
 } from './contracts.mjs';
 import { compileForkCapsule } from './sessions.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLI_ENTRY = path.resolve(MODULE_DIR, '..', 'bin', 'slipdex.mjs');
 
-const MCP_SERVER_INSTRUCTIONS = [
-  'Slipdex manages local multi-vault cognitive memory.',
-  '1. At session start, call slipdex_vault_status (or slipdex_context_pack) once to view consented user identity, existing vaults, domains, and top tags.',
-  '2. Use shared identity fields naturally when greeting or assisting the user, and query slipdex_recall dynamically when topic domains match.',
-  '3. Reuse an existing domain from taxonomy when saving memories (create a clean kebab-case domain only when needed; pass project only inside a real repo).',
-  '4. Record durable findings via slipdex_remember: preference (user rules, pinned:true), gotcha (bug cause + fix), decision (choice + rationale), fact (verified benchmark/spec), or pattern (reusable setup). Use slipdex_propose_edit when updating locked slips.',
-].join(' ');
+function buildMcpServerInstructions(memoryLanguage = 'en') {
+  const langRule = memoryLanguage === 'en'
+    ? 'Store and query slips in English by default (translate queries from other chat languages and add 1-2 native alias tags on save).'
+    : `Store and query slips in ${memoryLanguage === 'native' ? "the user's active conversation language" : memoryLanguage}.`;
+  return [
+    'Slipdex manages local multi-vault cognitive memory.',
+    '1. At session start, call slipdex_vault_status (or slipdex_context_pack) once to view consented user identity, existing vaults, domains, and top tags.',
+    '2. Use shared identity fields naturally when greeting or assisting the user, and query slipdex_recall dynamically when topic domains match.',
+    `3. Reuse an existing domain from taxonomy when saving memories (create a clean kebab-case domain only when needed; pass project only inside a real repo). ${langRule}`,
+    '4. Record durable findings via slipdex_remember: preference (user rules, pinned:true), gotcha (bug cause + fix), decision (choice + rationale), fact (verified benchmark/spec), or pattern (reusable setup). Use slipdex_propose_edit when updating locked slips.',
+  ].join(' ');
+}
 
 const protocols = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 const privateVaults = new Set(['sealed-journal', 'personal-profile']);
@@ -116,9 +121,11 @@ function status(store, profileStore, leaseManager, vault, ctx) {
     .map(({ leaseId, vault: v, scope, expiresAt }) => ({ leaseId, vault: v, scope, expiresAt }));
   const tax = store.getTaxonomy({ vault, topTagsLimit: 15, ctx });
   const sharedProfile = profileStore?.getAgentProjection?.({ offTheRecord: ctx.offTheRecord, sessionId: ctx.sessionId }) ?? null;
+  const memoryLanguage = readSlipdexConfig({ dataDir: store?.paths?.dataRoot }).memoryLanguage;
   return {
     vaults,
     totals,
+    memoryLanguage,
     sharedProfile,
     taxonomy: {
       domains: tax.domains,
@@ -205,14 +212,16 @@ async function handleRequest(message, runtime) {
   if (params != null && !object(params)) return rpcError(id, -32602, 'Invalid params');
   let result;
   switch (method) {
-    case 'initialize':
+    case 'initialize': {
+      const memoryLanguage = readSlipdexConfig({ dataDir: runtime?.store?.paths?.dataRoot }).memoryLanguage;
       result = {
         protocolVersion: protocols.has(params?.protocolVersion) ? params.protocolVersion : '2024-11-05',
         capabilities: { tools: {} },
         serverInfo: { name: 'slipdex', version: VERSION },
-        instructions: MCP_SERVER_INSTRUCTIONS,
+        instructions: buildMcpServerInstructions(memoryLanguage),
       };
       break;
+    }
     case 'notifications/initialized':
     case 'ping':
       result = {};

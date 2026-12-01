@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { SlipdexError, resolveDataPaths } from './contracts.mjs';
+import {
+  SlipdexError,
+  normalizeMemoryLanguage,
+  readSlipdexConfig,
+  resolveDataPaths,
+  writeSlipdexConfig,
+} from './contracts.mjs';
 import { installDesktopLauncher } from './desktop.mjs';
 import { resolveDefaultMcpServerCommand, resolveMcpClientConfigPath, setupMcpClient } from './mcp.mjs';
 import { createLeaseManager } from './leases.mjs';
@@ -24,7 +30,12 @@ export const ONBOARD_CLIENTS = Object.freeze([
 export const PROTOCOL_START_MARKER = '<!-- slipdex:protocol:start -->';
 export const PROTOCOL_END_MARKER = '<!-- slipdex:protocol:end -->';
 
-function buildProtocolBody() {
+function buildProtocolBody(memoryLanguage = 'en') {
+  const lang = normalizeMemoryLanguage(memoryLanguage);
+  const langBullet = lang === 'en'
+    ? '- **Language (`en` default):** Store all slip text, fixes, rationales, and titles in clean English (configurable via `slipdex config --memory-lang <code|native>`). When the user chats in another language, translate `slipdex recall` queries to English (or filter by `--domain`) and include 1-2 native-language alias `--tags` on save.'
+    : `- **Language (\`${lang}\`):** Store and query slips in ${lang === 'native' ? "the user's active chat language" : `\`${lang}\``} (switch back to English default anytime via \`slipdex config --memory-lang en\`).`;
+
   return [
     '## Slipdex Dynamic Memory Protocol',
     '',
@@ -35,9 +46,10 @@ function buildProtocolBody() {
     '- When `Shared identity` (e.g. `name`, `languages`) or pinned preferences are present, honor them naturally in greetings and work without extra tool calls.',
     '- Query dynamically when a task touches an indexed domain or project: `slipdex recall "<keywords>" --domain <domain> --no-touch --json` or `slipdex context-pack "<task summary>" --budget 800 --json` (or MCP `slipdex_recall` / `slipdex_context_pack`).',
     '',
-    '### 2. Category Hygiene (Check Existing Taxonomy First)',
+    '### 2. Category & Language Hygiene',
     '- Inspect existing `domains` in the Radar (`slipdex taxonomy`) first and reuse an existing domain whenever it fits; otherwise create a clean lowercase `kebab-case` domain.',
     '- Pass `--project <repo-slug>` ONLY when working inside an actual project repository; store cross-project knowledge in default `engineering`.',
+    langBullet,
     '',
     '### 3. Concrete Write Triggers (Save Immediately When Verified)',
     '- **`preference`:** Persistent user workflow rule, stack choice, or style constraint -> `slipdex prefer "<rule>" --domain <d> --pinned` (or `slipdex_remember` with `kind: "preference"`, `pinned: true`).',
@@ -49,7 +61,8 @@ function buildProtocolBody() {
   ].join('\n');
 }
 
-export function renderSlipdexSkillMarkdown() {
+export function renderSlipdexSkillMarkdown(opts = {}) {
+  const lang = normalizeMemoryLanguage(opts.memoryLanguage);
   return [
     '---',
     'name: slipdex',
@@ -61,12 +74,13 @@ export function renderSlipdexSkillMarkdown() {
     '',
     '# Slipdex Skill',
     '',
-    buildProtocolBody(),
+    buildProtocolBody(lang),
     '',
   ].join('\n');
 }
 
-export function renderCursorRuleMdc() {
+export function renderCursorRuleMdc(opts = {}) {
+  const lang = normalizeMemoryLanguage(opts.memoryLanguage);
   return [
     '---',
     'description: Slipdex dynamic memory radar, taxonomy-aware filing, and lineage protocol',
@@ -74,15 +88,16 @@ export function renderCursorRuleMdc() {
     'alwaysApply: true',
     '---',
     '',
-    buildProtocolBody(),
+    buildProtocolBody(lang),
     '',
   ].join('\n');
 }
 
-export function renderAgentsProtocolBlock() {
+export function renderAgentsProtocolBlock(opts = {}) {
+  const lang = normalizeMemoryLanguage(opts.memoryLanguage);
   return [
     PROTOCOL_START_MARKER,
-    buildProtocolBody(),
+    buildProtocolBody(lang),
     PROTOCOL_END_MARKER,
   ].join('\n');
 }
@@ -156,21 +171,21 @@ function atomicWriteTextIfChanged(filePath, content, mode = 0o600) {
   return { written: true, path: target };
 }
 
-function resolveCompanionSkillSpec(client, { home, isolated, env }) {
+function resolveCompanionSkillSpec(client, { home, isolated, env, memoryLanguage = 'en' }) {
   const configHome = isolated ? path.join(home, '.config') : (env.XDG_CONFIG_HOME || path.join(home, '.config'));
   switch (client) {
     case 'antigravity':
-      return { path: path.join(home, '.gemini', 'config', 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown() };
+      return { path: path.join(home, '.gemini', 'config', 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown({ memoryLanguage }) };
     case 'codex': {
       const codexRoot = isolated ? path.join(home, '.codex') : (env.CODEX_HOME || path.join(home, '.codex'));
-      return { path: path.join(codexRoot, 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown() };
+      return { path: path.join(codexRoot, 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown({ memoryLanguage }) };
     }
     case 'claude-code':
-      return { path: path.join(home, '.claude', 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown() };
+      return { path: path.join(home, '.claude', 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown({ memoryLanguage }) };
     case 'cursor':
-      return { path: path.join(home, '.cursor', 'rules', 'slipdex.mdc'), content: renderCursorRuleMdc() };
+      return { path: path.join(home, '.cursor', 'rules', 'slipdex.mdc'), content: renderCursorRuleMdc({ memoryLanguage }) };
     case 'opencode':
-      return { path: path.join(configHome, 'opencode', 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown() };
+      return { path: path.join(configHome, 'opencode', 'skills', 'slipdex', 'SKILL.md'), content: renderSlipdexSkillMarkdown({ memoryLanguage }) };
     case 'claude-desktop':
       return null;
     default:
@@ -196,10 +211,10 @@ function resolveGlobalRulePath(client, { home, isolated, env }) {
   }
 }
 
-function upsertFencedProtocolInMarkdownFile(targetPath, { defaultHeading = '# Agent Instructions', maxBytes = 23_500, dryRun = false } = {}) {
+function upsertFencedProtocolInMarkdownFile(targetPath, { defaultHeading = '# Agent Instructions', maxBytes = 23_500, memoryLanguage = 'en', dryRun = false } = {}) {
   const existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
   const nl = existing.includes('\r\n') ? '\r\n' : '\n';
-  const block = renderAgentsProtocolBlock();
+  const block = renderAgentsProtocolBlock({ memoryLanguage });
   const normalizedBlock = nl === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
 
   let nextContent;
@@ -421,7 +436,7 @@ function parseRequestedClients(rawClients, detectionOpts) {
 /**
  * Idempotently inject or update the Slipdex protocol block inside `<workspaceDir>/AGENTS.md` (`SEC-005`).
  */
-export function injectWorkspaceAgentsProtocol(workspaceDir, { dryRun = false } = {}) {
+export function injectWorkspaceAgentsProtocol(workspaceDir, { memoryLanguage = 'en', dryRun = false } = {}) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim() || /^[\\/]{2}/.test(workspaceDir.trim())) {
     throw new SlipdexError('INVALID_WORKSPACE', 'Workspace path must be a local directory.', { status: 422, exitCode: 2 });
   }
@@ -458,6 +473,7 @@ export function injectWorkspaceAgentsProtocol(workspaceDir, { dryRun = false } =
   const res = upsertFencedProtocolInMarkdownFile(agentsPath, {
     defaultHeading: '# Workspace Agent Instructions',
     maxBytes: 0,
+    memoryLanguage,
     dryRun,
   });
 
@@ -479,6 +495,7 @@ export function runOnboardInit({
   mcp = true,
   hooks = true,
   globalRules = true,
+  memoryLanguage: requestedMemoryLanguage,
   idleTimeout = '30m',
   port,
   shortcutDir,
@@ -510,6 +527,14 @@ export function runOnboardInit({
   const customStoreDataDir = hasCustomStoreTarget && !dbPath ? dataPaths.dataRoot : undefined;
   const customStoreDbPath = dbPath ? path.resolve(dbPath) : undefined;
 
+  const configState = requestedMemoryLanguage !== undefined
+    ? writeSlipdexConfig(
+        { memoryLanguage: requestedMemoryLanguage },
+        { dataDir: dataPaths.dataRoot, dbPath, env, dryRun }
+      )
+    : readSlipdexConfig({ dataDir: dataPaths.dataRoot, dbPath, env });
+  const memoryLanguage = configState.memoryLanguage;
+
   const { detectedClients, selectedClients } = parseRequestedClients(clients, {
     homeDir: isolated ? targetHome : undefined,
     env,
@@ -535,6 +560,7 @@ export function runOnboardInit({
       home: targetHome,
       isolated,
       env,
+      memoryLanguage,
     });
     let skillPath = null;
     let skillChanged = false;
@@ -561,6 +587,7 @@ export function runOnboardInit({
         const ruleRes = upsertFencedProtocolInMarkdownFile(candidateGlobalRule, {
           defaultHeading: '# Global Agent Instructions',
           maxBytes: client === 'antigravity' ? 23_500 : 0,
+          memoryLanguage,
           dryRun,
         });
         globalRulePath = ruleRes.path;
@@ -597,7 +624,7 @@ export function runOnboardInit({
 
   let workspaceReport = null;
   if (workspace) {
-    workspaceReport = injectWorkspaceAgentsProtocol(workspace, { dryRun });
+    workspaceReport = injectWorkspaceAgentsProtocol(workspace, { memoryLanguage, dryRun });
   }
 
   let legacyMigration = null;
@@ -666,6 +693,7 @@ export function runOnboardInit({
   return {
     ok: doctorOk,
     dryRun: Boolean(dryRun),
+    memoryLanguage,
     mcpEnabled: Boolean(mcp),
     hooksEnabled: Boolean(hooks),
     globalRulesEnabled: Boolean(globalRules),

@@ -177,8 +177,9 @@ const COMMAND_ALLOWED_FLAGS = {
   desktop: ['idle-timeout', 'port', 'shortcut-dir', 'platform', 'no-open', 'dry-run'],
   init: [
     'clients', 'client', 'workspace', 'desktop', 'no-desktop', 'no-mcp', 'no-hooks',
-    'no-global-rules', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run',
+    'no-global-rules', 'memory-lang', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run',
   ],
+  config: ['memory-lang', 'dry-run'],
   taxonomy: ['vault', 'project', 'limit'],
   radar: ['cwd', 'project'],
   hook: ['harness'],
@@ -458,7 +459,8 @@ function printHelp(VERSION) {
     '  session <start|stop|status> [--off-the-record]',
     '',
     'SESSIONS, HARVESTING, ONBOARDING, HOOKS, DESKTOP & STUDIO UI:',
-    '  init                      Configure rules, hooks, MCP & Desktop icon (--no-mcp, --no-hooks, --no-desktop)',
+    '  init                      Configure rules, hooks, MCP & Desktop icon (--no-mcp, --no-desktop, --memory-lang)',
+    '  config                    View or update Slipdex preferences (--memory-lang en|native|tr|...)',
     '  hook <session-start|pre-invocation> [--harness antigravity|claude-code]',
     '  harvest                   Idempotently harvest past chat sessions (--since, --agent-pack, --apply-pack)',
     '  desktop <install|uninstall|open|status> [--idle-timeout 30m] [--shortcut-dir <dir>]',
@@ -507,6 +509,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
     normalizeFiles,
     normalizeTags,
     normalizeVaultName,
+    readSlipdexConfig,
+    writeSlipdexConfig,
   } = contracts;
 
   function isInteractiveHumanTerminal() {
@@ -612,6 +616,7 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         mcp: !flags['no-mcp'],
         hooks: !flags['no-hooks'],
         globalRules: !flags['no-global-rules'],
+        memoryLanguage: flags['memory-lang'] !== undefined ? String(flags['memory-lang']) : undefined,
         idleTimeout: flags['idle-timeout'] !== undefined ? String(flags['idle-timeout']) : '30m',
         port: flags.port !== undefined ? Number(flags.port) : undefined,
         shortcutDir: flags['shortcut-dir'] ? String(flags['shortcut-dir']) : undefined,
@@ -632,6 +637,49 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         ].join('\n')
       );
       return report.ok === false ? 1 : 0;
+    } catch (err) {
+      if (asJson && err instanceof SlipdexError) {
+        process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);
+      } else {
+        process.stderr.write(`[slipdex] ${err.message}\n`);
+      }
+      return err.exitCode || 1;
+    }
+  }
+
+  if (command === 'config') {
+    const cfgDataDir = flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined;
+    const cfgDbPath = flags.db ? String(flags.db) : undefined;
+    const positionalLang = cmdArgs[0] === 'memory-lang' && cmdArgs[1]
+      ? String(cmdArgs[1])
+      : (cmdArgs[0] === 'set' && cmdArgs[1] === 'memory-lang' && cmdArgs[2] ? String(cmdArgs[2]) : undefined);
+    const nextLang = flags['memory-lang'] !== undefined ? String(flags['memory-lang']) : positionalLang;
+    try {
+      if (nextLang !== undefined) {
+        const { createLeaseManager: createLm } = await import('../src/leases.mjs');
+        const lm = createLm({ dataDir: cfgDataDir, dbPath: cfgDbPath, env: process.env });
+        const isOtr =
+          Boolean(flags['off-the-record']) ||
+          String(process.env.SLIPDEX_OFF_THE_RECORD || '') === '1' ||
+          Boolean(lm.isOffTheRecord(undefined, { sessionId: flags['session-id'] ? String(flags['session-id']) : undefined, env: process.env }));
+        const saved = writeSlipdexConfig(
+          { memoryLanguage: nextLang },
+          { dataDir: cfgDataDir, dbPath: cfgDbPath, env: process.env, dryRun: Boolean(flags['dry-run']), offTheRecord: isOtr }
+        );
+        writeOut(
+          saved,
+          asJson,
+          (c) => `Slipdex memoryLanguage = ${c.memoryLanguage} (${c.configPath})${c.dryRun ? ' (dry-run)' : ''}`
+        );
+        return 0;
+      }
+      const current = readSlipdexConfig({ dataDir: cfgDataDir, dbPath: cfgDbPath, env: process.env });
+      writeOut(
+        current,
+        asJson,
+        (c) => `Slipdex config (${c.configPath}): memoryLanguage = ${c.memoryLanguage}`
+      );
+      return 0;
     } catch (err) {
       if (asJson && err instanceof SlipdexError) {
         process.stderr.write(`${JSON.stringify(err.toProblemDetails('cli://slipdex'))}\n`);

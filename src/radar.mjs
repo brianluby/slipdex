@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { estimateTokens, redactValueDeep, resolveDataPaths, slugifyProject } from './contracts.mjs';
+import {
+  estimateTokens,
+  normalizeMemoryLanguage,
+  readSlipdexConfig,
+  redactValueDeep,
+  resolveDataPaths,
+  slugifyProject,
+} from './contracts.mjs';
 import { createLeaseManager } from './leases.mjs';
 import { createProfileStore } from './profile.mjs';
 import { createSealedStore } from './sealed.mjs';
@@ -102,11 +109,15 @@ export function buildMemoryRadar({
   profileStore,
   cwd = process.cwd(),
   project,
+  memoryLanguage: explicitMemoryLanguage,
   maxPrefs = 4,
   maxDomains = 12,
   maxTags = 12,
   ctx = {},
 } = {}) {
+  const memoryLanguage = explicitMemoryLanguage
+    ? normalizeMemoryLanguage(explicitMemoryLanguage)
+    : readSlipdexConfig({ dataDir: store?.paths?.dataRoot }).memoryLanguage;
   const detected = project
     ? { projectSlug: slugifyProject(project), repoRoot: cwd ? path.resolve(cwd) : null }
     : detectWorkspaceProject(cwd);
@@ -192,6 +203,12 @@ export function buildMemoryRadar({
   if (taxonomy.topTags.length > 0) {
     lines.push(`Top tags: ${tagSummary}`);
   }
+  if (memoryLanguage === 'en') {
+    lines.push('Memory language: en (English slips/queries; add native alias tags if user chats in another language)');
+  } else {
+    const langDesc = memoryLanguage === 'native' ? 'user chat language' : memoryLanguage;
+    lines.push(`Memory language: ${memoryLanguage} (store & query in ${langDesc})`);
+  }
   lines.push(
     `Dynamic lookup: \`slipdex recall "<keywords>" --no-touch\` or \`slipdex context-pack "<task>"${projectSlug ? ` --project ${projectSlug}` : ''} --budget 800\``
   );
@@ -202,6 +219,7 @@ export function buildMemoryRadar({
   const markdown = redactValueDeep(lines.join('\n'));
   return {
     projectSlug,
+    memoryLanguage,
     sharedProfile,
     pinnedPreferences,
     handoff,

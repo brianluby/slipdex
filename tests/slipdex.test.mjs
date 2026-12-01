@@ -46,7 +46,7 @@ import {
   renderIconSvg,
   uninstallDesktopLauncher,
 } from '../src/desktop.mjs';
-import { runOnboardInit } from '../src/onboard.mjs';
+import { renderSlipdexSkillMarkdown, runOnboardInit } from '../src/onboard.mjs';
 import { buildMemoryRadar, runLifecycleHook } from '../src/radar.mjs';
 import { applyHarvestAgentPack, buildHarvestAgentPack, harvestSessions } from '../src/harvest.mjs';
 import zlib from 'node:zlib';
@@ -2958,6 +2958,96 @@ test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and
       verifyStack.close();
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('16. Memory language defaults to English (en), supports optional native/ISO override, and bridges native-language alias recall', async () => {
+  const tmp = makeTempDir('slipdex-mem-lang-');
+  const homeDir = path.join(tmp, 'home');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(path.join(homeDir, '.gemini', 'config'), { recursive: true });
+
+  try {
+    // 1. Default config is 'en' without creating files on read
+    const showDefault = spawnSync(process.execPath, [SLIPDEX_BIN, 'config', '--data-dir', dataDir, '--json'], {
+      encoding: 'utf8',
+    });
+    assert.equal(showDefault.status, 0);
+    assert.equal(parseJsonSafe(showDefault.stdout).memoryLanguage, 'en');
+    assert.equal(fs.existsSync(path.join(dataDir, 'config.json')), false);
+
+    // 2. Onboarding with default 'en' injects English-by-default rule; radar & MCP reflect 'en'
+    const initEn = runOnboardInit({
+      clients: 'antigravity',
+      desktop: false,
+      mcp: false,
+      homeOverride: homeDir,
+      dataDir,
+    });
+    assert.equal(initEn.ok, true);
+    assert.equal(initEn.memoryLanguage, 'en');
+    assert.equal(renderSlipdexSkillMarkdown({ memoryLanguage: 'en' }).includes('Language (`en` default)'), true);
+
+    const stack = createStack(dataDir);
+    try {
+      const radarEn = buildMemoryRadar({ store: stack.store, profileStore: stack.profileStore, cwd: tmp });
+      assert.equal(radarEn.memoryLanguage, 'en');
+      assert.equal(radarEn.markdown.includes('Memory language: en'), true);
+
+      // English slip with native-language alias tags resolves both English and Turkish FTS5 queries
+      stack.store.rememberSlip(
+        {
+          kind: 'pattern',
+          domain: 'social-launch',
+          text: 'Publish Reddit tech launches Tue-Thu 14:30-17:30 TRT and X/Threads 16:00-19:00 TRT.',
+          tags: ['schedule', 'posting-hours', 'sosyal-medya', 'saatler'],
+        },
+        { actor: 'agent', sessionId: 's-lang', harness: 'antigravity' }
+      );
+      const trHits = stack.store.recallSlips('sosyal medya saatler', { noTouch: true });
+      assert.equal(trHits.hits.length, 1);
+      assert.equal(trHits.hits[0].domain, 'social-launch');
+
+      // 3. Switching to optional native language ('tr') persists to config.json and updates radar & MCP status
+      const setTr = spawnSync(
+        process.execPath,
+        [SLIPDEX_BIN, 'config', '--memory-lang', 'tr', '--data-dir', dataDir, '--json'],
+        { encoding: 'utf8' }
+      );
+      assert.equal(setTr.status, 0);
+      assert.equal(parseJsonSafe(setTr.stdout).memoryLanguage, 'tr');
+
+      const radarTr = buildMemoryRadar({ store: stack.store, profileStore: stack.profileStore, cwd: tmp });
+      assert.equal(radarTr.memoryLanguage, 'tr');
+      assert.equal(radarTr.markdown.includes('Memory language: tr'), true);
+
+      const mcpResp = await runMcpRequests(stack, [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'slipdex_vault_status', arguments: {} } },
+      ]);
+      assert.equal(mcpResp[0].result.instructions.includes('Store and query slips in tr.'), true);
+      assert.equal(parseJsonSafe(mcpResp[1].result.content[0].text).memoryLanguage, 'tr');
+
+      // 4. Reject invalid language code and block writes during off-the-record
+      const badLang = spawnSync(
+        process.execPath,
+        [SLIPDEX_BIN, 'config', '--memory-lang', 'not valid!!!', '--data-dir', dataDir],
+        { encoding: 'utf8' }
+      );
+      assert.equal(badLang.status, 2);
+
+      const otrBlocked = spawnSync(
+        process.execPath,
+        [SLIPDEX_BIN, 'config', '--memory-lang', 'en', '--off-the-record', '--data-dir', dataDir],
+        { encoding: 'utf8' }
+      );
+      assert.equal(otrBlocked.status, 1);
+    } finally {
+      stack.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

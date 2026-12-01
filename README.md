@@ -90,6 +90,9 @@ slipdex init
 # Zero-MCP option (0 MCP schema tokens; uses CLI + SessionStart / PreInvocation hooks)
 slipdex init --no-mcp
 
+# Optional: store memories in your native language instead of the default English ('en')
+slipdex config --memory-lang native
+
 # Optional: inject the idempotent Slipdex protocol block into a team repo's AGENTS.md
 slipdex init --workspace .
 ```
@@ -168,7 +171,8 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 
 | Command | Purpose |
 | :--- | :--- |
-| `slipdex init` | Auto-configure global rules, lifecycle hooks, MCP, `SKILL.md`, and Desktop icon (`--no-mcp`, `--no-hooks`, `--no-desktop`, `--workspace`). |
+| `slipdex init` | Auto-configure global rules, lifecycle hooks, MCP, `SKILL.md`, and Desktop icon (`--no-mcp`, `--no-hooks`, `--no-desktop`, `--memory-lang`, `--workspace`). |
+| `slipdex config` | View or set Slipdex preferences (`--memory-lang en\|native\|tr\|...`; defaults to `en` for compact cross-model recall). |
 | `slipdex radar` | Compile the `~130-token` Session Radar (consented identity, pinned preferences, repo handoff, and category map). |
 | `slipdex taxonomy` | Inspect existing vaults, domain counts, active projects, kinds, and canonical tags. |
 | `slipdex hook session-start\|pre-invocation` | Fast fail-open lifecycle hook handlers for Antigravity (`hooks.json`) and Claude Code (`settings.json`). |

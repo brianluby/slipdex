@@ -7,6 +7,7 @@ import process from 'node:process';
 export const VERSION = '0.3.0';
 export const STORE_FORMAT = '2.0';
 export const DEFAULT_UI_PORT = 4377;
+export const DEFAULT_MEMORY_LANGUAGE = 'en';
 
 export const VALID_KINDS = Object.freeze([
   'fact',
@@ -287,7 +288,131 @@ export function resolveDataPaths(opts = {}) {
     backupsDir: path.join(dataRoot, 'backups'),
     runtimeDir: path.join(dataRoot, 'runtime'),
     catalogPath: path.join(dataRoot, 'catalog.db'),
+    configPath: path.join(dataRoot, 'config.json'),
   };
+}
+
+/**
+ * Normalize memory storage language ('en' default, 'native', or BCP-47 language tag like 'tr', 'de', 'pt-br').
+ * @param {string | undefined | null} raw
+ * @returns {string}
+ */
+export function normalizeMemoryLanguage(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_MEMORY_LANGUAGE;
+  const trimmed = String(raw).trim().toLowerCase();
+  if (!trimmed || trimmed === 'en' || trimmed === 'english' || trimmed === 'default') {
+    return 'en';
+  }
+  if (trimmed === 'native' || trimmed === 'user' || trimmed === 'auto') {
+    return 'native';
+  }
+  if (/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/.test(trimmed)) {
+    return trimmed;
+  }
+  throw new SlipdexError(
+    'INVALID_MEMORY_LANGUAGE',
+    `Invalid memory language "${raw}". Expected "en", "native", or an ISO language code such as "tr", "de", "es", or "ja".`,
+    { status: 422, exitCode: 2 }
+  );
+}
+
+/**
+ * Read persisted Slipdex configuration without creating directories on disk.
+ * @param {{ dataDir?: string, dbPath?: string, env?: NodeJS.ProcessEnv }} [opts]
+ * @returns {{ memoryLanguage: string, configPath: string }}
+ */
+export function readSlipdexConfig(opts = {}) {
+  const paths = resolveDataPaths(opts);
+  try {
+    if (!fs.existsSync(paths.configPath)) {
+      return { memoryLanguage: DEFAULT_MEMORY_LANGUAGE, configPath: paths.configPath };
+    }
+    const stat = fs.lstatSync(paths.configPath);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      return { memoryLanguage: DEFAULT_MEMORY_LANGUAGE, configPath: paths.configPath };
+    }
+    const parsed = JSON.parse(fs.readFileSync(paths.configPath, 'utf8'));
+    const memoryLanguage = normalizeMemoryLanguage(parsed?.memoryLanguage);
+    return { memoryLanguage, configPath: paths.configPath };
+  } catch {
+    return { memoryLanguage: DEFAULT_MEMORY_LANGUAGE, configPath: paths.configPath };
+  }
+}
+
+/**
+ * Persist Slipdex configuration atomically inside the confined dataRoot.
+ * @param {{ memoryLanguage?: string }} patch
+ * @param {{ dataDir?: string, dbPath?: string, env?: NodeJS.ProcessEnv, dryRun?: boolean, offTheRecord?: boolean }} [opts]
+ * @returns {{ memoryLanguage: string, configPath: string, changed: boolean, dryRun: boolean }}
+ */
+export function writeSlipdexConfig(patch = {}, opts = {}) {
+  if (opts.offTheRecord) {
+    throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Configuration writes are blocked while off-the-record is active.', {
+      status: 403,
+      exitCode: 1,
+    });
+  }
+  const paths = resolveDataPaths(opts);
+  if (/^[\\/]{2}/.test(paths.dataRoot)) {
+    throw new SlipdexError('INVALID_PATH', 'Refusing to write config to a network UNC path.', {
+      status: 422,
+      exitCode: 2,
+    });
+  }
+  const current = readSlipdexConfig(opts);
+  const nextMemoryLanguage = patch.memoryLanguage !== undefined
+    ? normalizeMemoryLanguage(patch.memoryLanguage)
+    : current.memoryLanguage;
+  const payloadObj = {
+    memoryLanguage: nextMemoryLanguage,
+  };
+  const nextRaw = `${JSON.stringify(payloadObj, null, 2)}\n`;
+
+  if (opts.dryRun) {
+    const existingRaw = fs.existsSync(paths.configPath) ? fs.readFileSync(paths.configPath, 'utf8') : null;
+    return {
+      memoryLanguage: nextMemoryLanguage,
+      configPath: paths.configPath,
+      changed: existingRaw !== nextRaw,
+      dryRun: true,
+    };
+  }
+
+  fs.mkdirSync(paths.dataRoot, { recursive: true, mode: 0o700 });
+  const realRoot = fs.realpathSync(paths.dataRoot);
+  const target = path.resolve(realRoot, 'config.json');
+  const tmp = path.resolve(realRoot, `.slipdex-config-${process.pid}-${crypto.randomUUID()}.tmp`);
+  if (!target.startsWith(realRoot + path.sep) || !tmp.startsWith(realRoot + path.sep)) {
+    throw new SlipdexError('INVALID_PATH', 'Config path escaped dataRoot confinement.', {
+      status: 422,
+      exitCode: 2,
+    });
+  }
+  if (fs.existsSync(target)) {
+    const st = fs.lstatSync(target);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new SlipdexError('INVALID_PATH', 'Refusing to overwrite non-regular config.json.', {
+        status: 422,
+        exitCode: 2,
+      });
+    }
+    const existingRaw = fs.readFileSync(target, 'utf8');
+    if (existingRaw === nextRaw) {
+      return { memoryLanguage: nextMemoryLanguage, configPath: target, changed: false, dryRun: false };
+    }
+  }
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, nextRaw, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, target);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return { memoryLanguage: nextMemoryLanguage, configPath: target, changed: true, dryRun: false };
 }
 
 /**
