@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS profile_settings (
 
 CREATE TABLE IF NOT EXISTS profile_fields (
   field             TEXT PRIMARY KEY NOT NULL CHECK (field IN
-    ('name','email','age','timezone','location','handles','languages','hardware')),
+    ('name','role','routine','focus','email','age','timezone','location','handles','languages','hardware')),
   value_ciphertext  BLOB,
   shared_json       TEXT CHECK (shared_json IS NULL OR json_valid(shared_json)),
   share_with_agents INTEGER NOT NULL DEFAULT 0 CHECK (share_with_agents IN (0,1)),
@@ -64,9 +64,11 @@ function openSqliteHandle(filePath, { readOnly = false } = {}) {
   if (readOnly) {
     if (!fs.existsSync(filePath)) return null;
     if (IS_BUN) {
-      return new sqliteMod.Database(filePath, { readonly: true, create: false });
+      const db = new sqliteMod.Database(filePath, { readonly: true, create: false });
+      db.exec('PRAGMA busy_timeout = 5000;');
+      return db;
     }
-    return new sqliteMod.DatabaseSync(filePath, { readOnly: true });
+    return new sqliteMod.DatabaseSync(filePath, { readOnly: true, timeout: 5000 });
   }
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -192,7 +194,7 @@ function assertPlainObject(value, field) {
 }
 
 /**
- * Validate and normalize one of the 8 strict profile card fields.
+ * Validate and normalize one of the 11 strict profile card fields.
  * @param {string} field
  * @param {any} value
  */
@@ -209,6 +211,12 @@ export function validateProfileFieldValue(field, value) {
     case 'name':
     case 'location': {
       normalized = assertBoundedString(value, field, 160);
+      break;
+    }
+    case 'role':
+    case 'routine':
+    case 'focus': {
+      normalized = assertBoundedString(value, field, 320);
       break;
     }
     case 'email': {
@@ -419,56 +427,85 @@ export function createProfileStore(opts = {}) {
     }
   }
 
+  function initSchema(db) {
+    const now = Date.now();
+    const existingPf = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'profile_fields'")
+      .get();
+    if (existingPf && typeof existingPf.sql === 'string' && !existingPf.sql.includes("'routine'")) {
+      withImmediateTx(db, () => {
+        db.exec(`
+          CREATE TABLE profile_fields_v2 (
+            field             TEXT PRIMARY KEY NOT NULL CHECK (field IN
+              ('name','role','routine','focus','email','age','timezone','location','handles','languages','hardware')),
+            value_ciphertext  BLOB,
+            shared_json       TEXT CHECK (shared_json IS NULL OR json_valid(shared_json)),
+            share_with_agents INTEGER NOT NULL DEFAULT 0 CHECK (share_with_agents IN (0,1)),
+            version           INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+            updated_at        INTEGER NOT NULL,
+            CHECK ((share_with_agents = 1) = (shared_json IS NOT NULL))
+          ) STRICT;
+          INSERT INTO profile_fields_v2 (field, value_ciphertext, shared_json, share_with_agents, version, updated_at)
+          SELECT field, value_ciphertext, shared_json, share_with_agents, version, updated_at FROM profile_fields;
+          DROP TABLE profile_fields;
+          ALTER TABLE profile_fields_v2 RENAME TO profile_fields;
+        `);
+      });
+    }
+
+    withImmediateTx(db, () => {
+      db.exec(PROFILE_DDL);
+      const cols = db.prepare('PRAGMA table_info(profile_candidates)').all();
+      if (!cols.some((c) => c.name === 'proposed_ciphertext')) {
+        db.exec('ALTER TABLE profile_candidates ADD COLUMN proposed_ciphertext BLOB');
+      }
+      db.prepare('INSERT OR IGNORE INTO profile_settings (id, card_enabled, updated_at) VALUES (1, 0, ?)').run(now);
+      db.prepare(
+        "UPDATE profile_candidates SET proposed_json = 'null', proposed_ciphertext = NULL WHERE status IN ('approved','rejected') AND (proposed_json <> 'null' OR proposed_ciphertext IS NOT NULL)"
+      ).run();
+      const legacyPending = db
+        .prepare(
+          "SELECT candidate_id, field, proposed_json FROM profile_candidates WHERE status = 'pending' AND proposed_ciphertext IS NULL AND proposed_json <> 'null'"
+        )
+        .all();
+      if (legacyPending.length > 0) {
+        const candKey = ensureExclusive32ByteKeyFile(candidateKeyPath, 'PROFILE_KEY_MISSING', 'PROFILE_KEY_CORRUPT');
+        try {
+          const upd = db.prepare(
+            "UPDATE profile_candidates SET proposed_ciphertext = ?, proposed_json = 'null' WHERE candidate_id = ?"
+          );
+          for (const row of legacyPending) {
+            const cipher = encryptAead(
+              Buffer.from(String(row.proposed_json), 'utf8'),
+              candKey,
+              candidateAad(row.candidate_id, row.field)
+            );
+            upd.run(cipher, row.candidate_id);
+          }
+        } finally {
+          zeroBuffer(candKey);
+        }
+      }
+    });
+  }
+
+  function closeQuietly(handle) {
+    try {
+      handle?.close?.();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function ensureWritableDb() {
     if (!rwDb) {
       const candidateDb = openSqliteHandle(dbFilePath, { readOnly: false });
-      const now = Date.now();
       try {
-        withImmediateTx(candidateDb, () => {
-          candidateDb.exec(PROFILE_DDL);
-          const cols = candidateDb.prepare('PRAGMA table_info(profile_candidates)').all();
-          if (!cols.some((c) => c.name === 'proposed_ciphertext')) {
-            candidateDb.exec('ALTER TABLE profile_candidates ADD COLUMN proposed_ciphertext BLOB');
-          }
-          candidateDb
-            .prepare('INSERT OR IGNORE INTO profile_settings (id, card_enabled, updated_at) VALUES (1, 0, ?)')
-            .run(now);
-          candidateDb
-            .prepare(
-              "UPDATE profile_candidates SET proposed_json = 'null', proposed_ciphertext = NULL WHERE status IN ('approved','rejected') AND (proposed_json <> 'null' OR proposed_ciphertext IS NOT NULL)"
-            )
-            .run();
-          const legacyPending = candidateDb
-            .prepare(
-              "SELECT candidate_id, field, proposed_json FROM profile_candidates WHERE status = 'pending' AND proposed_ciphertext IS NULL AND proposed_json <> 'null'"
-            )
-            .all();
-          if (legacyPending.length > 0) {
-            const candKey = ensureExclusive32ByteKeyFile(candidateKeyPath, 'PROFILE_KEY_MISSING', 'PROFILE_KEY_CORRUPT');
-            try {
-              const upd = candidateDb.prepare(
-                "UPDATE profile_candidates SET proposed_ciphertext = ?, proposed_json = 'null' WHERE candidate_id = ?"
-              );
-              for (const row of legacyPending) {
-                const cipher = encryptAead(
-                  Buffer.from(String(row.proposed_json), 'utf8'),
-                  candKey,
-                  candidateAad(row.candidate_id, row.field)
-                );
-                upd.run(cipher, row.candidate_id);
-              }
-            } finally {
-              zeroBuffer(candKey);
-            }
-          }
-        });
+        initSchema(candidateDb);
         rwDb = candidateDb;
       } catch (err) {
-        try {
-          candidateDb.close();
-        } catch {
-          // ignore close error on failed init
-        }
+        closeQuietly(candidateDb);
         throw err;
       }
     }
@@ -491,6 +528,12 @@ export function createProfileStore(opts = {}) {
     const ro = openSqliteHandle(dbFilePath, { readOnly: true });
     if (!ro) return false;
     try {
+      const pfRow = ro
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'profile_fields'")
+        .get();
+      if (pfRow && typeof pfRow.sql === 'string' && !pfRow.sql.includes("'routine'")) {
+        return true;
+      }
       const cols = ro.prepare('PRAGMA table_info(profile_candidates)').all();
       if (cols.length === 0) return false;
       if (!cols.some((c) => c.name === 'proposed_ciphertext')) return true;

@@ -91,6 +91,15 @@ function collectAlreadyHarvestedProvenance(store, ctx) {
   return harvestedKeys;
 }
 
+function inferProjectSlug(segment) {
+  try {
+    return slugifyProject(segment);
+  } catch (error) {
+    if (error instanceof SlipdexError && error.code === 'INVALID_PROJECT_SLUG') return null;
+    throw error;
+  }
+}
+
 function inferDomainFromSignal(text, files = []) {
   const sample = `${text || ''} ${(files || []).join(' ')}`.toLowerCase();
   if (/\b(?:sqlite|fts5|wal|postgres|postgresql|prisma|drizzle|sql|migration|foreign\s+key|schema|query)\b/.test(sample)) {
@@ -164,13 +173,9 @@ export function inferHarvestVault({ explicitVault, explicitProject, filesTouched
     }
 
     if (candidateRepo && candidateRepo.length >= 2) {
-      try {
-        const slug = slugifyProject(candidateRepo);
-        if (slug && slug !== 'global') {
-          counts.set(slug, (counts.get(slug) || 0) + 1);
-        }
-      } catch {
-        // ignore non-slugifiable segment
+      const slug = inferProjectSlug(candidateRepo);
+      if (slug && slug !== 'global') {
+        counts.set(slug, (counts.get(slug) || 0) + 1);
       }
     }
   }
@@ -482,133 +487,137 @@ export function harvestSessions({
   let redactedSecretsCount = 0;
   const harvested = [];
 
-  for (const session of sessions) {
-    const sessionFilesAll = [...new Set(session.turns.flatMap((t) => t.filesTouched || []))];
+  const run = () => {
+    for (const session of sessions) {
+      const sessionFilesAll = [...new Set(session.turns.flatMap((t) => t.filesTouched || []))];
 
-    for (let idx = 0; idx < session.turns.length; idx += 1) {
-      const turnIndex = idx + 1;
-      turnsScanned += 1;
-      const provKey = `${session.sessionId}:${turnIndex}`;
-      if (alreadyHarvested.has(provKey)) {
-        skippedAlreadyHarvested += 1;
-        continue;
-      }
+      for (let idx = 0; idx < session.turns.length; idx += 1) {
+        const turnIndex = idx + 1;
+        turnsScanned += 1;
+        const provKey = `${session.sessionId}:${turnIndex}`;
+        if (alreadyHarvested.has(provKey)) {
+          skippedAlreadyHarvested += 1;
+          continue;
+        }
 
-      const turn = session.turns[idx];
-      const prevTurn = idx > 0 ? session.turns[idx - 1] : null;
-      const combinedFiles = normalizeFiles([
-        ...(turn.filesTouched || []),
-        ...(prevTurn?.filesTouched || []),
-      ]);
+        const turn = session.turns[idx];
+        const prevTurn = idx > 0 ? session.turns[idx - 1] : null;
+        const combinedFiles = normalizeFiles([
+          ...(turn.filesTouched || []),
+          ...(prevTurn?.filesTouched || []),
+        ]);
 
-      const rawCandidate =
-        extractPreferenceFromTurn(turn) ||
-        extractGotchaFromTurn(turn) ||
-        extractDecisionFromTurn(turn);
+        const rawCandidate =
+          extractPreferenceFromTurn(turn) ||
+          extractGotchaFromTurn(turn) ||
+          extractDecisionFromTurn(turn);
 
-      if (!rawCandidate) continue;
+        if (!rawCandidate) continue;
 
-      const { cleaned, secretsRedacted } = scrubCandidateSecrets({
-        ...rawCandidate,
-        files: combinedFiles,
-      });
-      redactedSecretsCount += secretsRedacted;
+        const { cleaned, secretsRedacted } = scrubCandidateSecrets({
+          ...rawCandidate,
+          files: combinedFiles,
+        });
+        redactedSecretsCount += secretsRedacted;
 
-      if (cleaned.text.trim().length < 25) continue;
+        if (cleaned.text.trim().length < 25) continue;
 
-      const targetVault = inferHarvestVault({
-        explicitVault: vault,
-        explicitProject: project,
-        filesTouched: cleaned.files.length > 0 ? cleaned.files : sessionFilesAll,
-      });
+        const targetVault = inferHarvestVault({
+          explicitVault: vault,
+          explicitProject: project,
+          filesTouched: cleaned.files.length > 0 ? cleaned.files : sessionFilesAll,
+        });
 
-      const classification = classifyIngest({
-        text: cleaned.text,
-        title: cleaned.title,
-        targetVault,
-      });
-      if (classification.action === 'reject-mixed' || classification.action === 'route-profile-candidate') {
-        continue;
-      }
+        const classification = classifyIngest({
+          text: cleaned.text,
+          title: cleaned.title,
+          targetVault,
+        });
+        if (classification.action === 'reject-mixed' || classification.action === 'route-profile-candidate') {
+          continue;
+        }
 
-      const domain = inferDomainFromSignal(cleaned.text, cleaned.files);
-      const tags = inferTagsFromSignal(cleaned.kind, domain, cleaned.text, cleaned.files);
-      const runHash = `${classification.targetVault}|${computeSlipHash({ kind: cleaned.kind, domain, text: cleaned.text })}`;
-      if (seenHashesInRun.has(runHash)) {
-        deduplicatedCount += 1;
-        continue;
-      }
-      seenHashesInRun.add(runHash);
-      alreadyHarvested.add(provKey);
+        const domain = inferDomainFromSignal(cleaned.text, cleaned.files);
+        const tags = inferTagsFromSignal(cleaned.kind, domain, cleaned.text, cleaned.files);
+        const runHash = `${classification.targetVault}|${computeSlipHash({ kind: cleaned.kind, domain, text: cleaned.text })}`;
+        if (seenHashesInRun.has(runHash)) {
+          deduplicatedCount += 1;
+          continue;
+        }
+        seenHashesInRun.add(runHash);
+        alreadyHarvested.add(provKey);
 
-      if (dryRun) {
+        if (dryRun) {
+          harvested.push({
+            action: 'preview',
+            sessionId: session.sessionId,
+            turnIndex,
+            harness: session.harness,
+            vault: classification.targetVault,
+            kind: cleaned.kind,
+            domain,
+            title: cleaned.title,
+            text: cleaned.text,
+            fix: cleaned.fix,
+            rationale: cleaned.rationale,
+            tags,
+            files: cleaned.files,
+          });
+          continue;
+        }
+
+        const writeCtx = {
+          ...ctx,
+          provenanceOverride: {
+            sourceSessionId: session.sessionId,
+            sourceHarness: session.harness,
+            sourceTurn: String(turnIndex),
+          },
+        };
+
+        const res = store.rememberSlip(
+          {
+            vault: classification.targetVault,
+            kind: cleaned.kind,
+            domain,
+            title: cleaned.title,
+            text: cleaned.text,
+            fix: cleaned.fix || undefined,
+            rationale: cleaned.rationale || undefined,
+            tags,
+            files: cleaned.files,
+            pinned: cleaned.kind === 'preference',
+          },
+          writeCtx
+        );
+
+        if (res.action === 'inserted') {
+          insertedCount += 1;
+        } else if (res.action === 'dedup-hit') {
+          deduplicatedCount += 1;
+        }
+
         harvested.push({
-          action: 'preview',
+          action: res.action,
+          id: res.slip?.id ?? null,
           sessionId: session.sessionId,
           turnIndex,
           harness: session.harness,
-          vault: classification.targetVault,
+          vault: res.vault,
           kind: cleaned.kind,
           domain,
-          title: cleaned.title,
+          title: res.slip?.title || cleaned.title,
           text: cleaned.text,
           fix: cleaned.fix,
           rationale: cleaned.rationale,
           tags,
           files: cleaned.files,
         });
-        continue;
       }
-
-      const writeCtx = {
-        ...ctx,
-        provenanceOverride: {
-          sourceSessionId: session.sessionId,
-          sourceHarness: session.harness,
-          sourceTurn: String(turnIndex),
-        },
-      };
-
-      const res = store.rememberSlip(
-        {
-          vault: classification.targetVault,
-          kind: cleaned.kind,
-          domain,
-          title: cleaned.title,
-          text: cleaned.text,
-          fix: cleaned.fix || undefined,
-          rationale: cleaned.rationale || undefined,
-          tags,
-          files: cleaned.files,
-          pinned: cleaned.kind === 'preference',
-        },
-        writeCtx
-      );
-
-      if (res.action === 'inserted') {
-        insertedCount += 1;
-      } else if (res.action === 'dedup-hit') {
-        deduplicatedCount += 1;
-      }
-
-      harvested.push({
-        action: res.action,
-        id: res.slip?.id ?? null,
-        sessionId: session.sessionId,
-        turnIndex,
-        harness: session.harness,
-        vault: res.vault,
-        kind: cleaned.kind,
-        domain,
-        title: res.slip?.title || cleaned.title,
-        text: cleaned.text,
-        fix: cleaned.fix,
-        rationale: cleaned.rationale,
-        tags,
-        files: cleaned.files,
-      });
     }
-  }
+  };
+  if (dryRun) run();
+  else store.withDeferredPackSync(run, ctx);
 
   return {
     mode: 'deterministic',
@@ -826,139 +835,143 @@ export function applyHarvestAgentPack({
   let redactedSecretsCount = 0;
   const results = [];
 
-  for (let i = 0; i < rawItems.length; i += 1) {
-    const entry = rawItems[i];
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new SlipdexError('INVALID_HARVEST_ITEM', `Item at index ${i} must be an object.`, {
-        status: 422,
-        exitCode: 2,
-      });
-    }
+  const run = () => {
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const entry = rawItems[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new SlipdexError('INVALID_HARVEST_ITEM', `Item at index ${i} must be an object.`, {
+          status: 422,
+          exitCode: 2,
+        });
+      }
 
-    const sessionId = String(entry.sessionId || '').trim();
-    const turnIndex = Number(entry.turnIndex);
-    const harness = String(entry.harness || 'custom').trim() || 'custom';
-    const kind = String(entry.kind || 'fact').trim().toLowerCase();
+      const sessionId = String(entry.sessionId || '').trim();
+      const turnIndex = Number(entry.turnIndex);
+      const harness = String(entry.harness || 'custom').trim() || 'custom';
+      const kind = String(entry.kind || 'fact').trim().toLowerCase();
 
-    if (!sessionId) {
-      throw new SlipdexError('INVALID_HARVEST_ITEM', `Item at index ${i} is missing "sessionId".`, {
-        status: 422,
-        exitCode: 2,
+      if (!sessionId) {
+        throw new SlipdexError('INVALID_HARVEST_ITEM', `Item at index ${i} is missing "sessionId".`, {
+          status: 422,
+          exitCode: 2,
+        });
+      }
+      if (!Number.isInteger(turnIndex) || turnIndex < 1) {
+        throw new SlipdexError('INVALID_HARVEST_ITEM', `Item at index ${i} requires integer "turnIndex" >= 1.`, {
+          status: 422,
+          exitCode: 2,
+        });
+      }
+      if (!VALID_KINDS.includes(kind)) {
+        throw new SlipdexError(
+          'INVALID_HARVEST_ITEM',
+          `Item at index ${i} has unsupported kind "${entry.kind}" (expected ${VALID_KINDS.join(', ')}).`,
+          { status: 422, exitCode: 2 }
+        );
+      }
+
+      const { cleaned, secretsRedacted } = scrubCandidateSecrets({
+        title: entry.title,
+        text: entry.text,
+        fix: entry.fix,
+        rationale: entry.rationale,
+        files: entry.files,
       });
-    }
-    if (!Number.isInteger(turnIndex) || turnIndex < 1) {
-      throw new SlipdexError('INVALID_HARVEST_ITEM', `Item at index ${i} requires integer "turnIndex" >= 1.`, {
-        status: 422,
-        exitCode: 2,
+      redactedSecretsCount += secretsRedacted;
+
+      if (cleaned.text.trim().length < 15) {
+        throw new SlipdexError(
+          'INVALID_HARVEST_ITEM',
+          `Item at index ${i} requires "text" of at least 15 characters.`,
+          { status: 422, exitCode: 2 }
+        );
+      }
+
+      const provKey = `${sessionId}:${turnIndex}`;
+      if (alreadyHarvested.has(provKey)) {
+        skippedAlreadyHarvested += 1;
+        results.push({
+          action: 'skipped-already-harvested',
+          sessionId,
+          turnIndex,
+          vault: entry.vault ? normalizeVaultName(entry.vault) : 'engineering',
+        });
+        continue;
+      }
+
+      const targetVault = inferHarvestVault({
+        explicitVault: entry.vault || defaultVault,
+        explicitProject: defaultProject,
+        filesTouched: cleaned.files,
       });
-    }
-    if (!VALID_KINDS.includes(kind)) {
-      throw new SlipdexError(
-        'INVALID_HARVEST_ITEM',
-        `Item at index ${i} has unsupported kind "${entry.kind}" (expected ${VALID_KINDS.join(', ')}).`,
-        { status: 422, exitCode: 2 }
+      if (targetVault === 'sealed-journal' || targetVault === 'personal-profile') {
+        throw new SlipdexError(
+          'VAULT_ACCESS_DENIED',
+          `Harvest apply-pack cannot target restricted vault "${targetVault}".`,
+          { status: 403, exitCode: 1 }
+        );
+      }
+
+      const domain = String(entry.domain || inferDomainFromSignal(cleaned.text, cleaned.files)).trim().toLowerCase() || 'general';
+      const tags = normalizeTags(entry.tags || inferTagsFromSignal(kind, domain, cleaned.text, cleaned.files));
+
+      if (dryRun) {
+        results.push({
+          action: 'preview',
+          sessionId,
+          turnIndex,
+          harness,
+          vault: targetVault,
+          kind,
+          domain,
+          title: cleaned.title,
+          text: cleaned.text,
+        });
+        continue;
+      }
+
+      const writeRes = store.rememberSlip(
+        {
+          vault: targetVault,
+          kind,
+          domain,
+          title: cleaned.title,
+          text: cleaned.text,
+          fix: cleaned.fix || undefined,
+          rationale: cleaned.rationale || undefined,
+          tags,
+          files: cleaned.files,
+          pinned: kind === 'preference' && Boolean(entry.pinned),
+        },
+        {
+          ...ctx,
+          provenanceOverride: {
+            sourceSessionId: sessionId,
+            sourceHarness: harness,
+            sourceTurn: String(turnIndex),
+          },
+        }
       );
-    }
 
-    const { cleaned, secretsRedacted } = scrubCandidateSecrets({
-      title: entry.title,
-      text: entry.text,
-      fix: entry.fix,
-      rationale: entry.rationale,
-      files: entry.files,
-    });
-    redactedSecretsCount += secretsRedacted;
+      alreadyHarvested.add(provKey);
+      if (writeRes.action === 'inserted') insertedCount += 1;
+      else if (writeRes.action === 'dedup-hit') deduplicatedCount += 1;
 
-    if (cleaned.text.trim().length < 15) {
-      throw new SlipdexError(
-        'INVALID_HARVEST_ITEM',
-        `Item at index ${i} requires "text" of at least 15 characters.`,
-        { status: 422, exitCode: 2 }
-      );
-    }
-
-    const provKey = `${sessionId}:${turnIndex}`;
-    if (alreadyHarvested.has(provKey)) {
-      skippedAlreadyHarvested += 1;
       results.push({
-        action: 'skipped-already-harvested',
-        sessionId,
-        turnIndex,
-        vault: entry.vault ? normalizeVaultName(entry.vault) : 'engineering',
-      });
-      continue;
-    }
-
-    const targetVault = inferHarvestVault({
-      explicitVault: entry.vault || defaultVault,
-      explicitProject: defaultProject,
-      filesTouched: cleaned.files,
-    });
-    if (targetVault === 'sealed-journal' || targetVault === 'personal-profile') {
-      throw new SlipdexError(
-        'VAULT_ACCESS_DENIED',
-        `Harvest apply-pack cannot target restricted vault "${targetVault}".`,
-        { status: 403, exitCode: 1 }
-      );
-    }
-
-    const domain = String(entry.domain || inferDomainFromSignal(cleaned.text, cleaned.files)).trim().toLowerCase() || 'general';
-    const tags = normalizeTags(entry.tags || inferTagsFromSignal(kind, domain, cleaned.text, cleaned.files));
-
-    if (dryRun) {
-      results.push({
-        action: 'preview',
+        action: writeRes.action,
+        id: writeRes.slip?.id ?? null,
         sessionId,
         turnIndex,
         harness,
-        vault: targetVault,
+        vault: writeRes.vault,
         kind,
         domain,
-        title: cleaned.title,
-        text: cleaned.text,
+        title: writeRes.slip?.title || cleaned.title,
       });
-      continue;
     }
-
-    const writeRes = store.rememberSlip(
-      {
-        vault: targetVault,
-        kind,
-        domain,
-        title: cleaned.title,
-        text: cleaned.text,
-        fix: cleaned.fix || undefined,
-        rationale: cleaned.rationale || undefined,
-        tags,
-        files: cleaned.files,
-        pinned: kind === 'preference' && Boolean(entry.pinned),
-      },
-      {
-        ...ctx,
-        provenanceOverride: {
-          sourceSessionId: sessionId,
-          sourceHarness: harness,
-          sourceTurn: String(turnIndex),
-        },
-      }
-    );
-
-    alreadyHarvested.add(provKey);
-    if (writeRes.action === 'inserted') insertedCount += 1;
-    else if (writeRes.action === 'dedup-hit') deduplicatedCount += 1;
-
-    results.push({
-      action: writeRes.action,
-      id: writeRes.slip?.id ?? null,
-      sessionId,
-      turnIndex,
-      harness,
-      vault: writeRes.vault,
-      kind,
-      domain,
-      title: writeRes.slip?.title || cleaned.title,
-    });
-  }
+  };
+  if (dryRun) run();
+  else store.withDeferredPackSync(run, ctx);
 
   return {
     mode: 'apply-pack',

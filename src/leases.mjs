@@ -21,6 +21,8 @@ const MAX_TTL_MS = 86_400_000;
 const DEFAULT_LEASE_TTL_MS = 1_800_000;
 const DEFAULT_OTR_TTL_MS = 14_400_000;
 
+const MAX_HOOK_SESSIONS = 64;
+
 const LEASES_DDL = `
 CREATE TABLE IF NOT EXISTS leases (
   lease_id    TEXT PRIMARY KEY NOT NULL,
@@ -52,6 +54,18 @@ CREATE TABLE IF NOT EXISTS lease_meta (
   key   TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS hook_sessions (
+  session_id             TEXT PRIMARY KEY NOT NULL,
+  radar_injected         INTEGER NOT NULL DEFAULT 0 CHECK (radar_injected IN (0,1)),
+  baseline_revisions     INTEGER,
+  last_nudged_invocation INTEGER NOT NULL DEFAULT 0,
+  user_turn_count        INTEGER NOT NULL DEFAULT 0,
+  last_prompt_hash       TEXT,
+  updated_at             INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_hook_sessions_updated ON hook_sessions(updated_at);
 `;
 
 // Static WinForms out-of-band approval dialog; dynamic values arrive exclusively via environment variables.
@@ -519,6 +533,29 @@ export function createLeaseManager(opts = {}) {
     }
   }
 
+  function openSqliteHandle(filePath, { readOnly = false } = {}) {
+    if (IS_BUN) {
+      const db = new sqliteMod.Database(filePath, readOnly ? { readonly: true, create: false } : { create: true });
+      db.exec('PRAGMA busy_timeout = 5000;');
+      return db;
+    }
+    return new sqliteMod.DatabaseSync(
+      filePath,
+      readOnly ? { readOnly: true, timeout: 5000 } : { timeout: 5000 }
+    );
+  }
+
+  function initSchema(db) {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+    withImmediateTx(db, () => {
+      db.exec(LEASES_DDL);
+      const cols = db.prepare('PRAGMA table_info(leases)').all();
+      if (!cols.some((c) => c.name === 'wrapped_key')) {
+        db.exec('ALTER TABLE leases ADD COLUMN wrapped_key BLOB');
+      }
+    });
+  }
+
   function withLeasesDb({ readOnly = false } = {}, fn) {
     if (readOnly && !fs.existsSync(leasesFilePath)) {
       return null;
@@ -526,19 +563,10 @@ export function createLeaseManager(opts = {}) {
     if (!readOnly) {
       fs.mkdirSync(path.dirname(leasesFilePath), { recursive: true, mode: 0o700 });
     }
-    const db = IS_BUN
-      ? new sqliteMod.Database(leasesFilePath, readOnly ? { readonly: true, create: false } : { create: true })
-      : new sqliteMod.DatabaseSync(leasesFilePath, readOnly ? { readOnly: true } : {});
+    const db = openSqliteHandle(leasesFilePath, { readOnly });
     try {
       if (!readOnly) {
-        db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
-        withImmediateTx(db, () => {
-          db.exec(LEASES_DDL);
-          const cols = db.prepare('PRAGMA table_info(leases)').all();
-          if (!cols.some((c) => c.name === 'wrapped_key')) {
-            db.exec('ALTER TABLE leases ADD COLUMN wrapped_key BLOB');
-          }
-        });
+        initSchema(db);
         migrateLegacyJsonIntoDb(db);
       } else {
         db.exec('PRAGMA busy_timeout = 5000;');
@@ -1293,12 +1321,173 @@ export function createLeaseManager(opts = {}) {
     }
   }
 
+  function getHookSessionState(sessionId) {
+    const sid = sessionId && String(sessionId).trim() ? String(sessionId).trim().slice(0, 128) : '';
+    if (!sid || !fs.existsSync(leasesFilePath)) {
+      return null;
+    }
+    try {
+      return withLeasesDb({ readOnly: true }, (db) => {
+        try {
+          const row = db
+            .prepare(
+              `SELECT session_id, radar_injected, baseline_revisions, last_nudged_invocation,
+                      user_turn_count, last_prompt_hash, updated_at
+               FROM hook_sessions
+               WHERE session_id = ?`
+            )
+            .get(sid);
+          if (!row) return null;
+          return {
+            sessionId: String(row.session_id),
+            radarInjected: Number(row.radar_injected) === 1,
+            baselineRevisions:
+              row.baseline_revisions === null || row.baseline_revisions === undefined
+                ? null
+                : Number(row.baseline_revisions),
+            lastNudgedInvocation: Number(row.last_nudged_invocation || 0),
+            userTurnCount: Number(row.user_turn_count || 0),
+            lastPromptHash:
+              row.last_prompt_hash === null || row.last_prompt_hash === undefined
+                ? null
+                : String(row.last_prompt_hash),
+            updatedAt: Number(row.updated_at || 0),
+          };
+        } catch {
+          // intentional: pre-upgrade read-only leases.db may not yet contain hook_sessions
+          return null;
+        }
+      });
+    } catch {
+      // intentional: hook session state lookup must fail open without breaking callers
+      return null;
+    }
+  }
+
+  function upsertHookSessionState(sessionId, patch = {}, opts = {}) {
+    const sid = sessionId && String(sessionId).trim() ? String(sessionId).trim().slice(0, 128) : '';
+    if (!sid) {
+      return false;
+    }
+    const callEnv = opts?.env || undefined;
+    if (
+      isOffTheRecord(undefined, opts) ||
+      isOffTheRecord(callEnv, { ...opts, sessionId: opts?.sessionId || sid })
+    ) {
+      return false;
+    }
+
+    const written = withLeasesDb({ readOnly: false }, (db) => {
+      return withImmediateTx(db, () => {
+        const now = Date.now();
+        const activeOtr = db
+          .prepare(
+            `SELECT 1 FROM otr_sessions
+             WHERE expires_at > ? AND (session_id = '*' OR session_id = ?)
+             LIMIT 1`
+          )
+          .get(now, sid);
+        if (activeOtr) {
+          return false;
+        }
+
+        const existing = db
+          .prepare(
+            `SELECT radar_injected, baseline_revisions, last_nudged_invocation,
+                    user_turn_count, last_prompt_hash, updated_at
+             FROM hook_sessions
+             WHERE session_id = ?`
+          )
+          .get(sid);
+
+        const rawRadar = patch.radarInjected ?? patch.radar_injected;
+        const radarInjected =
+          rawRadar !== undefined ? (rawRadar ? 1 : 0) : (existing ? Number(existing.radar_injected) : 0);
+
+        const hasBaseline =
+          Object.hasOwn(patch, 'baselineRevisions') || Object.hasOwn(patch, 'baseline_revisions');
+        const rawBaseline = Object.hasOwn(patch, 'baselineRevisions')
+          ? patch.baselineRevisions
+          : patch.baseline_revisions;
+        const baselineRevisions = hasBaseline
+          ? (rawBaseline === null || rawBaseline === undefined || !Number.isFinite(Number(rawBaseline))
+              ? null
+              : Math.trunc(Number(rawBaseline)))
+          : (existing && existing.baseline_revisions !== null && existing.baseline_revisions !== undefined
+              ? Math.trunc(Number(existing.baseline_revisions))
+              : null);
+
+        const rawLastNudged = patch.lastNudgedInvocation ?? patch.last_nudged_invocation;
+        const lastNudgedInvocation =
+          rawLastNudged !== undefined && Number.isFinite(Number(rawLastNudged))
+            ? Math.max(0, Math.trunc(Number(rawLastNudged)))
+            : (existing ? Number(existing.last_nudged_invocation || 0) : 0);
+
+        const rawTurnCount = patch.userTurnCount ?? patch.user_turn_count;
+        const userTurnCount =
+          rawTurnCount !== undefined && Number.isFinite(Number(rawTurnCount))
+            ? Math.max(0, Math.trunc(Number(rawTurnCount)))
+            : (existing ? Number(existing.user_turn_count || 0) : 0);
+
+        const hasPromptHash =
+          Object.hasOwn(patch, 'lastPromptHash') || Object.hasOwn(patch, 'last_prompt_hash');
+        const rawPromptHash = Object.hasOwn(patch, 'lastPromptHash')
+          ? patch.lastPromptHash
+          : patch.last_prompt_hash;
+        const lastPromptHash = hasPromptHash
+          ? (rawPromptHash === null || rawPromptHash === undefined || rawPromptHash === ''
+              ? null
+              : String(rawPromptHash))
+          : (existing && existing.last_prompt_hash !== null && existing.last_prompt_hash !== undefined
+              ? String(existing.last_prompt_hash)
+              : null);
+
+        const rawUpdated = patch.updatedAt ?? patch.updated_at;
+        const updatedAt =
+          rawUpdated !== undefined && Number.isFinite(Number(rawUpdated))
+            ? Math.trunc(Number(rawUpdated))
+            : now;
+
+        db.prepare(
+          `INSERT OR REPLACE INTO hook_sessions
+           (session_id, radar_injected, baseline_revisions, last_nudged_invocation, user_turn_count, last_prompt_hash, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          sid,
+          radarInjected,
+          baselineRevisions,
+          lastNudgedInvocation,
+          userTurnCount,
+          lastPromptHash,
+          updatedAt
+        );
+
+        const totalRows = Number(db.prepare('SELECT COUNT(*) AS c FROM hook_sessions').get()?.c ?? 0);
+        if (totalRows > MAX_HOOK_SESSIONS) {
+          db.prepare(
+            `DELETE FROM hook_sessions
+             WHERE session_id IN (
+               SELECT session_id FROM hook_sessions
+               ORDER BY updated_at DESC, session_id DESC
+               LIMIT -1 OFFSET ?
+             )`
+          ).run(MAX_HOOK_SESSIONS);
+        }
+        return true;
+      });
+    });
+
+    return Boolean(written);
+  }
+
   return {
     leasesPath: leasesFilePath,
     isOffTheRecord,
     assertWritableForSession,
     startOffTheRecordSession,
     stopOffTheRecordSession,
+    getHookSessionState,
+    upsertHookSessionState,
     grantLease,
     withWriteBarrier,
     checkAccess,

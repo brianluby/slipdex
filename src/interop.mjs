@@ -532,230 +532,236 @@ export function importExternal({
   const seenDryNativeKeys = new Map();
   const resolved = new Map();
   const proposedItems = new Map();
+  const existingSlipsFor = (name) => {
+    try {
+      return listSlips(store, name, ingestion);
+    } catch (error) {
+      if (error instanceof SlipdexError && [403, 404].includes(error.status)) return [];
+      throw error;
+    }
+  };
   const hashesFor = (name) => {
     if (!active.has(name)) {
-      let existing = [];
-      try {
-        existing = listSlips(store, name, ingestion);
-      } catch (error) {
-        if (!(error instanceof SlipdexError) || ![403, 404].includes(error.status)) throw error;
-      }
-      active.set(name, new Map(existing.map((slip) => [computeSlipHash(slip), slip.id])));
+      active.set(name, new Map(existingSlipsFor(name).map((slip) => [computeSlipHash(slip), slip.id])));
     }
     return active.get(name);
   };
-  for (const [index, item] of items.entries()) {
-    if (item.field) {
-      if (dryRun === true || profileStore?.queueCandidate) {
-        if (dryRun !== true) profileStore.queueCandidate({
-          field: item.field,
-          proposedValue: item.proposedValue,
-          sourceSessionId: ctx.sessionId,
-          sourceHarness: format,
-          offTheRecord: Boolean(ctx.offTheRecord),
-          sessionId: ctx.sessionId,
-        });
-        report.profileCandidates++;
-        report.preview.push({ field: item.field, action: 'profile-candidate' });
-      } else warnings.push('Skipped a profile field because no profile store is available.');
-      continue;
-    }
-    const routing = routePreview(item, vault);
-    const entry = { title: previewText(item.title), text: previewText(item.text), vault: routing.vault };
-    const history = extractCandidateHistory(item);
-    const isNative = isNativeRestoreCandidate(item, history) && typeof store.restoreNativeSlip === 'function';
-    const hash = computeSlipHash(item);
-
-    if (dryRun === true && isNative && !routing.profile) {
-      const importKey = computeCandidateImportKey(item, vault, history, index);
-      const previewRes =
-        typeof store.previewNativeRestore === 'function'
-          ? store.previewNativeRestore(
-              itemInput(item, vault, allowSecret === true, {
-                revisions: history,
-                origin: item.origins[0] ?? null,
-                createdAt: item.createdAt,
-                updatedAt: item.updatedAt,
-                repeatCount: item.repeatCount,
-                importKey,
-                importScope: item.exportScope ?? null,
-                acceptedAncestry: item.acceptedAncestry ?? [],
-              }),
-              originContext(ingestion, item.origins[0])
-            )
-          : {
-              action: 'inserted',
-              vault: routing.vault,
-              leaseScopeId: '',
-              sourceScopeId: item.exportScope ?? '',
-              incomingRevFps: [`fp-${index}`],
-              projectedRevFps: [`fp-${index}`],
-              acceptedAncestry: item.acceptedAncestry ?? [],
-              slip: { id: `preview-${index}`, state: item.state || 'active' },
-            };
-      const routedVault = previewRes.vault ?? routing.vault;
-      if (previewRes.action === 'profile-candidate') {
-        report.profileCandidates++;
-        report.preview.push({ vault: routedVault, action: 'profile-candidate' });
+  const run = () => {
+    for (const [index, item] of items.entries()) {
+      if (item.field) {
+        if (dryRun === true || profileStore?.queueCandidate) {
+          if (dryRun !== true) profileStore.queueCandidate({
+            field: item.field,
+            proposedValue: item.proposedValue,
+            sourceSessionId: ctx.sessionId,
+            sourceHarness: format,
+            offTheRecord: Boolean(ctx.offTheRecord),
+            sessionId: ctx.sessionId,
+          });
+          report.profileCandidates++;
+          report.preview.push({ field: item.field, action: 'profile-candidate' });
+        } else warnings.push('Skipped a profile field because no profile store is available.');
         continue;
       }
-      const nextRevFps = previewRes.incomingRevFps || [`fp-${index}`];
-      const nextHistoryFp = createHash('sha256').update(JSON.stringify(nextRevFps), 'utf8').digest('hex').slice(0, 24);
-      const dryMapKey = `${routedVault}\0${previewRes.leaseScopeId || ''}\0${previewRes.sourceScopeId || ''}\0${importKey}`;
-      if (seenDryNativeKeys.has(dryMapKey)) {
-        const prior = seenDryNativeKeys.get(dryMapKey);
-        let prevIsPrefixOfNext =
-          prior.revFps.length <= nextRevFps.length &&
-          prior.revFps.every((fp, idx) => fp === nextRevFps[idx]);
-        let nextIsPrefixOfPrev =
-          nextRevFps.length <= prior.revFps.length &&
-          nextRevFps.every((fp, idx) => fp === prior.revFps[idx]);
-        let ffSliceStart = prior.revFps.length;
+      const routing = routePreview(item, vault);
+      const entry = { title: previewText(item.title), text: previewText(item.text), vault: routing.vault };
+      const history = extractCandidateHistory(item);
+      const isNative = isNativeRestoreCandidate(item, history) && typeof store.restoreNativeSlip === 'function';
+      const hash = computeSlipHash(item);
 
-        if (!prevIsPrefixOfNext && !nextIsPrefixOfPrev && Array.isArray(prior.acceptedAncestry)) {
-          for (const acc of prior.acceptedAncestry) {
-            if (acc.historyFp === nextHistoryFp) {
-              nextIsPrefixOfPrev = true;
-              break;
-            }
-            const appliedRev = Number(acc.appliedRev);
-            const accFps = acc.revFps;
-            if (
-              Array.isArray(accFps) &&
-              accFps.length > 0 &&
-              appliedRev >= 1 &&
-              appliedRev <= prior.revFps.length &&
-              accFps.length <= nextRevFps.length &&
-              accFps.every((fp, idx) => fp === nextRevFps[idx])
-            ) {
-              const localPost = prior.revFps.slice(appliedRev);
-              const incomingPost = nextRevFps.slice(accFps.length);
-              if (incomingPost.length <= localPost.length && incomingPost.every((fp, idx) => fp === localPost[idx])) {
+      if (dryRun === true && isNative && !routing.profile) {
+        const importKey = computeCandidateImportKey(item, vault, history, index);
+        const previewRes =
+          typeof store.previewNativeRestore === 'function'
+            ? store.previewNativeRestore(
+                itemInput(item, vault, allowSecret === true, {
+                  revisions: history,
+                  origin: item.origins[0] ?? null,
+                  createdAt: item.createdAt,
+                  updatedAt: item.updatedAt,
+                  repeatCount: item.repeatCount,
+                  importKey,
+                  importScope: item.exportScope ?? null,
+                  acceptedAncestry: item.acceptedAncestry ?? [],
+                }),
+                originContext(ingestion, item.origins[0])
+              )
+            : {
+                action: 'inserted',
+                vault: routing.vault,
+                leaseScopeId: '',
+                sourceScopeId: item.exportScope ?? '',
+                incomingRevFps: [`fp-${index}`],
+                projectedRevFps: [`fp-${index}`],
+                acceptedAncestry: item.acceptedAncestry ?? [],
+                slip: { id: `preview-${index}`, state: item.state || 'active' },
+              };
+        const routedVault = previewRes.vault ?? routing.vault;
+        if (previewRes.action === 'profile-candidate') {
+          report.profileCandidates++;
+          report.preview.push({ vault: routedVault, action: 'profile-candidate' });
+          continue;
+        }
+        const nextRevFps = previewRes.incomingRevFps || [`fp-${index}`];
+        const nextHistoryFp = createHash('sha256').update(JSON.stringify(nextRevFps), 'utf8').digest('hex').slice(0, 24);
+        const dryMapKey = `${routedVault}\0${previewRes.leaseScopeId || ''}\0${previewRes.sourceScopeId || ''}\0${importKey}`;
+        if (seenDryNativeKeys.has(dryMapKey)) {
+          const prior = seenDryNativeKeys.get(dryMapKey);
+          let prevIsPrefixOfNext =
+            prior.revFps.length <= nextRevFps.length &&
+            prior.revFps.every((fp, idx) => fp === nextRevFps[idx]);
+          let nextIsPrefixOfPrev =
+            nextRevFps.length <= prior.revFps.length &&
+            nextRevFps.every((fp, idx) => fp === prior.revFps[idx]);
+          let ffSliceStart = prior.revFps.length;
+
+          if (!prevIsPrefixOfNext && !nextIsPrefixOfPrev && Array.isArray(prior.acceptedAncestry)) {
+            for (const acc of prior.acceptedAncestry) {
+              if (acc.historyFp === nextHistoryFp) {
                 nextIsPrefixOfPrev = true;
                 break;
               }
-              if (localPost.length < incomingPost.length && localPost.every((fp, idx) => fp === incomingPost[idx])) {
-                prevIsPrefixOfNext = true;
-                ffSliceStart = accFps.length + localPost.length;
-                break;
+              const appliedRev = Number(acc.appliedRev);
+              const accFps = acc.revFps;
+              if (
+                Array.isArray(accFps) &&
+                accFps.length > 0 &&
+                appliedRev >= 1 &&
+                appliedRev <= prior.revFps.length &&
+                accFps.length <= nextRevFps.length &&
+                accFps.every((fp, idx) => fp === nextRevFps[idx])
+              ) {
+                const localPost = prior.revFps.slice(appliedRev);
+                const incomingPost = nextRevFps.slice(accFps.length);
+                if (incomingPost.length <= localPost.length && incomingPost.every((fp, idx) => fp === localPost[idx])) {
+                  nextIsPrefixOfPrev = true;
+                  break;
+                }
+                if (localPost.length < incomingPost.length && localPost.every((fp, idx) => fp === incomingPost[idx])) {
+                  prevIsPrefixOfNext = true;
+                  ffSliceStart = accFps.length + localPost.length;
+                  break;
+                }
               }
             }
           }
-        }
 
-        const isIntraBatchDivergent = !prevIsPrefixOfNext && !nextIsPrefixOfPrev;
-        const isLockedAgentAdvance =
-          !nextIsPrefixOfPrev && effectiveActor === 'agent' && (prior.humanVerified || prior.legacyLocked);
-        if (isIntraBatchDivergent || isLockedAgentAdvance) {
-          warnings.push('An imported slip was queued as a proposal.');
-          proposedItems.set(item, null);
+          const isIntraBatchDivergent = !prevIsPrefixOfNext && !nextIsPrefixOfPrev;
+          const isLockedAgentAdvance =
+            !nextIsPrefixOfPrev && effectiveActor === 'agent' && (prior.humanVerified || prior.legacyLocked);
+          if (isIntraBatchDivergent || isLockedAgentAdvance) {
+            warnings.push('An imported slip was queued as a proposal.');
+            proposedItems.set(item, null);
+            resolved.set(item, { vault: routedVault, id: prior.id });
+            report.preview.push({ ...entry, vault: routedVault, action: 'proposed' });
+            continue;
+          }
+          if (prevIsPrefixOfNext && nextRevFps.length > ffSliceStart) {
+            prior.revFps = [...prior.revFps, ...nextRevFps.slice(ffSliceStart)];
+          }
+          if (item.humanVerified && (effectiveActor === 'human' || effectiveActor === 'import')) {
+            prior.humanVerified = true;
+          }
+          if (item.legacyLocked && (effectiveActor === 'human' || effectiveActor === 'import' || effectiveActor === 'legacy')) {
+            prior.legacyLocked = true;
+          }
+          report.deduplicated++;
           resolved.set(item, { vault: routedVault, id: prior.id });
-          report.preview.push({ ...entry, vault: routedVault, action: 'proposed' });
+          report.preview.push({ ...entry, vault: routedVault, action: 'dedup-hit' });
           continue;
         }
-        if (prevIsPrefixOfNext && nextRevFps.length > ffSliceStart) {
-          prior.revFps = [...prior.revFps, ...nextRevFps.slice(ffSliceStart)];
+        const previewId = previewRes.slip?.id ?? `preview-${index}`;
+        seenDryNativeKeys.set(dryMapKey, {
+          id: previewId,
+          revFps: previewRes.projectedRevFps || nextRevFps,
+          acceptedAncestry: Array.isArray(previewRes.acceptedAncestry) ? [...previewRes.acceptedAncestry] : [],
+          humanVerified: Boolean(previewRes.slip?.humanVerified),
+          legacyLocked: Boolean(previewRes.slip?.legacyLocked),
+        });
+        if (previewRes.action === 'inserted') report.imported++;
+        if (previewRes.action === 'dedup-hit') report.deduplicated++;
+        if (previewRes.action === 'proposed') {
+          warnings.push('An imported slip was queued as a proposal.');
+          proposedItems.set(item, null);
         }
-        if (item.humanVerified && (effectiveActor === 'human' || effectiveActor === 'import')) {
-          prior.humanVerified = true;
-        }
-        if (item.legacyLocked && (effectiveActor === 'human' || effectiveActor === 'import' || effectiveActor === 'legacy')) {
-          prior.legacyLocked = true;
-        }
-        report.deduplicated++;
-        resolved.set(item, { vault: routedVault, id: prior.id });
-        report.preview.push({ ...entry, vault: routedVault, action: 'dedup-hit' });
+        resolved.set(item, { vault: routedVault, id: previewId });
+        report.preview.push({ ...entry, vault: routedVault, action: previewRes.action });
         continue;
       }
-      const previewId = previewRes.slip?.id ?? `preview-${index}`;
-      seenDryNativeKeys.set(dryMapKey, {
-        id: previewId,
-        revFps: previewRes.projectedRevFps || nextRevFps,
-        acceptedAncestry: Array.isArray(previewRes.acceptedAncestry) ? [...previewRes.acceptedAncestry] : [],
-        humanVerified: Boolean(previewRes.slip?.humanVerified),
-        legacyLocked: Boolean(previewRes.slip?.legacyLocked),
-      });
-      if (previewRes.action === 'inserted') report.imported++;
-      if (previewRes.action === 'dedup-hit') report.deduplicated++;
-      if (previewRes.action === 'proposed') {
-        warnings.push('An imported slip was queued as a proposal.');
-        proposedItems.set(item, null);
-      }
-      resolved.set(item, { vault: routedVault, id: previewId });
-      report.preview.push({ ...entry, vault: routedVault, action: previewRes.action });
-      continue;
-    }
 
-    const hashes = dryRun === true && !routing.profile ? hashesFor(routing.vault) : null;
-    if (dryRun === true && (item.state || 'active') === 'active' && hashes?.has(hash)) {
-      report.deduplicated++;
-      resolved.set(item, { vault: routing.vault, id: hashes.get(hash) });
-      report.preview.push({ ...entry, action: 'dedup-hit' });
-      continue;
-    }
-    const result = dryRun === true
-      ? { action: routing.profile ? 'profile-candidate' : 'inserted', vault: routing.vault, slip: { id: `preview-${index}`, state: item.state || 'active' } }
-      : rememberCandidate(store, item, vault, allowSecret === true, ingestion, index);
-    const routedVault = result.vault ?? routing.vault;
-    if (result.action === 'profile-candidate') {
-      report.profileCandidates++;
-      report.preview.push({ vault: routedVault, action: result.action });
-      continue;
-    }
-    if (result.action === 'inserted') report.imported++;
-    if (result.action === 'dedup-hit') report.deduplicated++;
-    if (result.action === 'proposed') {
-      warnings.push('An imported slip was queued as a proposal.');
-      proposedItems.set(item, result.proposal?.proposalId ?? null);
-    }
-    if (result.slip?.id != null) {
-      if (dryRun === true && (result.slip.state || 'active') === 'active') {
-        hashesFor(routedVault).set(hash, result.slip.id);
+      const hashes = dryRun === true && !routing.profile ? hashesFor(routing.vault) : null;
+      if (dryRun === true && (item.state || 'active') === 'active' && hashes?.has(hash)) {
+        report.deduplicated++;
+        resolved.set(item, { vault: routing.vault, id: hashes.get(hash) });
+        report.preview.push({ ...entry, action: 'dedup-hit' });
+        continue;
       }
-      resolved.set(item, { vault: routedVault, id: result.slip.id });
-    }
-    report.preview.push({ ...entry, vault: routedVault, action: result.action });
-  }
-  const importedEdges = new Set();
-  for (const edge of resolveEdges(items, edges, root)) {
-    const from = resolved.get(edge.from);
-    const to = resolved.get(edge.to);
-    if (!from || !to || from.vault !== to.vault || from.id === to.id) {
-      warnings.push('Skipped an edge without two distinct slips in the same vault.');
-      continue;
-    }
-    if (proposedItems.has(edge.from) || proposedItems.has(edge.to)) {
-      const propFrom = proposedItems.get(edge.from) || null;
-      const propTo = proposedItems.get(edge.to) || null;
-      const primaryProp = propFrom || propTo;
-      const companionProp = propFrom && propTo && propFrom !== propTo ? propTo : null;
-      if (dryRun !== true && primaryProp && typeof store.attachDeferredProposalEdge === 'function') {
-        store.attachDeferredProposalEdge(
-          from.vault,
-          primaryProp,
-          {
-            proposalIdB: companionProp,
-            fromId: from.id,
-            toId: to.id,
-            edgeKind: edge.kind,
-            label: edge.label,
-            validFrom: edge.validFrom,
-            validUntil: edge.validUntil,
-          },
-          ingestion
-        );
+      const result = dryRun === true
+        ? { action: routing.profile ? 'profile-candidate' : 'inserted', vault: routing.vault, slip: { id: `preview-${index}`, state: item.state || 'active' } }
+        : rememberCandidate(store, item, vault, allowSecret === true, ingestion, index);
+      const routedVault = result.vault ?? routing.vault;
+      if (result.action === 'profile-candidate') {
+        report.profileCandidates++;
+        report.preview.push({ vault: routedVault, action: result.action });
+        continue;
       }
-      warnings.push('Deferred an edge referencing a slip with a pending proposal.');
-      continue;
+      if (result.action === 'inserted') report.imported++;
+      if (result.action === 'dedup-hit') report.deduplicated++;
+      if (result.action === 'proposed') {
+        warnings.push('An imported slip was queued as a proposal.');
+        proposedItems.set(item, result.proposal?.proposalId ?? null);
+      }
+      if (result.slip?.id != null) {
+        if (dryRun === true && (result.slip.state || 'active') === 'active') {
+          hashesFor(routedVault).set(hash, result.slip.id);
+        }
+        resolved.set(item, { vault: routedVault, id: result.slip.id });
+      }
+      report.preview.push({ ...entry, vault: routedVault, action: result.action });
     }
-    const key = JSON.stringify([from.vault, from.id, to.id, edge.kind]);
-    if (importedEdges.has(key)) continue;
-    importedEdges.add(key);
-    if (dryRun !== true) store.linkSlips(from.vault, {
-      fromId: from.id, toId: to.id, edgeKind: edge.kind, label: edge.label, validFrom: edge.validFrom, validUntil: edge.validUntil,
-    }, ingestion);
-    report.edgesImported++;
-  }
+    const importedEdges = new Set();
+    for (const edge of resolveEdges(items, edges, root)) {
+      const from = resolved.get(edge.from);
+      const to = resolved.get(edge.to);
+      if (!from || !to || from.vault !== to.vault || from.id === to.id) {
+        warnings.push('Skipped an edge without two distinct slips in the same vault.');
+        continue;
+      }
+      if (proposedItems.has(edge.from) || proposedItems.has(edge.to)) {
+        const propFrom = proposedItems.get(edge.from) || null;
+        const propTo = proposedItems.get(edge.to) || null;
+        const primaryProp = propFrom || propTo;
+        const companionProp = propFrom && propTo && propFrom !== propTo ? propTo : null;
+        if (dryRun !== true && primaryProp && typeof store.attachDeferredProposalEdge === 'function') {
+          store.attachDeferredProposalEdge(
+            from.vault,
+            primaryProp,
+            {
+              proposalIdB: companionProp,
+              fromId: from.id,
+              toId: to.id,
+              edgeKind: edge.kind,
+              label: edge.label,
+              validFrom: edge.validFrom,
+              validUntil: edge.validUntil,
+            },
+            ingestion
+          );
+        }
+        warnings.push('Deferred an edge referencing a slip with a pending proposal.');
+        continue;
+      }
+      const key = JSON.stringify([from.vault, from.id, to.id, edge.kind]);
+      if (importedEdges.has(key)) continue;
+      importedEdges.add(key);
+      if (dryRun !== true) store.linkSlips(from.vault, {
+        fromId: from.id, toId: to.id, edgeKind: edge.kind, label: edge.label, validFrom: edge.validFrom, validUntil: edge.validUntil,
+      }, ingestion);
+      report.edgesImported++;
+    }  };
+  if (dryRun === true) run();
+  else store.withDeferredPackSync(run, ingestion);
+
   return report;
 }
 

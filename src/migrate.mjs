@@ -19,6 +19,7 @@ import {
   CATALOG_DDL,
   VAULT_CHECKSUM,
   VAULT_DDL,
+  ftsIndexText,
   makeVaultId,
 } from './store.mjs';
 import { createLeaseManager } from './leases.mjs';
@@ -300,7 +301,7 @@ function parseHandoffEpoch(rawText) {
       if (Number.isFinite(parsed)) return parsed;
     }
   } catch {
-    // ignore unparseable timestamp
+    return 0;
   }
   return 0;
 }
@@ -317,12 +318,7 @@ function collectLegacyHandoffPlan(sourceHandoffsDir, targetHandoffsDir, { mergeE
     const srcFile = path.join(sourceHandoffsDir, entry);
     if (!fs.statSync(srcFile).isFile()) continue;
     const baseName = path.basename(entry, '.json');
-    let slug = 'global';
-    try {
-      slug = slugifyProject(baseName);
-    } catch {
-      slug = 'global';
-    }
+    const slug = trySlugifyProject(baseName) ?? 'global';
     if (seenSlugs.has(slug)) {
       throw new SlipdexError(
         'MIGRATION_HANDOFF_CONFLICT',
@@ -420,11 +416,76 @@ function publishStagedHandoffs(plan, staged, { mergeExisting = false } = {}) {
   return plan.length;
 }
 
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  const chunk = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    let bytes;
+    while ((bytes = fs.readSync(fd, chunk)) > 0) {
+      hash.update(chunk.subarray(0, bytes));
+    }
+    return hash.digest();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function backupLegacyDatabase(source, backupsDir) {
+  const snapshot = path.join(backupsDir, `.brain-v1-${crypto.randomUUID()}.tmp`);
+  onlineBackup(source, snapshot);
+  try {
+    const digest = sha256File(snapshot);
+    const backups = fs.readdirSync(backupsDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /^brain-v1-.*\.db$/.test(entry.name))
+      .map((entry) => {
+        const file = path.join(backupsDir, entry.name);
+        return { file, mtime: fs.statSync(file).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime || b.file.localeCompare(a.file));
+    for (const { file } of backups) {
+      if (crypto.timingSafeEqual(sha256File(file), digest)) return file;
+    }
+
+    const destination = path.join(backupsDir, `brain-v1-${digest.toString('hex')}.db`);
+    try {
+      fs.linkSync(snapshot, destination);
+    } catch (error) {
+      if (error.code === 'EEXIST' && fs.lstatSync(destination).isFile() && crypto.timingSafeEqual(sha256File(destination), digest)) {
+        return destination;
+      }
+      throw error;
+    }
+    return destination;
+  } finally {
+    fs.rmSync(snapshot, { force: true });
+  }
+}
+
+function cleanupMigrationHandle(db, { rollback = false } = {}) {
+  try {
+    if (rollback) db.exec('ROLLBACK;');
+    else db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function checkFtsRankIntegrity(db) {
+  try {
+    db.exec("INSERT INTO current_fts(current_fts, rank) VALUES('integrity-check', 1);");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Lossless migration from legacy v1.1 brain.db to Slipdex Store Format 2.0.
  * Snapshots sourceDbPath via VACUUM INTO and never mutates sourceDbPath.
  *
- * @param {{ sourceDbPath: string, sourceHandoffsDir?: string, dataDir?: string, dryRun?: boolean, mergeExisting?: boolean, offTheRecord?: boolean, env?: NodeJS.ProcessEnv }} opts
+ * @param {{ sourceDbPath: string, sourceHandoffsDir?: string, dataDir?: string, dryRun?: boolean, mergeExisting?: boolean, offTheRecord?: boolean, sessionId?: string, env?: NodeJS.ProcessEnv }} opts
  */
 export function migrateLegacyBrainDb({
   sourceDbPath,
@@ -459,17 +520,9 @@ export function migrateLegacyBrainDb({
   const plannedHandoffs = dryRun
     ? []
     : collectLegacyHandoffPlan(sourceHandoffsDir, paths.handoffsDir, { mergeExisting });
-  let backupPath = null;
-  let readDbPath = absSource;
+  const backupPath = dryRun ? null : backupLegacyDatabase(absSource, paths.backupsDir);
 
-  if (!dryRun) {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    backupPath = path.join(paths.backupsDir, `brain-v1-${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 8)}.db`);
-    onlineBackup(absSource, backupPath);
-    readDbPath = backupPath;
-  }
-
-  const srcDb = openSqlite(readDbPath, { readOnly: true });
+  const srcDb = openSqlite(backupPath ?? absSource, { readOnly: true });
   let legacyRows;
   try {
     const tableCheck = srcDb
@@ -566,7 +619,6 @@ export function migrateLegacyBrainDb({
   const stagedTempFiles = [];
   let catDb = null;
   let catTxActive = false;
-  let anyVdbCommitted = false;
 
   try {
     const stagedHandoffs = stagePlannedHandoffs(plannedHandoffs, paths.handoffsDir, stagedTempFiles);
@@ -841,9 +893,7 @@ export function migrateLegacyBrainDb({
 
           if (prep.state === 'active') {
             const tagsStr = prep.body.tags.join(' ');
-            const folded = foldTurkish(
-              [prep.title, prep.body.text, prep.body.fix, prep.body.rationale, tagsStr].filter(Boolean).join(' ')
-            );
+            const folded = ftsIndexText(prep.title, prep.body, tagsStr);
             insFts.run(targetMemId, prep.title, prep.body.text, prep.body.fix, prep.body.rationale, tagsStr, folded);
           }
         } else if (pendingUpgrades.has(prep.id)) {
@@ -929,13 +979,7 @@ export function migrateLegacyBrainDb({
 
       const integrity = String(vdb.prepare('PRAGMA integrity_check').get()?.integrity_check || 'error');
       const fkRows = vdb.prepare('PRAGMA foreign_key_check').all();
-      let ftsRankOk = false;
-      try {
-        vdb.exec("INSERT INTO current_fts(current_fts, rank) VALUES('integrity-check', 1);");
-        ftsRankOk = true;
-      } catch {
-        ftsRankOk = false;
-      }
+      const ftsRankOk = checkFtsRankIntegrity(vdb);
 
       vaultVerifications.push({
         vault: vName,
@@ -1026,7 +1070,6 @@ export function migrateLegacyBrainDb({
         item.vdb.exec('COMMIT;');
         item.txOpen = false;
         item.committed = true;
-        anyVdbCommitted = true;
         item.vdb.exec('PRAGMA synchronous = NORMAL;');
       }
 
@@ -1040,40 +1083,21 @@ export function migrateLegacyBrainDb({
     }
     for (const item of openTxHandles) {
       if (item.txOpen && !item.committed) {
-        try {
-          item.vdb.exec('ROLLBACK;');
-        } catch {
-          // ignore rollback error on failed handle
-        }
+        cleanupMigrationHandle(item.vdb, { rollback: true });
         item.txOpen = false;
       }
     }
     if (catDb && catTxActive) {
-      try {
-        catDb.exec('ROLLBACK;');
-      } catch {
-        // ignore catalog rollback error
-      }
+      cleanupMigrationHandle(catDb, { rollback: true });
       catTxActive = false;
-    }
-    if (!anyVdbCommitted && backupPath && fs.existsSync(backupPath)) {
-      fs.rmSync(backupPath, { force: true });
     }
     throw err;
   } finally {
     for (const item of openTxHandles) {
-      try {
-        item.vdb.close();
-      } catch {
-        // ignore close error
-      }
+      cleanupMigrationHandle(item.vdb);
     }
     if (catDb) {
-      try {
-        catDb.close();
-      } catch {
-        // ignore close error
-      }
+      cleanupMigrationHandle(catDb);
     }
   }
 

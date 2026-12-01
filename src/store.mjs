@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +27,9 @@ import {
 } from './contracts.mjs';
 import { openSqlite, withImmediateTx } from './driver.mjs';
 import { classifyIngest, enforceSecretGuard, synthesizeTitle } from './classifier.mjs';
+import { syncMemoryPacks, updateHooklessClientPackIndexes } from './packs.mjs';
+
+const GENERIC_AUTO_LINK_TAGS = new Set(['general', 'note', 'fact']);
 
 const KIND_ALIASES = {
   prefer: 'preference',
@@ -45,6 +49,13 @@ const STOPWORDS = new Set([
   'such', 'via', 'per', 'bir', 'icin', 'ile', 'veya', 'ama', 'gibi', 'daha',
   'olan', 'olarak',
 ]);
+
+const TECH_SYMBOLS = new Map([
+  ['c++', 'cpp'], ['c#', 'csharp'], ['f#', 'fsharp'],
+  ['.net', 'dotnet'], ['node.js', 'nodejs'], ['next.js', 'nextjs'],
+]);
+const TECH_SYMBOL_RE = /(?<![\p{L}\p{N}_])(?:c\+\+|c#|f#|\.net|node\.js|next\.js)(?![\p{L}\p{N}_+#]|\.[\p{L}\p{N}_])/giu;
+const TECH_ALIASES = new Set(TECH_SYMBOLS.values());
 
 const NINETY_DAYS_MS = 90 * 86_400_000;
 
@@ -186,10 +197,27 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
+function rollbackReadTransaction(db) {
+  try {
+    db.exec('ROLLBACK;');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTechSymbols(str) {
+  return str.replace(TECH_SYMBOL_RE, (symbol) => TECH_SYMBOLS.get(symbol.toLowerCase()));
+}
+
+function searchTokens(folded) {
+  return folded.match(/[\p{L}\p{N}]+/gu) || [];
+}
+
 function rowSearchHaystack(row) {
   const b = safeJsonParse(row.body_json, {});
   const tags = Array.isArray(b.tags) ? b.tags.join(' ') : '';
-  return foldTurkish([row.title, b.text, b.fix, b.rationale, b.alternatives, tags].filter(Boolean).join(' '));
+  return foldTurkish(normalizeTechSymbols([row.title, b.text, b.fix, b.rationale, b.alternatives, tags].filter(Boolean).join(' ')));
 }
 
 function normalizeKind(raw = 'fact') {
@@ -403,11 +431,17 @@ function formatEdgeRow(row, vaultName) {
   };
 }
 
+export function ftsIndexText(title, body, tagsStr) {
+  const text = [title, body.text, body.fix, body.rationale, tagsStr].filter(Boolean).join(' ');
+  const aliases = (text.match(TECH_SYMBOL_RE) || []).map(normalizeTechSymbols);
+  return foldTurkish([text, ...new Set(aliases)].join(' '));
+}
+
 function syncCurrentFts(db, memoryId, title, body, state) {
   db.prepare('DELETE FROM current_fts WHERE rowid = ?').run(memoryId);
   if (state !== 'active') return;
   const tagsStr = Array.isArray(body.tags) ? body.tags.join(' ') : '';
-  const folded = foldTurkish([title, body.text, body.fix, body.rationale, tagsStr].filter(Boolean).join(' '));
+  const folded = ftsIndexText(title, body, tagsStr);
   db.prepare(
     'INSERT INTO current_fts(rowid, title, text, fix, rationale, tags, folded) VALUES (?, ?, ?, ?, ?, ?, ?)'
   ).run(memoryId, title, body.text, body.fix || '', body.rationale || '', tagsStr, folded);
@@ -430,19 +464,117 @@ function insertOrigin(db, prov, now) {
   return originId;
 }
 
+function autoLinkRelatedSlips(db, memoryId, body, now, opts = {}) {
+  const selfId = Number(memoryId);
+  if (!Number.isInteger(selfId) || selfId < 1 || !body || typeof body !== 'object') return 0;
+
+  const resolvedOriginId =
+    opts.originId ||
+    db
+      .prepare(
+        'SELECT r.origin_id FROM memories m JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev WHERE m.id = ?'
+      )
+      .get(selfId)?.origin_id;
+  if (!resolvedOriginId) return 0;
+
+  const selfDomain = normalizeDomain(body.domain || 'general');
+  const selfTags = normalizeTags(body.tags).filter((t) => !GENERIC_AUTO_LINK_TAGS.has(t));
+  const selfTagSet = new Set(selfTags);
+  const selfFiles = normalizeFiles(body.files).map((f) => f.toLowerCase());
+  const selfFileSet = new Set(selfFiles);
+  const allowedScopeSet = Array.isArray(opts.scopeTags) && opts.scopeTags.length > 0 ? new Set(opts.scopeTags) : null;
+
+  const rows = db
+    .prepare(
+      `SELECT m.id, r.body_json
+       FROM memories m
+       JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+       WHERE r.state = 'active' AND m.id <> ?
+       ORDER BY m.updated_at DESC, m.id DESC`
+    )
+    .all(selfId);
+
+  const scored = [];
+  for (const row of rows) {
+    const candId = Number(row.id);
+    const candBody = safeJsonParse(row.body_json, {});
+    const allCandTags = normalizeTags(candBody.tags);
+    if (allowedScopeSet && !allCandTags.some((t) => allowedScopeSet.has(t))) {
+      continue;
+    }
+    const candDomain = normalizeDomain(candBody.domain || 'general');
+    const candTags = allCandTags.filter((t) => !GENERIC_AUTO_LINK_TAGS.has(t));
+    const candTagSet = new Set(candTags);
+    const candFiles = normalizeFiles(candBody.files).map((f) => f.toLowerCase());
+
+    let score = 0;
+    for (const tag of selfTagSet) {
+      if (candTagSet.has(tag)) {
+        score += 2;
+      }
+    }
+    const domainBridge =
+      (!GENERIC_AUTO_LINK_TAGS.has(candDomain) && selfTagSet.has(candDomain)) ||
+      (!GENERIC_AUTO_LINK_TAGS.has(selfDomain) && candTagSet.has(selfDomain));
+    if (domainBridge) {
+      score += 3;
+    }
+    for (const file of candFiles) {
+      if (selfFileSet.has(file)) {
+        score += 3;
+      }
+    }
+
+    if (score >= 3) {
+      scored.push({
+        id: candId,
+        score,
+        crossDomain: candDomain !== selfDomain,
+      });
+    }
+  }
+
+  if (scored.length === 0) return 0;
+
+  scored.sort((a, b) => {
+    if (a.crossDomain !== b.crossDomain) return a.crossDomain ? -1 : 1;
+    if (b.score !== a.score) return b.score - a.score;
+    return b.id - a.id;
+  });
+
+  const top = scored.slice(0, 3);
+  const checkExistingStmt = db.prepare(
+    `SELECT 1 FROM memory_edges
+     WHERE edge_kind = 'relates_to'
+       AND invalidated_at IS NULL
+       AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
+     LIMIT 1`
+  );
+  const insEdgeStmt = db.prepare(
+    `INSERT OR IGNORE INTO memory_edges(
+       edge_id, from_id, to_id, edge_kind, label, valid_from, valid_until, invalidated_at, origin_id, created_at
+     ) VALUES (?, ?, ?, 'relates_to', 'auto:shared-context', NULL, NULL, NULL, ?, ?)`
+  );
+
+  let inserted = 0;
+  for (const cand of top) {
+    if (checkExistingStmt.get(selfId, cand.id, cand.id, selfId)) continue;
+    const edgeId = `edge_${crypto.randomUUID().replace(/-/g, '')}`;
+    const res = insEdgeStmt.run(edgeId, selfId, cand.id, resolvedOriginId, now);
+    if (res.changes > 0) inserted += 1;
+  }
+  return inserted;
+}
+
 function buildFtsMatchQuery(rawQuery) {
-  const cleaned = String(rawQuery || '').trim();
-  if (!cleaned) return '';
-  const folded = foldTurkish(cleaned);
-  const rawTokens = cleaned.toLowerCase().match(/(?:[\p{L}\p{N}_]{2,}|[^\x00-\x7F\s\p{P}\p{S}])/gu) || [];
-  const foldedTokens = folded.match(/[a-z0-9_]{2,}/g) || [];
-  const unique = [...new Set([...foldedTokens, ...rawTokens])].slice(0, 14);
-  if (unique.length === 0) return '';
+  const normalized = normalizeTechSymbols(String(rawQuery || ''));
+  const tokens = [
+    ...searchTokens(foldTurkish(normalized)),
+    ...searchTokens(normalized.toLowerCase()),
+  ];
+  const unique = [...new Set(tokens)].filter((tok) => tok.length >= 2 || /[^\x00-\x7F]/.test(tok)).slice(0, 14);
   return unique
-    .map((tok) => {
-      const safe = tok.replace(/"/g, '');
-      return safe.length >= 3 ? `"${safe}"*` : `"${safe}"`;
-    })
+    .map((tok) => tok.length >= 3 && !TECH_ALIASES.has(tok) ? `"${tok}"*` : `"${tok}"`)
     .join(' OR ');
 }
 
@@ -649,6 +781,10 @@ export function createSlipdexStore(opts = {}) {
 
   let catalogRw = null;
   const vaultRwHandles = new Map();
+  const packSyncScope = new AsyncLocalStorage();
+  let packSyncDeferDepth = 0;
+  let packSyncDirty = false;
+  let packSyncContext;
 
   function isOffTheRecordActive(ctx = {}) {
     if (ctx.offTheRecord === true) return true;
@@ -777,6 +913,20 @@ export function createSlipdexStore(opts = {}) {
         handle.db.close();
       }
     }
+  }
+
+  function countSessionRevisions(sessionId, ctx = {}) {
+    if (typeof sessionId !== 'string' || !sessionId.trim() || !fs.existsSync(paths.catalogPath)) return 0;
+
+    let count = 0;
+    for (const row of getAllVaultRows({ readOnly: true })) {
+      if (row.store_kind !== 'text' || row.mode !== 'read-write' || row.encryption_tier !== 'open') continue;
+      count += withAuthorizedVaultRead(toVaultMeta(row), { readOnly: true, ctx }, (db, vault) => {
+        if (vault.mode !== 'read-write' || vault.encryptionTier !== 'open') return 0;
+        return Number(db.prepare('SELECT COUNT(*) AS count FROM origins WHERE source_session_id = ?').get(sessionId).count);
+      }) ?? 0;
+    }
+    return count;
   }
 
   function toVaultMeta(row, { locked = false, includeSlipCount = false, slipCount = 0, filterTags = null } = {}) {
@@ -1030,11 +1180,7 @@ export function createSlipdexStore(opts = {}) {
         const effectiveMeta = toVaultMeta(latestRow, { locked: false, filterTags: recheck.filterTags });
         return fn(db, effectiveMeta);
       } finally {
-        try {
-          db.exec('ROLLBACK;');
-        } catch {
-          // ignore rollback cleanup if closed
-        }
+        rollbackReadTransaction(db);
       }
     });
   }
@@ -1174,10 +1320,13 @@ export function createSlipdexStore(opts = {}) {
           .get(normalizedName);
       });
     });
+    resyncAllOpenPacks(ctx, { forceImmediate: true });
     return toVaultMeta(updated, { locked: updated.encryption_tier !== 'open' });
   }
 
-  function listVaults({ includeSealed = false, sessionContext = {} } = {}) {
+  function listVaults(listOpts = {}) {
+    const includeSealed = Boolean(listOpts.includeSealed);
+    const sessionContext = listOpts.sessionContext || listOpts.ctx || {};
     const otr = isOffTheRecordActive(sessionContext);
     const readOnly = otr || !catalogRw;
     if (otr && !fs.existsSync(paths.catalogPath)) {
@@ -1544,7 +1693,7 @@ export function createSlipdexStore(opts = {}) {
         tags: body.tags,
       }).allowed;
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const txRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const latestRow = getVaultRowByName(vaultMeta.name, { readOnly: true });
         if (!latestRow) {
@@ -1649,6 +1798,10 @@ export function createSlipdexStore(opts = {}) {
         ).run(memoryId, title, JSON.stringify(body), humanVerified, legacyLocked, originId, now);
 
         syncCurrentFts(db, memoryId, title, body, 'active');
+        autoLinkRelatedSlips(db, memoryId, body, now, {
+          originId,
+          scopeTags: effVaultMeta._filterTags,
+        });
 
         if (!canReadTargetNow) {
           return {
@@ -1669,6 +1822,11 @@ export function createSlipdexStore(opts = {}) {
         };
       });
     });
+
+    if (txRes && txRes.action === 'inserted') {
+      syncPacksAfterOpenVaultMutation(txRes.vault || vaultMeta.name, ctx);
+    }
+    return txRes;
   }
 
   function normalizeImportKey(rawKey) {
@@ -2538,11 +2696,7 @@ export function createSlipdexStore(opts = {}) {
           },
         };
       } finally {
-        try {
-          db.exec('ROLLBACK;');
-        } catch {
-          // ignore rollback cleanup
-        }
+        rollbackReadTransaction(db);
       }
     });
   }
@@ -2688,7 +2842,7 @@ export function createSlipdexStore(opts = {}) {
         tags: headBody.tags,
       }).allowed;
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const result = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       const buildRevisionOrigin = (itemRev, isLast) => {
         const rawOrig = itemRev.originOverride;
         const validActors = ['agent', 'human', 'legacy', 'import'];
@@ -3048,6 +3202,8 @@ export function createSlipdexStore(opts = {}) {
         };
       });
     });
+    resyncAllOpenPacks(ctx);
+    return result;
   }
 
   function getSlip(vaultName, id, ctx = {}) {
@@ -3198,7 +3354,7 @@ export function createSlipdexStore(opts = {}) {
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 50)));
     const safeCursor = Math.max(0, Math.trunc(Number(cursor) || 0));
     const rawTrimmedQ = q ? String(q).trim() : '';
-    const foldedQ = rawTrimmedQ ? foldTurkish(rawTrimmedQ) : '';
+    const foldedQ = foldTurkish(normalizeTechSymbols(rawTrimmedQ));
     const splitTokens = foldedQ
       ? foldedQ
           .split(/[\s,;]+/)
@@ -3322,7 +3478,7 @@ export function createSlipdexStore(opts = {}) {
     const prov = resolveOriginProvenance(ctx);
     const now = Date.now();
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const txRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const cur = db
           .prepare(
@@ -3489,12 +3645,23 @@ export function createSlipdexStore(opts = {}) {
         }
 
         syncCurrentFts(db, numId, nextTitle, nextBody, nextState);
+        if (nextState === 'active') {
+          autoLinkRelatedSlips(db, numId, nextBody, now, {
+            originId,
+            scopeTags: winningFilterTags,
+          });
+        }
         return {
           action: 'updated',
           slip: loadSlipById(db, vaultMeta.name, vaultMeta.vaultId, numId),
         };
       });
     });
+
+    if (txRes && txRes.action === 'updated') {
+      syncPacksAfterOpenVaultMutation(vaultMeta.name, ctx);
+    }
+    return txRes;
   }
 
   function archiveSlip(vaultName, id, { ifRev } = {}, ctx = {}) {
@@ -3516,7 +3683,7 @@ export function createSlipdexStore(opts = {}) {
     const prov = resolveOriginProvenance(ctx);
     const now = Date.now();
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const txRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const cur = db
           .prepare(
@@ -3618,6 +3785,11 @@ export function createSlipdexStore(opts = {}) {
         };
       });
     });
+
+    if (txRes && txRes.action === 'archived') {
+      syncPacksAfterOpenVaultMutation(vaultMeta.name, ctx);
+    }
+    return txRes;
   }
 
   function supersedeSlip(vaultName, oldId, newInput, ctx = {}) {
@@ -3647,7 +3819,7 @@ export function createSlipdexStore(opts = {}) {
     const prov = resolveOriginProvenance(ctx);
     const now = Date.now();
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const txRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const oldRow = db
           .prepare(
@@ -3810,6 +3982,10 @@ export function createSlipdexStore(opts = {}) {
 
         syncCurrentFts(db, numOldId, oldRow.title, oldBody, 'superseded');
         syncCurrentFts(db, newId, replacementTitle, replacementBody, 'active');
+        autoLinkRelatedSlips(db, newId, replacementBody, now, {
+          originId,
+          scopeTags: winningFilterTags,
+        });
 
         return {
           action: 'superseded',
@@ -3818,6 +3994,11 @@ export function createSlipdexStore(opts = {}) {
         };
       });
     });
+
+    if (txRes && txRes.action === 'superseded') {
+      syncPacksAfterOpenVaultMutation(vaultMeta.name, ctx);
+    }
+    return txRes;
   }
 
   function undoSlip(vaultName, id, { toRev, ifRev } = {}, ctx = {}) {
@@ -3843,7 +4024,7 @@ export function createSlipdexStore(opts = {}) {
     const prov = resolveOriginProvenance(ctx);
     const now = Date.now();
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const txRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const cur = db
           .prepare(
@@ -4013,6 +4194,11 @@ export function createSlipdexStore(opts = {}) {
         };
       });
     });
+
+    if (txRes && txRes.action === 'restored') {
+      syncPacksAfterOpenVaultMutation(vaultMeta.name, ctx);
+    }
+    return txRes;
   }
 
   function listProposals({ vault, status = 'pending', ctx = {} } = {}) {
@@ -4097,7 +4283,7 @@ export function createSlipdexStore(opts = {}) {
     });
     const now = Date.now();
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const txRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const prop = db
           .prepare('SELECT proposal_id, memory_id, base_rev, candidate_json, origin_id FROM memory_proposals WHERE proposal_id = ?')
@@ -4241,6 +4427,7 @@ export function createSlipdexStore(opts = {}) {
 
           syncCurrentFts(db, prop.memory_id, cur.title, safeJsonParse(cur.body_json, {}), 'superseded');
           syncCurrentFts(db, repId, repTitle, repBody, 'active');
+          autoLinkRelatedSlips(db, repId, repBody, now, { originId });
         } else {
           const prevBody = safeJsonParse(cur.body_json, {});
           const nextBody = buildBodySnapshot(candidate.body || prevBody);
@@ -4307,6 +4494,9 @@ export function createSlipdexStore(opts = {}) {
           }
 
           syncCurrentFts(db, prop.memory_id, nextTitle, nextBody, nextState);
+          if (nextState === 'active') {
+            autoLinkRelatedSlips(db, prop.memory_id, nextBody, now, { originId });
+          }
         }
 
         db.prepare(
@@ -4390,6 +4580,11 @@ export function createSlipdexStore(opts = {}) {
         };
       });
     });
+
+    if (txRes && txRes.outcome === 'accepted') {
+      syncPacksAfterOpenVaultMutation(vaultMeta.name, ctx);
+    }
+    return txRes;
   }
 
   function attachDeferredProposalEdge(
@@ -4491,7 +4686,7 @@ export function createSlipdexStore(opts = {}) {
     const prov = resolveOriginProvenance(ctx);
     const now = Date.now();
 
-    return withVaultDb(vaultMeta, { readOnly: false }, (db) => {
+    const edgeRes = withVaultDb(vaultMeta, { readOnly: false }, (db) => {
       return withImmediateTx(db, () => {
         const existsFrom = loadSlipById(db, vaultMeta.name, vaultMeta.vaultId, numFrom);
         const existsTo = loadSlipById(db, vaultMeta.name, vaultMeta.vaultId, numTo);
@@ -4554,6 +4749,11 @@ export function createSlipdexStore(opts = {}) {
         return formatEdgeRow(inserted, vaultMeta.name);
       });
     });
+
+    if (edgeRes) {
+      syncPacksAfterOpenVaultMutation(vaultMeta.name, ctx);
+    }
+    return edgeRes;
   }
 
   function queryVaultRanked(vaultMeta, rawQuery, optsQuery) {
@@ -4574,7 +4774,11 @@ export function createSlipdexStore(opts = {}) {
     const filterDomain = domain ? normalizeDomain(domain) : null;
     const filterTags = normalizeTags(tags);
     const normFiles = normalizeFiles(files).map((f) => path.basename(f).toLowerCase());
-    const trimmedRawQuery = String(rawQuery || '').trim();
+    const queryText = String(rawQuery ?? '');
+    const trimmedRawQuery = queryText.trim();
+    const searchTerms = [...new Set(searchTokens(foldTurkish(normalizeTechSymbols(trimmedRawQuery))))];
+    if (queryText && searchTerms.length === 0) return [];
+    const queryTokens = searchTerms.filter((token) => !STOPWORDS.has(token));
     const ftsExpr = buildFtsMatchQuery(trimmedRawQuery);
 
     return (
@@ -4624,50 +4828,18 @@ export function createSlipdexStore(opts = {}) {
             .all(ftsExpr, ...extraParams, Math.max(perVaultLimit * 2, 60));
 
           for (const row of rows) {
-            candidates.push({ row, bm25: Number(row.bm25_score ?? 0) });
+            candidates.push({ row, bm25: Number(row.bm25_score ?? 0), fromFts: true });
           }
+        }
 
-          if (includeSuperseded) {
-            const rawSupQ = String(rawQuery || '').trim();
-            const foldedSupQ = rawSupQ ? foldTurkish(rawSupQ) : '';
-            const splitSup = foldedSupQ
-              ? foldedSupQ
-                  .split(/[\s,;]+/)
-                  .map((t) => t.replace(/^[()[\]{}"'`]+|[()[\]{}"'`]+$/g, ''))
-                  .filter(Boolean)
-              : [];
-            const supTokens = rawSupQ ? (splitSup.length > 0 ? splitSup : [foldedSupQ]) : [];
-            if (supTokens.length > 0) {
-              const supRows = db
-                .prepare(
-                  `SELECT m.id, m.head_rev, m.active_hash, m.superseded_by, m.repeat_count, m.hit_count,
-                          m.created_at, m.updated_at, m.last_accessed_at,
-                          r.rev, r.title, r.body_json, r.state, r.human_verified, r.legacy_locked, r.origin_id,
-                          o.source_actor, o.source_session_id, o.source_harness, o.source_turn, o.external_ref, o.recorded_at
-                   FROM memories m
-                   JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
-                   JOIN origins o ON o.origin_id = r.origin_id
-                   WHERE r.state = 'superseded'${extraSql}
-                   ORDER BY m.updated_at DESC`
-                )
-                .all(...extraParams);
-              for (const row of supRows) {
-                const hay = rowSearchHaystack(row);
-                if (supTokens.every((tok) => hay.includes(tok))) {
-                  candidates.push({ row, bm25: -0.2 });
-                  if (candidates.length >= Math.max(perVaultLimit * 2, 80)) break;
-                }
-              }
-            }
-          }
-        } else if (trimmedRawQuery) {
-          const stateClause = includeSuperseded ? "r.state IN ('active','superseded')" : "r.state = 'active'";
-          const foldedNeedle = foldTurkish(trimmedRawQuery);
-          const fallbackTokens = foldedNeedle
-            .split(/[\s,;]+/)
-            .map((t) => t.replace(/^[()[\]{}"'`]+|[()[\]{}"'`]+$/g, ''))
-            .filter(Boolean);
-          const needles = fallbackTokens.length > 0 ? fallbackTokens : [foldedNeedle];
+        // Older FTS rows lack the normalized aliases. Superseded rows are never indexed.
+        const scanActive = !ftsExpr || searchTerms.some((term) => TECH_ALIASES.has(term));
+        if (trimmedRawQuery && (scanActive || includeSuperseded)) {
+          const states = [];
+          if (scanActive) states.push('active');
+          if (includeSuperseded) states.push('superseded');
+          const stateParams = states.map(() => '?').join(', ');
+          const seen = new Set(candidates.map(({ row }) => row.id));
           const scanRows = db
             .prepare(
               `SELECT m.id, m.head_rev, m.active_hash, m.superseded_by, m.repeat_count, m.hit_count,
@@ -4677,18 +4849,19 @@ export function createSlipdexStore(opts = {}) {
                FROM memories m
                JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
                JOIN origins o ON o.origin_id = r.origin_id
-               WHERE ${stateClause}${extraSql}
-               ORDER BY m.updated_at DESC`
+               WHERE r.state IN (${stateParams})${extraSql}
+               ORDER BY m.updated_at DESC, m.id DESC
+               LIMIT 250`
             )
-            .all(...extraParams);
+            .all(...states, ...extraParams);
           for (const row of scanRows) {
+            if (seen.has(row.id)) continue;
             const hay = rowSearchHaystack(row);
-            if (needles.every((tok) => hay.includes(tok))) {
+            if (searchTerms.every((term) => hay.includes(term))) {
               candidates.push({ row, bm25: row.state === 'superseded' ? -0.2 : -1.0 });
-              if (candidates.length >= Math.max(perVaultLimit * 2, 80)) break;
             }
           }
-        } else {
+        } else if (!trimmedRawQuery) {
           const stateClause = includeSuperseded ? "r.state IN ('active','superseded')" : "r.state = 'active'";
           const rows = db
             .prepare(
@@ -4711,12 +4884,33 @@ export function createSlipdexStore(opts = {}) {
         }
 
         const scored = [];
-        for (const { row, bm25 } of candidates) {
+        for (const candidate of candidates) {
+          const { row, fromFts } = candidate;
+          let { bm25 } = candidate;
           const slip = formatSlipRow(row, effVaultMeta.name, effVaultMeta.vaultId);
           if (!slipMatchesLeaseFilter(slip, effVaultMeta)) continue;
           if (filterKind && slip.kind !== filterKind) continue;
           if (filterDomain && slip.domain !== filterDomain) continue;
           if (filterTags.length > 0 && !filterTags.every((t) => slip.tags.includes(t))) continue;
+
+          let tokenCoverage = 0;
+          if (queryTokens.length > 0) {
+            const haystack = rowSearchHaystack(row);
+            const rowTokens = new Set(searchTokens(haystack));
+            const words = [...rowTokens];
+            const matched = queryTokens.filter((token) =>
+              rowTokens.has(token) ||
+              (token.length >= 3 && !TECH_ALIASES.has(token) && words.some((word) => word.startsWith(token))) ||
+              (!fromFts && token.length === 1 && haystack.includes(token))
+            ).length;
+            if (matched === 0) continue;
+            if (fromFts && bm25 > -0.02) {
+              // FTS5 gives ubiquitous terms near-zero weight even for complete exact matches.
+              if (!queryTokens.every((token) => rowTokens.has(token))) continue;
+              bm25 = -1.0;
+            }
+            tokenCoverage = matched / queryTokens.length;
+          }
 
           const bm25Rel = bm25 < 0 ? Math.min(20, -bm25) : 0;
           const ageDays = Math.max(0, (now - slip.updatedAt) / 86_400_000);
@@ -4735,10 +4929,11 @@ export function createSlipdexStore(opts = {}) {
           }
           const statePenalty = slip.state === 'superseded' ? -0.35 : 0;
           const composite = bm25Rel + recencyBoost + pinBoost + domainBoost + fileBoost + statePenalty;
-          scored.push({ slip, bm25, composite });
+          scored.push({ slip, bm25, composite, tokenCoverage });
         }
 
         scored.sort((a, b) => {
+          if (b.tokenCoverage !== a.tokenCoverage) return b.tokenCoverage - a.tokenCoverage;
           if (b.composite !== a.composite) return b.composite - a.composite;
           return a.slip.id - b.slip.id;
         });
@@ -4756,7 +4951,8 @@ export function createSlipdexStore(opts = {}) {
     for (const { vault, entries } of vaultLists) {
       const projBoost = boundProjectVault && vault.name === boundProjectVault ? 0.002 : 0;
       for (const entry of entries) {
-        const rrf = 1 / (60 + entry.vaultRank) + projBoost;
+        const rrf = 1 / (60 + entry.vaultRank) + entry.tokenCoverage * 0.05 +
+          Math.min(0.03, Math.max(0, entry.composite) * 0.0025) + projBoost;
         merged.push({
           ...entry.slip,
           bm25: Number(entry.bm25.toFixed(4)),
@@ -4921,7 +5117,7 @@ export function createSlipdexStore(opts = {}) {
       for (const pinnedSlip of pinnedExtras) {
         if (seenIds.has(pinnedSlip.id)) continue;
         seenIds.add(pinnedSlip.id);
-        ranked.push({ slip: pinnedSlip, bm25: 0, composite: 0.25, vaultRank: nextRank });
+        ranked.push({ slip: pinnedSlip, bm25: 0, composite: 0.25, tokenCoverage: 0, vaultRank: nextRank });
         nextRank += 1;
       }
 
@@ -5054,13 +5250,14 @@ export function createSlipdexStore(opts = {}) {
     };
   }
 
-  function getGraph({ vaults, domain, kind, query, budgetPreviewTokens, ctx = {} } = {}) {
+  function getGraph({ vaults, vault, domain, kind, query, budgetPreviewTokens, ctx = {} } = {}) {
+    const requestedVaults = Array.isArray(vaults) && vaults.length > 0 ? vaults : (vault ? [vault] : null);
     const otr = isOffTheRecordActive(ctx);
     const actor = ctx.actor || 'agent';
     let authorized = [];
 
-    if (Array.isArray(vaults) && vaults.length > 0) {
-      for (const vName of vaults) {
+    if (requestedVaults) {
+      for (const vName of requestedVaults) {
         const list = authorizeVaults({
           requestedVault: vName,
           explicitVault: true,
@@ -5100,7 +5297,7 @@ export function createSlipdexStore(opts = {}) {
     const nodeByKey = new Map();
     const clusterMap = new Map();
 
-    const explicitGraphVault = Boolean((Array.isArray(vaults) && vaults.length > 0) || actor === 'human');
+    const explicitGraphVault = Boolean(requestedVaults || actor === 'human');
     for (const v of authorized) {
       const readOnly = otr || !vaultRwHandles.has(v.vaultId);
       withAuthorizedVaultRead(
@@ -5237,7 +5434,7 @@ export function createSlipdexStore(opts = {}) {
     let highlightedIds = [];
     if (query || budgetPreviewTokens) {
       const pack = buildContextPack(query || '', {
-        vault: Array.isArray(vaults) && vaults.length === 1 ? vaults[0] : undefined,
+        vault: requestedVaults && requestedVaults.length === 1 ? requestedVaults[0] : undefined,
         domain,
         budget: budgetPreviewTokens || 1200,
         ctx,
@@ -6033,28 +6230,33 @@ export function createSlipdexStore(opts = {}) {
       } catch (err) {
         catalogOk = false;
         errors.push(`Catalog check failed: ${err.message}`);
+        return report();
       }
     } else {
       advisories.push('Catalog not initialized yet; run "slipdex remember" or "slipdex migrate-v1" to create it.');
     }
 
-    return {
-      ok: errors.length === 0 && catalogOk,
-      version: VERSION,
-      storeFormat: STORE_FORMAT,
-      runtime: isBun ? 'bun' : 'node',
-      nodeVersion: process.versions.node || null,
-      bunVersion: isBun ? globalThis.Bun.version : null,
-      sqliteVersion,
-      isWalResetBuggy,
-      platform: process.platform,
-      dataRoot: paths.dataRoot,
-      wslDrvFsHazard,
-      catalogOk,
-      vaultChecks,
-      advisories,
-      errors,
-    };
+    return report();
+
+    function report() {
+      return {
+        ok: errors.length === 0 && catalogOk,
+        version: VERSION,
+        storeFormat: STORE_FORMAT,
+        runtime: isBun ? 'bun' : 'node',
+        nodeVersion: process.versions.node || null,
+        bunVersion: isBun ? globalThis.Bun.version : null,
+        sqliteVersion,
+        isWalResetBuggy,
+        platform: process.platform,
+        dataRoot: paths.dataRoot,
+        wslDrvFsHazard,
+        catalogOk,
+        vaultChecks,
+        advisories,
+        errors,
+      };
+    }
   }
 
   function close() {
@@ -6068,12 +6270,14 @@ export function createSlipdexStore(opts = {}) {
     }
   }
 
-  return {
+  const storeApi = {
     paths,
     listVaults,
     ensureVault,
     setVaultPolicy,
     authorizeVaults,
+    countSessionRevisions,
+    withDeferredPackSync,
     rememberSlip,
     previewNativeRestore,
     restoreNativeSlip,
@@ -6097,7 +6301,83 @@ export function createSlipdexStore(opts = {}) {
     handoffSave,
     handoffShow,
     handoffClear,
+    withCatalogPublicationLock,
     doctor,
     close,
   };
+
+  function withCatalogPublicationLock(fn) {
+    if (!fs.existsSync(paths.catalogPath)) {
+      return fn(null);
+    }
+    return withCatalog({ readOnly: false }, (db) => withImmediateTx(db, () => fn(db)));
+  }
+
+  function syncPacksAfterOpenVaultMutation(vaultName, ctx = {}) {
+    const normalized = String(vaultName || '').trim();
+    if (!normalized || normalized === 'sealed-journal' || normalized === 'personal-profile') {
+      return false;
+    }
+    const row = getVaultRowByName(normalized, { readOnly: true });
+    if (!row || row.store_kind !== 'text' || row.mode !== 'read-write' || row.encryption_tier !== 'open') {
+      return false;
+    }
+    return resyncAllOpenPacks(ctx);
+  }
+
+  function resyncAllOpenPacks(ctx = {}, { forceImmediate = false } = {}) {
+    try {
+      ctx = { ...packSyncScope.getStore(), ...ctx };
+      if (!forceImmediate && isOffTheRecordActive(ctx)) return false;
+      if (forceImmediate && isOffTheRecordActive({ offTheRecord: ctx.offTheRecord, sessionId: ctx.sessionId, env: ctx.env || env })) {
+        return false;
+      }
+      if (!forceImmediate && packSyncDeferDepth > 0) {
+        packSyncDirty = true;
+        packSyncContext = ctx;
+        return false;
+      }
+      const packOptions = {
+        dataDir: paths.dataRoot,
+        env: ctx.env || env,
+        sessionId: ctx.sessionId,
+      };
+      const synced = syncMemoryPacks({ ...packOptions, store: storeApi });
+      if (!synced.synced) return false;
+      updateHooklessClientPackIndexes({ ...packOptions, store: storeApi, packs: synced.packs });
+      return true;
+    } catch {
+      // intentional: pack cache sync must never abort committed SQLite transaction
+      return false;
+    }
+  }
+
+  function withDeferredPackSync(fn, ctx = {}) {
+    const scopeContext = { ...packSyncScope.getStore(), ...ctx };
+    if (isOffTheRecordActive(scopeContext)) return packSyncScope.run(scopeContext, fn);
+    packSyncDeferDepth += 1;
+    let pending = false;
+    const finish = () => {
+      packSyncDeferDepth -= 1;
+      if (packSyncDeferDepth === 0 && packSyncDirty) {
+        const syncContext = packSyncContext;
+        packSyncDirty = false;
+        packSyncContext = undefined;
+        packSyncScope.exit(() => resyncAllOpenPacks(syncContext));
+      }
+    };
+    try {
+      const result = packSyncScope.run(scopeContext, fn);
+      if (result && typeof result.then === 'function') {
+        const promise = Promise.resolve(result).finally(finish);
+        pending = true;
+        return promise;
+      }
+      return result;
+    } finally {
+      if (!pending) finish();
+    }
+  }
+
+  return storeApi;
 }

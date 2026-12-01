@@ -11,6 +11,17 @@ const HOBBY_EXTRA_RE = /\b(?:sillytavern|tavernai|tavern\s+ai|charcard|character
 const HOBBY_TAGS = new Set(['sillytavern', 'tavernai', 'tavern', 'charcard', 'character_card_v2', 'roleplay', 'roleplay-card', 'waifu-card', 'hobby']);
 
 const TECHNICAL_RULE_RE = /\b(?:always|never|must|avoid|prefer|pragma|sqlite|postgres|postgresql|prisma|drizzle|sql|select|insert|update|delete|create\s+table|api|http|https|webhook|endpoint|schema|index|foreign\s+key|migration|timeout|deploy|docker|git|npm|node|bun|rust|typescript|eslint|cron|server|client|cache|redis|auth|oauth|jwt|csrf|cors|csp|wal|fts5|rollback|transaction|port\s+\d+)\b|```|`/i;
+const PROFILE_DOMAINS = new Set(['profile', 'personal-profile', 'routine', 'role']);
+const PROFILE_CODE_RE = /`|\b(?:select\s+\S|insert\s+into|delete\s+from|update\s+\S+\s+set|(?:create|alter|drop)\s+(?:table|index|view)|begin\s+(?:immediate|exclusive|transaction)|commit\b|rollback\b|pragma\s+\w+|(?:const|let|var)\s+\w+\s*=|(?:function|def)\s+\w+\s*\()/i;
+
+function capExtractedString(raw, maxLen = 300) {
+  const cleaned = String(raw || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[,\s:;=-]+|[.,;\s]+$/g, '')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen).trim();
+}
 
 const PII_EXTRACTORS = [
   {
@@ -55,6 +66,44 @@ const PII_EXTRACTORS = [
     ],
     parse(match) {
       return match[1].split(/[.;\n]|(?:\band\b)/i)[0].trim();
+    },
+  },
+  {
+    field: 'role',
+    patterns: [
+      /\b(?:my|(?:the\s+)?user(?:['’]s)?)\s+(?:current\s+)?(?:role|occupation|profession|job(?:\s+title)?|major)\s*(?:is|=|:)\s*([^\n.;]{2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+      /\buser\s+(?:works\s+as|majors\s+in)\s+([^\n.;]{2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+      /(?:^|[\s,;:()'"-])(?:benim\s+)?(?:mesle[gğ]im|b[oö]l[uü]m[uü]m|unvan[ıi]m|rol[uü]m)\s*(?:is|:|=)?\s*([^\n.;]{2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+      /\bkullan[ıi]c[ıi]n[ıi]n\s+(?:mesle[gğ]i|b[oö]l[uü]m[uü]|[uü]nvan[ıi]|rol[uü])(?:\s*[:=]\s*|\s+)([^\n.;]{2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+    ],
+    parse(match) {
+      return capExtractedString(match[1], 300);
+    },
+  },
+  {
+    field: 'routine',
+    patterns: [
+      /\b(?:my|(?:the\s+)?user(?:['’]s)?)\s+(?:daily\s+|weekly\s+)?(?:routine|schedule|class\s+schedule|classes|work\s+hours|study\s+schedule)\s*(?:is|are|=|:)\s*((?:\.(?!\s|$)|[^\n.;]){2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[;\n]|\.(?=\s|$)|$)/i,
+      /(?:^|[\s,;:()'"-])(?:benim\s+)?(?:g[uü]nl[uü]k\s+|haftal[ıi]k\s+)?(?:rutinim|ders\s+program[ıi]m|okul\s+program[ıi]m|[cç]al[ıi][sş]ma\s+saatlerim)\s*(?::|=)?\s*([^\n.;]{2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+      /\bkullan[ıi]c[ıi]n[ıi]n\s+(?:g[uü]nl[uü]k\s+|haftal[ıi]k\s+)?(?:rutini|(?:ders|okul)\s+program[ıi]|[cç]al[ıi][sş]ma\s+saatleri)(?:\s*[:=]\s*|\s+)((?:\.(?!\s|$)|[^\n.;]){2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[;\n]|\.(?=\s|$)|$)/i,
+      /(\buser\s+(?:has\s+(?:(?:daily|weekly|morning|evening)\s+)?(?:classes|lectures?|school)\b|(?:gets\s+out\s+of|leaves|finishes|starts|attends)\s+(?:school|class(?:es)?|uni(?:versity)?|lectures?)\b)(?:\.(?!\s|$)|[^\n.;]){0,200}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[;\n]|\.(?=\s|$)|$)/i,
+      /(\bkullan[ıi]c[ıi]\s+[^\n.;]{0,120}?\b(?:okuldan|dersten|kamp[uü]sten)\s+(?:\.(?!\s|$)|[^\n.;]){0,120}?(?:[cç][ıi]k[ıi]yor|ayr[ıi]l[ıi]yor|d[oö]n[uü]yor)(?:\.(?!\s|$)|[^\n.;]){0,120}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[;\n]|\.(?=\s|$)|$)/i,
+      /([^\n.;]{0,200}?(?:^|[\s,;:()'"-])(?:okuldan|dersten|derslerim|kamp[uü]sten)(?=$|[\s.,;:!?()'"-])[^\n.;]{0,200}?(?:^|[\s,;:()'"-])(?:[cç][ıi]k[ıi]yorum|geliyorum|d[oö]n[uü]yorum|bitiyor|ba[sş]l[ıi]yor)(?=$|[\s.,;:!?()'"-])[^\n.;]{0,200}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+      /([^\n.;]{0,200}?\b(?:i\s+(?:get\s+out\s+of|leave|finish|start)\s+(?:school|class(?:es)?|uni(?:versity)?|lectures?)|my\s+classes\s+(?:start|end|finish))\b[^\n.;]{0,200}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+    ],
+    parse(match) {
+      return capExtractedString(match[1], 300);
+    },
+  },
+  {
+    field: 'focus',
+    patterns: [
+      /\b(?:(?:my|(?:the\s+)?user(?:['’]s)?)\s+(?:current\s+|main\s+|primary\s+)?(?:focus|priority)\s*(?:right\s+now\s*)?(?:is|=|:)|user\s+(?:focuses\s+on|is\s+focused\s+on))\s*((?:\.(?!\s|$)|[^\n.;]){2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[;\n]|\.(?=\s|$)|$)/i,
+      /(?:^|[\s,;:()'"-])(?:benim\s+)?(?:[sş]u\s+anki\s+|g[uü]ncel\s+|ana\s+)?(?:oda[gğ][ıi]m|[oö]nceli[gğ]im)\s*(?::|=)?\s*([^\n.;]{2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[.;\n]|$)/i,
+      /\bkullan[ıi]c[ıi]n[ıi]n\s+(?:[sş]u\s+anki\s+|g[uü]ncel\s+|ana\s+)?(?:oda[gğ][ıi]|[oö]nceli[gğ]i)(?:\s*[:=]\s*|\s+)((?:\.(?!\s|$)|[^\n.;]){2,600}?)(?=\s+(?:and|ve)\s+(?:always|never|must|avoid|prefer)\b|[;\n]|\.(?=\s|$)|$)/i,
+    ],
+    parse(match) {
+      return capExtractedString(match[1], 300);
     },
   },
   {
@@ -145,7 +194,7 @@ function truncateAtWordBoundary(raw, maxLen = 96) {
   const slice = cleaned.slice(0, maxLen);
   const lastSpace = slice.lastIndexOf(' ');
   const cut = lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice;
-  return cut.replace(/[,;:\-–—]+$/, '').trim() || slice.trim();
+  return cut.replace(/[,;:\-\u2013\u2014]+$/, '').trim() || slice.trim();
 }
 
 /**
@@ -188,7 +237,7 @@ export function synthesizeTitle(text, explicitTitle = '') {
   return truncateAtWordBoundary(collapsed, 96) || 'Untitled slip';
 }
 
-function detectFirstPersonPii(text) {
+function detectProfilePii(text) {
   const raw = String(text || '');
   for (const extractor of PII_EXTRACTORS) {
     for (const pattern of extractor.patterns) {
@@ -243,10 +292,10 @@ export function classifyIngest({ text, title = '', domain = '', tags = [], targe
   }
 
   if (!skipProfileRouting) {
-    const pii = detectFirstPersonPii(combined);
+    const pii = detectProfilePii(combined);
     if (pii) {
       const remainder = combined.replace(pii.matchedText, ' ').replace(/\s+/g, ' ').trim();
-      const remainderMeaningful = remainder.replace(/^[\s.,;:!?()\-–—]+|[\s.,;:!?()\-–—]+$/g, '');
+      const remainderMeaningful = remainder.replace(/^[\s.,;:!?()\-\u2013\u2014]+|[\s.,;:!?()\-\u2013\u2014]+$/g, '');
       const hasTechInRemainder = remainderMeaningful.length >= 16 && TECHNICAL_RULE_RE.test(remainderMeaningful);
       const hasCodeFence = combined.includes('```') || /`[^`]{3,}`/.test(remainderMeaningful);
 
@@ -262,9 +311,22 @@ export function classifyIngest({ text, title = '', domain = '', tags = [], targe
       return {
         action: 'route-profile-candidate',
         targetVault: 'personal-profile',
-        reason: 'first-person-pii',
+        reason: /^(?:(?:the )?user|kullanici(?:nin)?)\b/.test(foldTurkish(pii.matchedText)) ? 'third-person-pii' : 'first-person-pii',
         candidate: { field: pii.field, proposedValue: pii.proposedValue },
       };
+    }
+
+    const normalizedDomain = foldTurkish(domain).replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (PROFILE_DOMAINS.has(normalizedDomain) && !PROFILE_CODE_RE.test(combined)) {
+      const proposedValue = capExtractedString(rawText);
+      if (proposedValue) {
+        return {
+          action: 'route-profile-candidate',
+          targetVault: 'personal-profile',
+          reason: 'profile-domain',
+          candidate: { field: normalizedDomain === 'role' ? 'role' : 'routine', proposedValue },
+        };
+      }
     }
   }
 

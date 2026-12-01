@@ -12,12 +12,28 @@ import {
   slugifyProject,
 } from './contracts.mjs';
 import { createLeaseManager } from './leases.mjs';
+import { listMemoryPackIndex } from './packs.mjs';
 import { createProfileStore } from './profile.mjs';
 import { createSealedStore } from './sealed.mjs';
 import { createSlipdexStore } from './store.mjs';
 
-const HOOK_STATE_FILENAME = 'hook-sessions.json';
-const MAX_TRACKED_SESSIONS = 64;
+const MAX_RADAR_TOKENS = 540;
+const READONLY_SUBAGENT_TYPES = new Set([
+  'research',
+  'browser',
+  'image-generator',
+  'explore',
+  'readonly',
+  'read-only',
+]);
+const READONLY_ROLE_TOKENS = [
+  'critic',
+  'research',
+  'readonly',
+  'read-only',
+  'verifier',
+  'auditor',
+];
 const GENERIC_FOLDER_NAMES = new Set([
   'desktop',
   'documents',
@@ -92,17 +108,139 @@ export function detectWorkspaceProject(cwd = process.cwd()) {
 }
 
 function truncateClean(text, maxChars = 92) {
-  const oneLine = String(text || '').replace(/\s+/g, ' ').trim();
+  const oneLine = String(text || '')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (oneLine.length <= maxChars) return oneLine;
-  return `${oneLine.slice(0, maxChars - 3).trimEnd()}...`;
+  return `${oneLine.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+}
+
+function resolveSafeTimeZone(rawTz) {
+  const candidate = String(rawTz || '').trim() || 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
+
+function formatLocalTime(nowMs, timeZone) {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    weekday: 'short',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = dtf.formatToParts(new Date(nowMs));
+  const map = Object.create(null);
+  for (const part of parts) {
+    map[part.type] = part.value;
+  }
+  const weekday = map.weekday || 'Day';
+  const year = map.year || '1970';
+  const month = map.month || '01';
+  const day = map.day || '01';
+  const hour = map.hour === '24' ? '00' : (map.hour || '00');
+  const minute = map.minute || '00';
+  return `${weekday} ${year}-${month}-${day} ${hour}:${minute} (${timeZone})`;
+}
+
+function formatElapsedAgo(nowMs, targetMs) {
+  const diffMs = Math.max(0, Number(nowMs) - Number(targetMs || nowMs));
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function findRecentOpenPulse({ store, taxonomy, handoff, projectSlug, nowMs, ctx }) {
+  let best = null;
+
+  if (handoff?.goal) {
+    const parsedHandoffTs = handoff.updatedAt ? Date.parse(String(handoff.updatedAt)) : NaN;
+    best = {
+      ts: Number.isFinite(parsedHandoffTs) ? parsedHandoffTs : 0,
+      scope: projectSlug || 'global',
+      title: truncateClean(handoff.goal, 72),
+    };
+  }
+
+  if (taxonomy.totalActive > 0 && store?.paths && fs.existsSync(store.paths.catalogPath)) {
+    const effectiveCtx = {
+      actor: 'agent',
+      sessionId: ctx.sessionId,
+      harness: ctx.harness,
+      offTheRecord: Boolean(ctx.offTheRecord),
+    };
+    const openVaults = (store.listVaults({ includeSealed: false, sessionContext: effectiveCtx, ctx: effectiveCtx }) || [])
+      .filter(
+        (v) =>
+          v &&
+          !v.locked &&
+          v.mode === 'read-write' &&
+          v.encryptionTier === 'open' &&
+          v.name !== 'sealed-journal' &&
+          v.name !== 'personal-profile'
+      );
+
+    const listOpenItemsSafe = (vaultName) => {
+      try {
+        const listed = store.listSlips({
+          vault: vaultName,
+          state: 'active',
+          limit: 200,
+          ctx: effectiveCtx,
+        });
+        return listed.items || [];
+      } catch {
+        return [];
+      }
+    };
+
+    for (const v of openVaults) {
+      for (const s of listOpenItemsSafe(v.name)) {
+        const ts = Number(s.updatedAt || s.createdAt || 0);
+        if (!best || ts > best.ts) {
+          const scope = v.name.startsWith('project:')
+            ? v.name.slice('project:'.length)
+            : String(s.domain || 'general');
+          best = {
+            ts,
+            scope,
+            title: truncateClean(s.title || s.text || 'Untitled slip', 72),
+          };
+        }
+      }
+    }
+  }
+
+  if (!best) return null;
+  const elapsed = best.ts > 0 ? formatElapsedAgo(nowMs, best.ts) : 'recently';
+  return {
+    elapsed,
+    scope: best.scope,
+    title: best.title,
+    timestamp: best.ts || null,
+    line: `Recent pulse: ${elapsed} in ${best.scope}: "${best.title}"`,
+  };
 }
 
 /**
- * Compile an ultra-compact (~120-180 token), zero-write Session Radar combining:
- * 1. Consented Shared Identity (`card_enabled = 1` & `share_with_agents = 1` only)
- * 2. Top pinned core preferences
- * 3. Active workspace project vault & handoff goal
- * 4. Existing taxonomy directory (vaults, domains, top tags) for dynamic search & clean filing
+ * Compile a compact (<= 380 token), zero-write Ambient Session Radar combining:
+ * 1. Local time & timezone
+ * 2. Consented Shared Identity (`card_enabled = 1` & `share_with_agents = 1` only)
+ * 3. Recent pulse across open vaults & active handoff
+ * 4. Top pinned core preferences & active workspace project
+ * 5. Compiled `read_file` memory packs & existing domain taxonomy
  */
 export function buildMemoryRadar({
   store,
@@ -110,11 +248,19 @@ export function buildMemoryRadar({
   cwd = process.cwd(),
   project,
   memoryLanguage: explicitMemoryLanguage,
+  now = Date.now(),
+  timeZone,
   maxPrefs = 4,
   maxDomains = 12,
   maxTags = 12,
+  maxPacks = 10,
   ctx = {},
 } = {}) {
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const defaultSystemTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const resolvedTimeZone = resolveSafeTimeZone(timeZone || defaultSystemTz);
+  const localTime = formatLocalTime(nowMs, resolvedTimeZone);
+
   const memoryLanguage = explicitMemoryLanguage
     ? normalizeMemoryLanguage(explicitMemoryLanguage)
     : readSlipdexConfig({ dataDir: store?.paths?.dataRoot }).memoryLanguage;
@@ -132,30 +278,46 @@ export function buildMemoryRadar({
       ? redactValueDeep(sharedProfileRaw)
       : null;
 
-  const taxonomy = store.getTaxonomy({
-    project: projectSlug || undefined,
-    topTagsLimit: maxTags,
-    ctx,
-  });
+  const hasCatalog = store?.paths?.catalogPath ? fs.existsSync(store.paths.catalogPath) : true;
+  const taxonomy = hasCatalog
+    ? store.getTaxonomy({
+        project: projectSlug || undefined,
+        topTagsLimit: maxTags,
+        ctx,
+      })
+    : {
+        totalActive: 0,
+        totalRevisions: 0,
+        vaults: [],
+        domains: [],
+        projects: [],
+        kinds: [],
+        topTags: [],
+      };
 
   // Collect up to `maxPrefs` pinned preferences (read-only, zero disk creation when empty)
   let pinnedPreferences = [];
-  if (taxonomy.totalActive > 0 && maxPrefs > 0) {
-    const listed = store.listSlips({
-      vault: 'engineering',
-      state: 'active',
-      kind: 'preference',
-      limit: 25,
-      ctx,
-    });
-    pinnedPreferences = (listed.items || [])
-      .filter((s) => s.pinned)
-      .slice(0, maxPrefs)
-      .map((s) => ({
-        id: s.id,
-        domain: s.domain,
-        text: truncateClean(s.text, 92),
-      }));
+  if (hasCatalog && taxonomy.totalActive > 0 && maxPrefs > 0) {
+    try {
+      const listed = store.listSlips({
+        vault: 'engineering',
+        state: 'active',
+        kind: 'preference',
+        limit: 25,
+        ctx,
+      });
+      pinnedPreferences = (listed.items || [])
+        .filter((s) => s.pinned)
+        .slice(0, maxPrefs)
+        .map((s) => ({
+          id: s.id,
+          domain: s.domain,
+          text: truncateClean(s.text, 80),
+        }));
+    } catch {
+      // intentional: engineering vault may be gated by user policy
+      pinnedPreferences = [];
+    }
   }
 
   let handoff = null;
@@ -165,7 +327,8 @@ export function buildMemoryRadar({
       if (found && found.found !== false && found.handoff) {
         handoff = {
           project: projectSlug,
-          goal: truncateClean(found.handoff.goal || found.handoff.summary || '', 110),
+          updatedAt: found.handoff.updatedAt || null,
+          goal: truncateClean(found.handoff.goal || found.handoff.summary || '', 96),
           next: Array.isArray(found.handoff.next) ? found.handoff.next.slice(0, 3) : [],
         };
       }
@@ -174,98 +337,184 @@ export function buildMemoryRadar({
     }
   }
 
-  const lines = ['[Slipdex Memory Radar]'];
+  const recentPulse = findRecentOpenPulse({
+    store,
+    taxonomy,
+    handoff,
+    projectSlug,
+    nowMs,
+    ctx,
+  });
+
+  const packs = listMemoryPackIndex({
+    store,
+    maxPacks,
+    maxTitlesPerPack: 3,
+    ctx,
+  });
+
+  const headerLines = [
+    '[Slipdex Memory Radar]',
+    `Local time: ${localTime}`,
+  ];
   if (sharedProfile) {
-    lines.push(`Shared identity: ${JSON.stringify(sharedProfile)}`);
+    headerLines.push(`Shared identity: ${JSON.stringify(sharedProfile)}`);
+  }
+  if (recentPulse) {
+    headerLines.push(recentPulse.line);
   }
   if (pinnedPreferences.length > 0) {
-    lines.push(`Pinned preferences: ${pinnedPreferences.map((p) => `[${p.domain}] ${p.text}`).join(' | ')}`);
+    headerLines.push(`Pinned preferences: ${pinnedPreferences.map((p) => `[${p.domain}] ${p.text}`).join(' | ')}`);
   }
   if (projectSlug) {
     const projVault = taxonomy.vaults.find((v) => v.name === `project:${projectSlug}`);
     const countLabel = projVault ? `${projVault.activeCount} slips` : 'new repo';
     const handoffPart = handoff?.goal ? ` | Last handoff: "${handoff.goal}"` : '';
-    lines.push(`Active project: ${projectSlug} (${countLabel})${handoffPart}`);
+    headerLines.push(`Active project: ${projectSlug} (${countLabel})${handoffPart}`);
   }
 
-  const vaultSummary = taxonomy.vaults.length > 0
-    ? taxonomy.vaults.map((v) => `${v.name}(${v.activeCount})`).join(', ')
-    : 'engineering(0)';
   const domainSummary = taxonomy.domains.length > 0
     ? taxonomy.domains.slice(0, maxDomains).map((d) => `${d.domain}(${d.count})`).join(', ')
     : 'none yet';
-  const tagSummary = taxonomy.topTags.length > 0
-    ? taxonomy.topTags.slice(0, maxTags).map((t) => t.tag).join(', ')
-    : 'none yet';
+  headerLines.push(`Domains: ${domainSummary}`);
 
-  lines.push(`Vaults: ${vaultSummary}`);
-  lines.push(`Existing domains (reuse first, else create clean kebab-case): ${domainSummary}`);
-  if (taxonomy.topTags.length > 0) {
-    lines.push(`Top tags: ${tagSummary}`);
-  }
+  const footerLines = [];
   if (memoryLanguage === 'en') {
-    lines.push('Memory language: en (English slips/queries; add native alias tags if user chats in another language)');
+    footerLines.push('Memory language: en (English slips/queries; add native alias tags)');
   } else {
     const langDesc = memoryLanguage === 'native' ? 'user chat language' : memoryLanguage;
-    lines.push(`Memory language: ${memoryLanguage} (store & query in ${langDesc})`);
+    footerLines.push(`Memory language: ${memoryLanguage} (store & query in ${langDesc})`);
   }
-  lines.push(
-    `Dynamic lookup: \`slipdex recall "<keywords>" --no-touch\` or \`slipdex context-pack "<task>"${projectSlug ? ` --project ${projectSlug}` : ''} --budget 800\``
-  );
-  lines.push(
-    `Save durable insights (reuse existing domain; pass ${projectSlug ? `--project ${projectSlug}` : '--project <slug> only inside a real repo'}): \`slipdex prefer|gotcha|decision|remember\` (kinds: preference, gotcha --fix, decision --rationale, fact, pattern; use \`supersede\` when updating old rules).`
+  footerLines.push(
+    `Write: \`slipdex prefer|gotcha|decision|remember\` (reuse domain; ${projectSlug ? `\`--project ${projectSlug}\`` : '`--project <slug>` in repos'}; user routine/role/focus -> \`profile\` candidate)`
   );
 
-  const markdown = redactValueDeep(lines.join('\n'));
+  const packLines = [];
+  if (packs.length === 0) {
+    const packsDirLabel = String(store?.paths?.packsDir || '').replace(/\\/g, '/');
+    packLines.push(`Memory packs (read via read_file when relevant): none yet (${packsDirLabel})`);
+  } else {
+    packLines.push('Memory packs (read via read_file when relevant):');
+    const baseTokens = estimateTokens([...headerLines, ...packLines, ...footerLines].join('\n'));
+    let tokenBudgetLeft = Math.max(24, MAX_RADAR_TOKENS - baseTokens - 6);
+    let includedPacks = 0;
+
+    for (const p of packs) {
+      const previewTitles = (p.sampleTitles || [])
+        .slice(0, 2)
+        .map((t) => truncateClean(t, 38))
+        .join('; ');
+      const line = `- ${p.label} (${p.filePath}): ${p.count} slip(s)${previewTitles ? ` - ${previewTitles}` : ''}`;
+      const lineCost = estimateTokens(line) + 1;
+      if (includedPacks > 0 && lineCost > tokenBudgetLeft) {
+        break;
+      }
+      packLines.push(line);
+      tokenBudgetLeft -= lineCost;
+      includedPacks += 1;
+    }
+
+    if (includedPacks < packs.length) {
+      packLines.push(`- ...+${packs.length - includedPacks} more pack(s) via \`slipdex packs list\``);
+    }
+  }
+
+  const rawMarkdown = [...headerLines, ...packLines, ...footerLines]
+    .join('\n')
+    .replace(/[\u2013\u2014]/g, '-');
+  const markdown = redactValueDeep(rawMarkdown);
+
   return {
     projectSlug,
     memoryLanguage,
+    localTime,
+    timeZone: resolvedTimeZone,
     sharedProfile,
+    recentPulse: recentPulse
+      ? { elapsed: recentPulse.elapsed, scope: recentPulse.scope, title: recentPulse.title, timestamp: recentPulse.timestamp }
+      : null,
     pinnedPreferences,
     handoff,
+    packs,
     taxonomy,
     estimatedTokens: estimateTokens(markdown),
     markdown,
   };
 }
 
-function readHookState(runtimeDir) {
-  try {
-    if (!fs.existsSync(runtimeDir)) return {};
-    const realDir = fs.realpathSync(runtimeDir);
-    const filePath = path.resolve(realDir, HOOK_STATE_FILENAME);
-    if (!filePath.startsWith(realDir + path.sep) || !fs.existsSync(filePath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+/**
+ * Detect read-only subagent invocations so PreInvocation never nudges agents lacking write tools.
+ * @param {Record<string, any>} [payload]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function isReadOnlySubagentHook(payload = {}, env = process.env) {
+  const subType = String(
+    payload?.subagentType || payload?.agentType || env?.ANTIGRAVITY_SUBAGENT_TYPE || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (subType && READONLY_SUBAGENT_TYPES.has(subType)) {
+    return true;
   }
+
+  const roleText = String(payload?.role || payload?.agentRole || '').toLowerCase();
+  if (roleText && READONLY_ROLE_TOKENS.some((tok) => roleText.includes(tok))) {
+    return true;
+  }
+
+  if (Array.isArray(payload?.availableTools)) {
+    const names = new Set(
+      payload.availableTools.map((item) =>
+        typeof item === 'string' ? item.trim() : String(item?.name || item?.toolName || '').trim()
+      )
+    );
+    if (!names.has('run_command') && !names.has('slipdex_remember')) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
-function writeHookState(runtimeDir, stateObj) {
-  try {
-    fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
-    const realDir = fs.realpathSync(runtimeDir);
-    const entries = Object.entries(stateObj)
-      .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
-      .slice(0, MAX_TRACKED_SESSIONS);
-    const trimmed = Object.fromEntries(entries);
-    const target = path.resolve(realDir, HOOK_STATE_FILENAME);
-    const tmp = path.resolve(realDir, `.hook-sessions-${process.pid}-${crypto.randomUUID()}.tmp`);
-    if (!target.startsWith(realDir + path.sep) || !tmp.startsWith(realDir + path.sep)) {
-      return false;
-    }
-    fs.writeFileSync(tmp, `${JSON.stringify(trimmed)}\n`, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, target);
-    return true;
-  } catch {
-    // intentional: hook state tracking is best-effort and must never fail the agent loop
-    return false;
+function computePromptHash(payload) {
+  const hasPromptField =
+    Boolean(payload && typeof payload === 'object') &&
+    (Object.hasOwn(payload, 'lastUserInput') || Object.hasOwn(payload, 'prompt'));
+  const rawInput =
+    typeof payload?.lastUserInput === 'string' && payload.lastUserInput.trim()
+      ? payload.lastUserInput.trim()
+      : typeof payload?.prompt === 'string' && payload.prompt.trim()
+        ? payload.prompt.trim()
+        : '';
+  return {
+    hasPromptField,
+    promptHash: rawInput ? crypto.createHash('sha256').update(rawInput, 'utf8').digest('hex') : null,
+  };
+}
+
+function formatHookSystemInjection(messageText, isClaudeCode, claudeEventName) {
+  if (isClaudeCode) {
+    return {
+      hookSpecificOutput: {
+        hookEventName: claudeEventName,
+        additionalContext: messageText,
+      },
+    };
   }
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: messageText,
+        },
+      },
+    ],
+  };
 }
 
 /**
- * Execute a fast, fail-open lifecycle hook (`session-start` or `pre-invocation`)
+ * Execute a fast, fail-open lifecycle hook (`session-start`, `pre-invocation`, or `user-prompt-submit`)
  * for Antigravity (`hooks.json`) and Claude Code (`settings.json`).
  */
 export function runLifecycleHook({
@@ -285,6 +534,7 @@ export function runLifecycleHook({
           payload = parsed;
         }
       } catch {
+        // intentional: malformed hook stdin falls back to empty payload
         payload = {};
       }
     }
@@ -299,6 +549,7 @@ export function runLifecycleHook({
     const cwd = String(
       payload.cwd || (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) || process.cwd()
     );
+    const { hasPromptField, promptHash } = computePromptHash(payload);
 
     const paths = resolveDataPaths({ dataDir, dbPath, env });
     const leaseManager = createLeaseManager({ dataDir: paths.dataRoot, dbPath, env });
@@ -319,6 +570,7 @@ export function runLifecycleHook({
 
     try {
       const normalizedEvent = String(event || '').trim().toLowerCase();
+      const hasCatalog = fs.existsSync(paths.catalogPath);
 
       if (normalizedEvent === 'session-start' || normalizedEvent === 'sessionstart') {
         const radar = buildMemoryRadar({
@@ -328,109 +580,183 @@ export function runLifecycleHook({
           ctx: hookCtx,
         });
 
-        if (!isOtr && fs.existsSync(paths.catalogPath)) {
-          const state = readHookState(paths.runtimeDir);
-          state[sessionId] = {
-            baselineRevisions: radar.taxonomy.totalRevisions,
-            lastNudgedInvocation: 0,
-            updatedAt: Date.now(),
-          };
-          writeHookState(paths.runtimeDir, state);
-        }
-
-        if (isClaudeCode) {
-          return {
-            hookSpecificOutput: {
-              hookEventName: 'SessionStart',
-              additionalContext: radar.markdown,
-            },
-          };
-        }
-
-        return {
-          injectSteps: [
+        if (!isOtr && hasCatalog) {
+          leaseManager.upsertHookSessionState(
+            sessionId,
             {
-              systemMessage: {
-                systemMessage: radar.markdown,
-              },
+              radarInjected: true,
+              baselineRevisions: radar.taxonomy.totalRevisions,
+              lastNudgedInvocation: 0,
+              userTurnCount: promptHash ? 1 : 0,
+              lastPromptHash: promptHash,
+              updatedAt: Date.now(),
             },
-          ],
-        };
+            { sessionId, env, offTheRecord: isOtr }
+          );
+        }
+
+        return formatHookSystemInjection(radar.markdown, isClaudeCode, 'SessionStart');
       }
 
-      if (normalizedEvent === 'pre-invocation' || normalizedEvent === 'preinvocation') {
+      if (
+        normalizedEvent === 'pre-invocation' ||
+        normalizedEvent === 'preinvocation' ||
+        normalizedEvent === 'user-prompt-submit' ||
+        normalizedEvent === 'userpromptsubmit'
+      ) {
         if (isOtr) {
           return {};
         }
-        const invocationNum = Number(payload.invocationNum ?? payload.invocation_num ?? 0);
-        if (!Number.isFinite(invocationNum) || invocationNum < 6) {
+
+        const prev = (hasCatalog ? leaseManager.getHookSessionState(sessionId) : null) || {
+          radarInjected: false,
+          baselineRevisions: null,
+          lastNudgedInvocation: 0,
+          userTurnCount: 0,
+          lastPromptHash: null,
+        };
+
+        // Mid-session zero-restart activation: session missed SessionStart -> inject Radar once!
+        if (!prev.radarInjected) {
+          const radar = buildMemoryRadar({
+            store,
+            profileStore,
+            cwd,
+            ctx: hookCtx,
+          });
+          const initialTurnCount = promptHash
+            ? (promptHash !== prev.lastPromptHash ? (prev.userTurnCount || 0) + 1 : Math.max(1, prev.userTurnCount || 0))
+            : (prev.userTurnCount || 0);
+          if (hasCatalog) {
+            leaseManager.upsertHookSessionState(
+              sessionId,
+              {
+                radarInjected: true,
+                baselineRevisions: radar.taxonomy.totalRevisions,
+                lastNudgedInvocation: prev.lastNudgedInvocation || 0,
+                userTurnCount: initialTurnCount,
+                lastPromptHash: promptHash ?? prev.lastPromptHash ?? null,
+                updatedAt: Date.now(),
+              },
+              { sessionId, env, offTheRecord: isOtr }
+            );
+          }
+          return formatHookSystemInjection(radar.markdown, isClaudeCode, 'UserPromptSubmit');
+        }
+
+        const promptChanged = Boolean(promptHash && promptHash !== prev.lastPromptHash);
+        const userTurnCount = promptChanged ? (prev.userTurnCount || 0) + 1 : (prev.userTurnCount || 0);
+        const nextPromptHash = promptHash ?? prev.lastPromptHash ?? null;
+
+        if (promptChanged && hasCatalog) {
+          leaseManager.upsertHookSessionState(
+            sessionId,
+            {
+              userTurnCount,
+              lastPromptHash: nextPromptHash,
+              updatedAt: Date.now(),
+            },
+            { sessionId, env, offTheRecord: isOtr }
+          );
+        }
+
+        if (isReadOnlySubagentHook(payload, env)) {
           return {};
         }
 
-        const state = fs.existsSync(paths.catalogPath) ? readHookState(paths.runtimeDir) : {};
-        const prev = state[sessionId] || { baselineRevisions: null, lastNudgedInvocation: 0 };
+        const invocationNum = Number(payload.invocationNum ?? payload.invocation_num ?? 0);
+        const turnGatePassed =
+          (hasPromptField && userTurnCount >= 4 && invocationNum >= 6) ||
+          (!hasPromptField && invocationNum >= 6);
+        if (!Number.isFinite(invocationNum) || !turnGatePassed) {
+          return {};
+        }
+
         if (prev.lastNudgedInvocation > 0 && invocationNum - prev.lastNudgedInvocation < 12) {
           return {};
         }
 
         const detected = detectWorkspaceProject(cwd);
-        const tax = store.getTaxonomy({
-          project: detected.projectSlug || undefined,
-          topTagsLimit: 6,
-          ctx: hookCtx,
-        });
+        const tax = hasCatalog
+          ? store.getTaxonomy({
+              project: detected.projectSlug || undefined,
+              topTagsLimit: 6,
+              ctx: hookCtx,
+            })
+          : {
+              totalActive: 0,
+              totalRevisions: 0,
+              vaults: [],
+              domains: [],
+              projects: [],
+              kinds: [],
+              topTags: [],
+            };
 
-        if (prev.baselineRevisions === null) {
-          state[sessionId] = {
-            baselineRevisions: tax.totalRevisions,
-            lastNudgedInvocation: 0,
-            updatedAt: Date.now(),
-          };
-          if (fs.existsSync(paths.catalogPath)) writeHookState(paths.runtimeDir, state);
+        const hasSessionCounter = typeof store.countSessionRevisions === 'function';
+        if (!hasSessionCounter && prev.baselineRevisions === null) {
+          if (hasCatalog) {
+            leaseManager.upsertHookSessionState(
+              sessionId,
+              {
+                radarInjected: true,
+                baselineRevisions: tax.totalRevisions,
+                lastNudgedInvocation: 0,
+                userTurnCount,
+                lastPromptHash: nextPromptHash,
+                updatedAt: Date.now(),
+              },
+              { sessionId, env, offTheRecord: isOtr }
+            );
+          }
           return {};
         }
 
-        // Agent already saved or updated at least 1 slip in this session -> stay silent!
-        if (tax.totalRevisions > prev.baselineRevisions) {
-          state[sessionId] = {
-            baselineRevisions: tax.totalRevisions,
-            lastNudgedInvocation: prev.lastNudgedInvocation,
-            updatedAt: Date.now(),
-          };
-          writeHookState(paths.runtimeDir, state);
+        const sessionRevisions = !hasCatalog
+          ? 0
+          : hasSessionCounter
+            ? Number(store.countSessionRevisions(sessionId, hookCtx) || 0)
+            : Math.max(0, tax.totalRevisions - (prev.baselineRevisions ?? tax.totalRevisions));
+
+        if (sessionRevisions > 0) {
+          if (hasCatalog && prev.baselineRevisions !== tax.totalRevisions) {
+            leaseManager.upsertHookSessionState(
+              sessionId,
+              {
+                radarInjected: true,
+                baselineRevisions: tax.totalRevisions,
+                lastNudgedInvocation: prev.lastNudgedInvocation,
+                userTurnCount,
+                lastPromptHash: nextPromptHash,
+                updatedAt: Date.now(),
+              },
+              { sessionId, env, offTheRecord: isOtr }
+            );
+          }
           return {};
         }
 
-        state[sessionId] = {
-          baselineRevisions: tax.totalRevisions,
-          lastNudgedInvocation: invocationNum,
-          updatedAt: Date.now(),
-        };
-        if (fs.existsSync(paths.catalogPath)) writeHookState(paths.runtimeDir, state);
+        if (hasCatalog) {
+          leaseManager.upsertHookSessionState(
+            sessionId,
+            {
+              radarInjected: true,
+              baselineRevisions: tax.totalRevisions,
+              lastNudgedInvocation: invocationNum,
+              userTurnCount,
+              lastPromptHash: nextPromptHash,
+              updatedAt: Date.now(),
+            },
+            { sessionId, env, offTheRecord: isOtr }
+          );
+        }
 
         const topDomains = tax.domains.slice(0, 8).map((d) => d.domain).join(', ') || 'engineering, backend, frontend';
         const projHint = detected.projectSlug ? ` (--project ${detected.projectSlug} for repo-specific notes)` : '';
         const checkpointMsg =
           `[Slipdex Checkpoint] Deep session active with 0 slips recorded so far. Before wrapping up, save any verified gotcha (--fix), decision (--rationale), benchmark/hardware fact, setup pattern, or user preference into an existing domain (${topDomains}) or a clean new kebab-case domain${projHint}.`;
 
-        if (isClaudeCode) {
-          return {
-            hookSpecificOutput: {
-              hookEventName: 'UserPromptSubmit',
-              additionalContext: checkpointMsg,
-            },
-          };
-        }
-
-        return {
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: checkpointMsg,
-              },
-            },
-          ],
-        };
+        return formatHookSystemInjection(checkpointMsg, isClaudeCode, 'UserPromptSubmit');
       }
 
       return {};
@@ -440,6 +766,7 @@ export function runLifecycleHook({
       sealedStore.close();
     }
   } catch {
+    // intentional: lifecycle hooks are best-effort and must fail open
     return {};
   }
 }

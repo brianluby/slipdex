@@ -1012,11 +1012,13 @@ export async function startStudioServer({
           },
         });
         const cleanName = normalizeVaultName(body.name);
+        const resolvedMode = body.mode || 'on-demand';
+        const resolvedTier = body.encryptionTier || (resolvedMode === 'on-demand' ? 'gated' : 'open');
         const vault = store.ensureVault(
           cleanName,
           {
-            mode: body.mode || 'on-demand',
-            encryptionTier: body.encryptionTier || 'open',
+            mode: resolvedMode,
+            encryptionTier: resolvedTier,
           },
           humanCtx
         );

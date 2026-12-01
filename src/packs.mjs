@@ -1,0 +1,746 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import {
+  SlipdexError,
+  foldTurkish,
+  redactValueDeep,
+  resolveDataPaths,
+} from './contracts.mjs';
+import { openSqlite } from './driver.mjs';
+import { createLeaseManager } from './leases.mjs';
+
+export const PROTOCOL_START_MARKER = '<!-- slipdex:protocol:start -->';
+export const PROTOCOL_END_MARKER = '<!-- slipdex:protocol:end -->';
+export const PACKS_START_MARKER = '<!-- slipdex:packs:start -->';
+export const PACKS_END_MARKER = '<!-- slipdex:packs:end -->';
+
+const MAX_SLIPS_PER_PACK = 25;
+const MAX_SEE_ALSO_LINKS = 6;
+const SEE_ALSO_EDGE_KINDS = new Set([
+  'relates_to',
+  'supersedes',
+  'contradicts',
+  'derived_from',
+]);
+
+function stripDashesAndCollapse(raw, maxChars = 0) {
+  const cleaned = String(raw || '')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (maxChars > 0 && cleaned.length > maxChars) {
+    return `${cleaned.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+  }
+  return cleaned;
+}
+
+const WIN_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
+function safePackSlug(raw) {
+  const cleaned = foldTurkish(raw)
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
+    .slice(0, 64)
+    .replace(/[^a-z0-9]+$/g, '') || 'general';
+  return WIN_RESERVED_STEM_RE.test(cleaned) ? `domain-${cleaned}` : cleaned;
+}
+
+function toForwardSlash(filePath) {
+  return String(filePath || '').replace(/\\/g, '/');
+}
+
+function sortPackSlips(slips) {
+  return [...slips].sort(
+    (a, b) =>
+      Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+      (b.hitCount || 0) - (a.hitCount || 0) ||
+      (b.updatedAt || 0) - (a.updatedAt || 0) ||
+      (b.id || 0) - (a.id || 0)
+  );
+}
+
+function isEffectiveOffTheRecord(paths, { env, offTheRecord, sessionId }) {
+  return offTheRecord || createLeaseManager({ dataDir: paths.dataRoot, env }).isOffTheRecord(undefined, { sessionId, env });
+}
+
+function listOpenVaultsForAgent(store, ctx) {
+  const allVaults = store.listVaults({
+    includeSealed: false,
+    sessionContext: ctx,
+    ctx,
+  });
+  return (allVaults || []).filter(
+    (v) =>
+      v &&
+      !v.locked &&
+      v.mode === 'read-write' &&
+      v.encryptionTier === 'open' &&
+      v.name !== 'sealed-journal' &&
+      v.name !== 'personal-profile' &&
+      (v.storeKind === undefined || v.storeKind === 'text')
+  );
+}
+
+function listAllActiveSlipsInOpenVault(store, vaultName, ctx) {
+  const items = [];
+  let cursor = 0;
+  for (let page = 0; page < 50; page += 1) {
+    const res = store.listSlips({
+      vault: vaultName,
+      state: 'active',
+      limit: 200,
+      cursor,
+      ctx,
+    });
+    if (Array.isArray(res?.items) && res.items.length > 0) {
+      items.push(...res.items);
+    }
+    if (!res?.nextCursor) break;
+    cursor = res.nextCursor;
+  }
+  return items;
+}
+
+function resolvePackTargetForSlip(vaultName, slip) {
+  if (vaultName === 'engineering') {
+    const domain = slip.domain || 'general';
+    const slug = safePackSlug(domain);
+    const needsDomainPrefix = slug.startsWith('project--') || slug.startsWith('vault-') || domain.startsWith('domain-');
+    const fileStem = needsDomainPrefix ? `domain-${slug}` : slug;
+    return {
+      packKey: `domain:${domain}`,
+      label: domain,
+      domain,
+      vaultName,
+      fileName: `${fileStem}.md`,
+      recallFlag: `--domain ${domain}`,
+    };
+  }
+  if (vaultName.startsWith('project:')) {
+    const project = vaultName.slice('project:'.length);
+    return {
+      packKey: vaultName,
+      label: vaultName,
+      domain: project,
+      vaultName,
+      fileName: `project--${safePackSlug(project)}.md`,
+      recallFlag: `--project ${project}`,
+    };
+  }
+  const vSlug = safePackSlug(vaultName);
+  return {
+    packKey: `vault:${vaultName}`,
+    label: vaultName,
+    domain: vSlug,
+    vaultName,
+    fileName: `vault-${vSlug}.md`,
+    recallFlag: `--vault ${vaultName}`,
+  };
+}
+
+function disambiguatePackFileNames(packMap) {
+  const entries = [...packMap.values()].sort((a, b) => a.packKey.localeCompare(b.packKey));
+  const reserved = new Set(entries.map(({ fileName }) => fileName));
+  const seen = new Set();
+  for (const entry of entries) {
+    if (seen.has(entry.fileName)) {
+      const stem = entry.fileName.slice(0, -3);
+      const hash = crypto.createHash('sha256').update(entry.packKey).digest('hex').slice(0, 12);
+      let candidate = `${stem}-${hash}.md`;
+      for (let suffix = 2; reserved.has(candidate); suffix += 1) {
+        candidate = `${stem}-${hash}-${suffix}.md`;
+      }
+      entry.fileName = candidate;
+      reserved.add(candidate);
+    }
+    seen.add(entry.fileName);
+  }
+}
+
+function renderPackSlipMarkdown(slip) {
+  const cleanTitle = stripDashesAndCollapse(redactValueDeep(String(slip.title || 'Untitled slip')), 120);
+  const cleanText = String(redactValueDeep(String(slip.text || '')))
+    .replace(/[\u2013\u2014]/g, '-')
+    .trim();
+  const normTitle = cleanTitle.replace(/[.…:]+$/g, '').trim().toLowerCase();
+  const startsWithTitle = normTitle.length >= 6 && cleanText.toLowerCase().startsWith(normTitle);
+  const body = startsWithTitle ? cleanText : `${cleanTitle}: ${cleanText}`;
+
+  const badges = [`#${slip.id}`, String(slip.kind || 'fact')];
+  if (slip.vault && slip.vault.startsWith('project:') && slip.domain) {
+    badges.push(String(slip.domain));
+  }
+  if (slip.pinned) {
+    badges.push('pinned');
+  }
+
+  const lines = [`- **[${badges.join(' | ')}]** ${body}`];
+  if (slip.fix && String(slip.fix).trim()) {
+    lines.push(`  - Fix: ${stripDashesAndCollapse(redactValueDeep(String(slip.fix)))}`);
+  }
+  if (slip.rationale && String(slip.rationale).trim()) {
+    lines.push(`  - Rationale: ${stripDashesAndCollapse(redactValueDeep(String(slip.rationale)))}`);
+  }
+  if (Array.isArray(slip.tags) && slip.tags.length > 0) {
+    lines.push(
+      `  - Tags: ${slip.tags.map((t) => `\`${stripDashesAndCollapse(redactValueDeep(String(t)), 48)}\``).join(', ')}`
+    );
+  }
+  if (Array.isArray(slip.files) && slip.files.length > 0) {
+    lines.push(
+      `  - Files: ${slip.files.map((f) => `\`${stripDashesAndCollapse(redactValueDeep(String(f)), 160)}\``).join(', ')}`
+    );
+  }
+  return lines.join('\n');
+}
+
+function renderCompiledPackMarkdown(pack, seeAlsoLinks) {
+  const sorted = sortPackSlips(pack.slips);
+  const total = sorted.length;
+  const visible = sorted.slice(0, MAX_SLIPS_PER_PACK);
+  const lines = [
+    `# Slipdex Memory Pack: ${stripDashesAndCollapse(pack.label, 80)}`,
+    `> Vault: \`${stripDashesAndCollapse(pack.vaultName, 80)}\` | Active slips: ${total}`,
+    '',
+    '## Active Slips',
+    ...visible.map((s) => renderPackSlipMarkdown(s)),
+  ];
+
+  if (total > MAX_SLIPS_PER_PACK) {
+    lines.push(
+      '',
+      `> ${total - MAX_SLIPS_PER_PACK} older slips omitted. Run \`slipdex recall "<query>" ${pack.recallFlag}\` to search all ${total} entries.`
+    );
+  }
+
+  if (Array.isArray(seeAlsoLinks) && seeAlsoLinks.length > 0) {
+    lines.push('', '## See Also (Connected Packs)');
+    for (const ref of seeAlsoLinks.slice(0, MAX_SEE_ALSO_LINKS)) {
+      lines.push(`- [${ref.otherFile}](./${ref.otherFile}): #${ref.otherId} ${ref.otherTitle} (${ref.edgeKind})`);
+    }
+  }
+
+  return `${redactValueDeep(lines.join('\n'))}\n`;
+}
+
+function atomicWriteConfinedFile(realParentDir, fileName, content, mode = 0o600) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,96}$/.test(fileName)) {
+    throw new SlipdexError('INVALID_PATH', `Unsafe filename "${fileName}"`, { status: 422, exitCode: 2 });
+  }
+  const target = path.resolve(realParentDir, fileName);
+  const tmp = path.resolve(realParentDir, `.slipdex-pack-${process.pid}-${crypto.randomUUID()}.tmp`);
+  if (!target.startsWith(realParentDir + path.sep) || !tmp.startsWith(realParentDir + path.sep)) {
+    throw new SlipdexError('INVALID_PATH', 'Pack write escaped directory confinement.', { status: 422, exitCode: 2 });
+  }
+
+  let fileMode = mode;
+  if (fs.existsSync(target)) {
+    const st = fs.lstatSync(target);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new SlipdexError('INVALID_PATH', `Refusing to overwrite non-regular file: ${target}`, {
+        status: 422,
+        exitCode: 2,
+      });
+    }
+    const realExisting = fs.realpathSync(target);
+    if (!realExisting.startsWith(realParentDir + path.sep)) {
+      throw new SlipdexError('INVALID_PATH', 'Existing pack file resolved outside confinement.', {
+        status: 422,
+        exitCode: 2,
+      });
+    }
+    fileMode = st.mode ?? mode;
+    const current = fs.readFileSync(realExisting, 'utf8');
+    if (current === content) {
+      return { written: false, path: target };
+    }
+  }
+
+  const fd = fs.openSync(tmp, 'wx', fileMode);
+  try {
+    try {
+      fs.writeFileSync(fd, content, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, target);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return { written: true, path: target };
+}
+
+/**
+ * Read-only index of open-vault memory packs sorted by active count descending (zero disk writes).
+ */
+export function listMemoryPackIndex({
+  store,
+  maxPacks = 14,
+  maxTitlesPerPack = 3,
+  ctx = {},
+} = {}) {
+  if (!store || !store.paths) return [];
+  if (!fs.existsSync(store.paths.catalogPath)) return [];
+
+  const effectiveCtx = {
+    actor: 'agent',
+    sessionId: ctx.sessionId,
+    harness: ctx.harness,
+    offTheRecord: Boolean(ctx.offTheRecord),
+  };
+
+  let openVaults;
+  try {
+    openVaults = listOpenVaultsForAgent(store, effectiveCtx);
+  } catch {
+    return [];
+  }
+
+  const packMap = new Map();
+  for (const v of openVaults) {
+    const activeSlips = listAllActiveSlipsInOpenVault(store, v.name, effectiveCtx);
+    for (const slip of activeSlips) {
+      const target = resolvePackTargetForSlip(v.name, slip);
+      let entry = packMap.get(target.packKey);
+      if (!entry) {
+        entry = {
+          packKey: target.packKey,
+          vaultName: target.vaultName,
+          label: target.label,
+          fileName: target.fileName,
+          slips: [],
+        };
+        packMap.set(target.packKey, entry);
+      }
+      entry.slips.push(slip);
+    }
+  }
+  disambiguatePackFileNames(packMap);
+
+  const safeMaxPacks = Math.max(1, Math.min(64, Math.trunc(Number(maxPacks) || 14)));
+  const safeMaxTitles = Math.max(1, Math.min(8, Math.trunc(Number(maxTitlesPerPack) || 3)));
+
+  return [...packMap.values()]
+    .map((entry) => {
+      const sorted = sortPackSlips(entry.slips);
+      const sampleTitles = sorted
+        .slice(0, safeMaxTitles)
+        .map((s) => stripDashesAndCollapse(redactValueDeep(String(s.title || s.text || 'Untitled')), 54));
+      return {
+        packKey: entry.packKey,
+        vaultName: entry.vaultName,
+        label: entry.label,
+        filePath: toForwardSlash(path.join(store.paths.packsDir, entry.fileName)),
+        count: sorted.length,
+        sampleTitles,
+      };
+    })
+    .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label)))
+    .slice(0, safeMaxPacks);
+}
+
+/**
+ * Compile open-vault slips into instant `read_file` Markdown packs with cross-pack `See Also` pointers.
+ * Strictly skips `offTheRecord` sessions, `on-demand`/`gated`/`encrypted` vaults, `personal-profile`, and `sealed-journal`.
+ */
+export function syncMemoryPacks({
+  store,
+  dataDir,
+  dbPath,
+  env = process.env,
+  dryRun = false,
+  offTheRecord = false,
+  sessionId,
+} = {}) {
+  const paths = resolveDataPaths({ dataDir: dataDir || store?.paths?.dataRoot, dbPath, env });
+  if (isEffectiveOffTheRecord(paths, { env, offTheRecord, sessionId })) {
+    return { synced: false, skippedOffTheRecord: true, packs: [] };
+  }
+  if (!store) {
+    throw new SlipdexError('INVALID_INPUT', 'syncMemoryPacks requires a Slipdex store instance.', {
+      status: 422,
+      exitCode: 2,
+    });
+  }
+
+  if (/^[\\/]{2}/.test(paths.dataRoot) || /^[\\/]{2}/.test(paths.packsDir)) {
+    throw new SlipdexError('INVALID_PATH', 'Refusing to write memory packs to a network UNC path.', {
+      status: 422,
+      exitCode: 2,
+    });
+  }
+
+  const agentCtx = { actor: 'agent', offTheRecord: false, sessionId, env };
+  const hasCatalog = fs.existsSync(paths.catalogPath);
+  const openVaults = hasCatalog ? listOpenVaultsForAgent(store, agentCtx) : [];
+
+  const packMap = new Map();
+  const activeNodeToPack = new Map();
+
+  for (const v of openVaults) {
+    const activeSlips = listAllActiveSlipsInOpenVault(store, v.name, agentCtx);
+    for (const slip of activeSlips) {
+      const target = resolvePackTargetForSlip(v.name, slip);
+      let entry = packMap.get(target.packKey);
+      if (!entry) {
+        entry = {
+          ...target,
+          slips: [],
+          seeAlsoMap: new Map(),
+        };
+        packMap.set(target.packKey, entry);
+      }
+      entry.slips.push(slip);
+      activeNodeToPack.set(`${v.name}:${slip.id}`, {
+        pack: entry,
+        slip,
+      });
+    }
+  }
+  disambiguatePackFileNames(packMap);
+
+  for (const v of openVaults) {
+    const graph = store.getGraph({ vaults: [v.name], vault: v.name, ctx: agentCtx });
+    const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+    for (const edge of edges) {
+      if (!edge || edge.inferred) continue;
+      const edgeKind = String(edge.kind || edge.edgeKind || '');
+      if (!SEE_ALSO_EDGE_KINDS.has(edgeKind)) continue;
+
+      const srcInfo = activeNodeToPack.get(String(edge.source || ''));
+      const dstInfo = activeNodeToPack.get(String(edge.target || ''));
+      if (!srcInfo || !dstInfo || srcInfo.pack === dstInfo.pack) continue;
+
+      for (const [from, to] of [[srcInfo, dstInfo], [dstInfo, srcInfo]]) {
+        const refKey = `${to.pack.fileName}#${to.slip.id}:${edgeKind}`;
+        if (!from.pack.seeAlsoMap.has(refKey)) {
+          from.pack.seeAlsoMap.set(refKey, {
+            otherFile: to.pack.fileName,
+            otherId: to.slip.id,
+            otherTitle: stripDashesAndCollapse(redactValueDeep(String(to.slip.title || '')), 72),
+            edgeKind,
+          });
+        }
+      }
+    }
+  }
+
+  const compiledPacks = [...packMap.values()]
+    .map((entry) => {
+      const sorted = sortPackSlips(entry.slips);
+      const seeAlsoLinks = [...entry.seeAlsoMap.values()].slice(0, MAX_SEE_ALSO_LINKS);
+      const markdown = renderCompiledPackMarkdown(entry, seeAlsoLinks);
+      const sampleTitles = sorted
+        .slice(0, 3)
+        .map((s) => stripDashesAndCollapse(redactValueDeep(String(s.title || s.text || 'Untitled')), 54));
+      return {
+        packKey: entry.packKey,
+        vaultName: entry.vaultName,
+        label: entry.label,
+        fileName: entry.fileName,
+        filePath: toForwardSlash(path.join(paths.packsDir, entry.fileName)),
+        count: sorted.length,
+        sampleTitles,
+        seeAlsoCount: seeAlsoLinks.length,
+        markdown,
+      };
+    })
+    .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label)));
+
+  if (dryRun) {
+    return {
+      synced: false,
+      dryRun: true,
+      packsDir: toForwardSlash(paths.packsDir),
+      writtenCount: 0,
+      removedCount: 0,
+      packs: compiledPacks.map(({ markdown: _md, vaultName: _vn, ...meta }) => meta),
+    };
+  }
+
+  const runUnderCatalogLock = (fn) => {
+    if (!fs.existsSync(paths.catalogPath)) {
+      return fn(null);
+    }
+    if (typeof store.withCatalogPublicationLock === 'function') {
+      return store.withCatalogPublicationLock(fn);
+    }
+    const lockDb = openSqlite(paths.catalogPath, { readOnly: false });
+    try {
+      lockDb.exec('BEGIN IMMEDIATE;');
+      try {
+        const result = fn(lockDb);
+        lockDb.exec('COMMIT;');
+        return result;
+      } catch (err) {
+        try {
+          lockDb.exec('ROLLBACK;');
+        } catch (rbErr) {
+          if (err && typeof err === 'object') {
+            err.rollbackCause = rbErr;
+          }
+        }
+        throw err;
+      }
+    } finally {
+      lockDb.close();
+    }
+  };
+
+  return runUnderCatalogLock((catDb) => {
+    const latestOpenSet = catDb
+      ? new Set(
+          catDb
+            .prepare(
+              `SELECT name FROM vaults
+               WHERE store_kind = 'text'
+                 AND mode = 'read-write'
+                 AND encryption_tier = 'open'
+                 AND name NOT IN ('sealed-journal', 'personal-profile')`
+            )
+            .all()
+            .map((r) => String(r.name))
+        )
+      : new Set();
+    const publishablePacks = compiledPacks.filter((p) => latestOpenSet.has(p.vaultName));
+
+    if (publishablePacks.length === 0 && !fs.existsSync(paths.packsDir)) {
+      return {
+        synced: true,
+        dryRun: false,
+        packsDir: toForwardSlash(paths.packsDir),
+        writtenCount: 0,
+        removedCount: 0,
+        packs: [],
+      };
+    }
+
+    fs.mkdirSync(paths.dataRoot, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(paths.packsDir, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(paths.packsDir).isSymbolicLink()) {
+      throw new SlipdexError('INVALID_PATH', 'Refusing to write into symlinked packs directory.', {
+        status: 422,
+        exitCode: 2,
+      });
+    }
+    const realRoot = fs.realpathSync(paths.dataRoot);
+    const realPacksDir = fs.realpathSync(paths.packsDir);
+    if (!realPacksDir.startsWith(realRoot + path.sep)) {
+      throw new SlipdexError('INVALID_PATH', 'packsDir escaped dataRoot confinement.', {
+        status: 422,
+        exitCode: 2,
+      });
+    }
+
+    const expectedFileNames = new Set();
+    let writtenCount = 0;
+    for (const pack of publishablePacks) {
+      expectedFileNames.add(pack.fileName);
+      const writeRes = atomicWriteConfinedFile(realPacksDir, pack.fileName, pack.markdown, 0o600);
+      if (writeRes.written) writtenCount += 1;
+      pack.filePath = toForwardSlash(writeRes.path);
+    }
+
+    let removedCount = 0;
+    for (const dirent of fs.readdirSync(realPacksDir, { withFileTypes: true })) {
+      if (!dirent.isFile() || dirent.isSymbolicLink() || !dirent.name.endsWith('.md')) continue;
+      if (expectedFileNames.has(dirent.name)) continue;
+      const staleCandidate = path.resolve(realPacksDir, dirent.name);
+      if (!staleCandidate.startsWith(realPacksDir + path.sep)) continue;
+      const realStale = fs.realpathSync(staleCandidate);
+      if (realStale.startsWith(realPacksDir + path.sep)) {
+        fs.unlinkSync(realStale);
+        removedCount += 1;
+      }
+    }
+
+    return {
+      synced: true,
+      dryRun: false,
+      packsDir: toForwardSlash(realPacksDir),
+      writtenCount,
+      removedCount,
+      packs: publishablePacks.map(({ markdown: _md, ...meta }) => meta),
+    };
+  });
+}
+
+function renderHooklessPacksBlock(packs, packsDir) {
+  const lines = [
+    PACKS_START_MARKER,
+    '### Compiled Memory Packs (`read_file` directly when relevant)',
+  ];
+  const list = Array.isArray(packs) ? packs.slice(0, 12) : [];
+  if (list.length === 0) {
+    lines.push(`- None yet (\`${toForwardSlash(packsDir)}\`). Packs compile automatically as open-vault slips are saved.`);
+  } else {
+    for (const p of list) {
+      const titles = Array.isArray(p.sampleTitles) && p.sampleTitles.length > 0
+        ? ` - ${p.sampleTitles.slice(0, 2).map((t) => stripDashesAndCollapse(redactValueDeep(t), 52)).join('; ')}`
+        : '';
+      lines.push(`- \`${stripDashesAndCollapse(p.label, 48)}\` (\`${toForwardSlash(p.filePath)}\`, ${p.count} slip(s))${titles}`);
+    }
+  }
+  lines.push(PACKS_END_MARKER);
+  return redactValueDeep(lines.join('\n'));
+}
+
+/**
+ * Upsert a compact `<!-- slipdex:packs:start --> ... <!-- slipdex:packs:end -->` index block
+ * into hookless client instruction files (`~/.cursor/rules/slipdex.mdc`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`)
+ * ONLY when running against the default OS `dataRoot` or an explicit `homeOverride`.
+ */
+export function updateHooklessClientPackIndexes({
+  packs = [],
+  store,
+  dataDir,
+  dbPath,
+  env = process.env,
+  homeOverride,
+  clients,
+  dryRun = false,
+  offTheRecord = false,
+  sessionId,
+} = {}) {
+  const effectivePaths = resolveDataPaths({ dataDir, dbPath, env });
+  if (isEffectiveOffTheRecord(effectivePaths, { env, offTheRecord, sessionId })) {
+    return { updated: false, skippedOffTheRecord: true, files: [] };
+  }
+
+  const rawHomeOverride = homeOverride || env?.SLIPDEX_HOME_OVERRIDE || '';
+  const isolated = Boolean(rawHomeOverride);
+  const osDefaultDataRoot = resolveDataPaths({ env: { ...env, SLIPDEX_HOME: '' } }).dataRoot;
+
+  if (!isolated && path.resolve(effectivePaths.dataRoot) !== path.resolve(osDefaultDataRoot)) {
+    return { updated: false, skippedNonDefaultDataDir: true, files: [] };
+  }
+
+  let home = os.homedir();
+  if (isolated) {
+    if (/^[\\/]{2}/.test(String(rawHomeOverride).trim())) {
+      return { updated: false, files: [] };
+    }
+    const resolvedHome = path.resolve(rawHomeOverride);
+    if (!fs.existsSync(resolvedHome)) {
+      return { updated: false, files: [] };
+    }
+    home = fs.realpathSync(resolvedHome);
+  }
+
+  const codexRoot = isolated ? path.join(home, '.codex') : (env?.CODEX_HOME || path.join(home, '.codex'));
+  const configHome = isolated ? path.join(home, '.config') : (env?.XDG_CONFIG_HOME || path.join(home, '.config'));
+  const allowedClientSet = Array.isArray(clients) && clients.length > 0 ? new Set(clients) : null;
+
+  const targets = [
+    { client: 'cursor', filePath: path.join(home, '.cursor', 'rules', 'slipdex.mdc'), maxBytes: 0 },
+    { client: 'codex', filePath: path.join(codexRoot, 'AGENTS.md'), maxBytes: 0 },
+    { client: 'opencode', filePath: path.join(configHome, 'opencode', 'AGENTS.md'), maxBytes: 0 },
+  ].filter((t) => !allowedClientSet || allowedClientSet.has(t.client));
+
+  const runIndexPublish = (catDb) => {
+    let filteredPacks = Array.isArray(packs) ? packs : [];
+    if (catDb) {
+      const latestOpenSet = new Set(
+        catDb
+          .prepare(
+            `SELECT name FROM vaults
+             WHERE store_kind = 'text'
+               AND mode = 'read-write'
+               AND encryption_tier = 'open'
+               AND name NOT IN ('sealed-journal', 'personal-profile')`
+          )
+          .all()
+          .map((r) => String(r.name))
+      );
+      filteredPacks = filteredPacks.filter((p) => !p?.vaultName || latestOpenSet.has(p.vaultName));
+    }
+
+    const rawBlock = renderHooklessPacksBlock(filteredPacks, effectivePaths.packsDir);
+    const updatedFiles = [];
+
+    for (const target of targets) {
+      if (/^[\\/]{2}/.test(target.filePath) || !fs.existsSync(target.filePath)) continue;
+      const st = fs.lstatSync(target.filePath);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+
+      const parentDir = path.dirname(target.filePath);
+      const realParent = fs.realpathSync(parentDir);
+      const realFile = fs.realpathSync(target.filePath);
+      if (!realFile.startsWith(realParent + path.sep)) continue;
+
+      const existing = fs.readFileSync(realFile, 'utf8');
+      if (!existing.includes(PROTOCOL_START_MARKER)) continue;
+
+      const nl = existing.includes('\r\n') ? '\r\n' : '\n';
+      const normalizedBlock = nl === '\r\n' ? rawBlock.replace(/\n/g, '\r\n') : rawBlock;
+
+      let nextContent;
+      const pStart = existing.indexOf(PACKS_START_MARKER);
+      const pEnd = existing.indexOf(PACKS_END_MARKER);
+      if (pStart >= 0 && pEnd > pStart) {
+        nextContent = existing.slice(0, pStart) + normalizedBlock + existing.slice(pEnd + PACKS_END_MARKER.length);
+      } else {
+        const protoEnd = existing.indexOf(PROTOCOL_END_MARKER);
+        if (protoEnd >= 0) {
+          const afterProto = protoEnd + PROTOCOL_END_MARKER.length;
+          const tail = existing.slice(afterProto);
+          const cleanTail = tail.replace(/^(?:\r?\n)+/, '');
+          nextContent = cleanTail.length > 0
+            ? `${existing.slice(0, afterProto)}${nl}${nl}${normalizedBlock}${nl}${nl}${cleanTail}`
+            : `${existing.slice(0, afterProto)}${nl}${nl}${normalizedBlock}${nl}`;
+        } else {
+          nextContent = `${existing.trimEnd()}${nl}${nl}${normalizedBlock}${nl}`;
+        }
+      }
+
+      if (target.maxBytes > 0 && Buffer.byteLength(nextContent, 'utf8') > target.maxBytes) {
+        continue;
+      }
+
+      if (nextContent !== existing) {
+        if (!dryRun) {
+          atomicWriteConfinedFile(realParent, path.basename(realFile), nextContent, st.mode ?? 0o644);
+        }
+        updatedFiles.push({ client: target.client, path: realFile, changed: true });
+      } else {
+        updatedFiles.push({ client: target.client, path: realFile, changed: false });
+      }
+    }
+
+    return {
+      updated: updatedFiles.some((f) => f.changed),
+      dryRun: Boolean(dryRun),
+      files: updatedFiles,
+    };
+  };
+
+  if (dryRun || !fs.existsSync(effectivePaths.catalogPath)) {
+    return runIndexPublish(null);
+  }
+  if (store && typeof store.withCatalogPublicationLock === 'function') {
+    return store.withCatalogPublicationLock(runIndexPublish);
+  }
+  const lockDb = openSqlite(effectivePaths.catalogPath, { readOnly: false });
+  try {
+    lockDb.exec('BEGIN IMMEDIATE;');
+    try {
+      const out = runIndexPublish(lockDb);
+      lockDb.exec('COMMIT;');
+      return out;
+    } catch (err) {
+      try {
+        lockDb.exec('ROLLBACK;');
+      } catch (rbErr) {
+        if (err && typeof err === 'object') {
+          err.rollbackCause = rbErr;
+        }
+      }
+      throw err;
+    }
+  } finally {
+    lockDb.close();
+  }
+}

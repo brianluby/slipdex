@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.1';
 export const STORE_FORMAT = '2.0';
 export const DEFAULT_UI_PORT = 4377;
 export const DEFAULT_MEMORY_LANGUAGE = 'en';
@@ -46,6 +46,9 @@ export const VALID_EDGE_KINDS = Object.freeze([
 
 export const VALID_PROFILE_FIELDS = Object.freeze([
   'name',
+  'role',
+  'routine',
+  'focus',
   'email',
   'age',
   'timezone',
@@ -255,7 +258,7 @@ export function normalizeVaultName(raw) {
 /**
  * Resolve cross-platform Slipdex data root without touching ~/.gemini/config/vault.
  * @param {{ dataDir?: string, dbPath?: string, env?: NodeJS.ProcessEnv }} [opts]
- * @returns {{ dataRoot: string, vaultsDir: string, profileDir: string, sealedDir: string, handoffsDir: string, backupsDir: string, runtimeDir: string, catalogPath: string }}
+ * @returns {{ dataRoot: string, vaultsDir: string, packsDir: string, profileDir: string, sealedDir: string, handoffsDir: string, backupsDir: string, runtimeDir: string, catalogPath: string, configPath: string }}
  */
 export function resolveDataPaths(opts = {}) {
   const env = opts.env || process.env;
@@ -282,6 +285,7 @@ export function resolveDataPaths(opts = {}) {
   return {
     dataRoot,
     vaultsDir: path.join(dataRoot, 'vaults'),
+    packsDir: path.join(dataRoot, 'packs'),
     profileDir: path.join(dataRoot, 'profile'),
     sealedDir: path.join(dataRoot, 'sealed'),
     handoffsDir: path.join(dataRoot, 'handoffs'),

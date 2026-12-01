@@ -180,6 +180,7 @@ const COMMAND_ALLOWED_FLAGS = {
     'no-global-rules', 'memory-lang', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run',
   ],
   config: ['memory-lang', 'dry-run'],
+  packs: ['dry-run', 'limit'],
   taxonomy: ['vault', 'project', 'limit'],
   radar: ['cwd', 'project'],
   hook: ['harness'],
@@ -444,8 +445,9 @@ function printHelp(VERSION) {
     '  supersede <id> [newText]  Supersede slip with new head & lineage edge',
     '  link <fromId> <toId>      Create directed edge (--kind supersedes|relates_to|contradicts|...)',
     '',
-    'RETRIEVAL, RADAR, TAXONOMY & PROPOSALS:',
-    '  radar                     Compile ~130-token Session Radar (identity, prefs, handoff, categories)',
+    'RETRIEVAL, RADAR, PACKS, TAXONOMY & PROPOSALS:',
+    '  radar                     Compile <=380-token Ambient Session Radar (time, identity, pulse, packs)',
+    '  packs <sync|list>         Sync or inspect compiled read_file memory packs (--dry-run, --limit)',
     '  taxonomy                  Inspect existing vaults, domains, projects, kinds, and top tags',
     '  recall <query>            Hybrid FTS5 BM25 + recency RRF search (--vault, --limit, --no-touch)',
     '  context-pack [query]      Compile token-budgeted briefing (--project, --budget, --files)',
@@ -625,16 +627,21 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         dataDir: flags['data-dir'] ? String(flags['data-dir']) : undefined,
         dbPath: flags.db ? String(flags.db) : undefined,
         dryRun: Boolean(flags['dry-run']),
+        offTheRecord: Boolean(flags['off-the-record']),
+        sessionId: flags['session-id'] ? String(flags['session-id']) : undefined,
         env: process.env,
       });
       writeOut(
         report,
         asJson,
-        (r) => [
-          `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.mcpEnabled ? '' : ' (CLI + hooks mode, MCP off)'}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`,
-          ...(r.legacyMigration?.reconciled ? [`Reconciled legacy brain.db (${r.legacyMigration.total} memories, ${r.legacyMigration.handoffsMigrated} handoffs)`] : []),
-          ...(r.desktop?.shortcutPaths?.length ? [`Desktop Studio shortcut: ${r.desktop.shortcutPaths.join(', ')}`] : []),
-        ].join('\n')
+        (r) => {
+          const base = [
+            `Initialized Slipdex for ${r.configuredClients.length} client(s): ${r.configuredClients.join(', ')}${r.mcpEnabled ? '' : ' (CLI + hooks mode, MCP off)'}${r.workspace ? ` + ${r.workspace.agentsPath}` : ''}${r.desktop ? ' + desktop launcher' : ''}${r.dryRun ? ' (dry-run)' : ''}`,
+            ...(r.legacyMigration?.reconciled ? [`Reconciled legacy brain.db (${r.legacyMigration.total} memories, ${r.legacyMigration.handoffsMigrated} handoffs)`] : []),
+            ...(r.desktop?.shortcutPaths?.length ? [`Desktop Studio shortcut: ${r.desktop.shortcutPaths.join(', ')}`] : []),
+          ].join('\n');
+          return r.activeRadar ? `${base}\n\n[SLIPDEX ACTIVE IN CURRENT SESSION]\n${r.activeRadar}` : base;
+        }
       );
       return report.ok === false ? 1 : 0;
     } catch (err) {
@@ -1354,11 +1361,16 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
           process.stderr.write('[slipdex] vault create requires <name>\n');
           return 2;
         }
+        const resolvedMode = String(flags.mode || 'on-demand');
+        const explicitTier = flags['encryption-tier'] || flags.tier;
+        const resolvedTier = explicitTier
+          ? String(explicitTier)
+          : (resolvedMode === 'on-demand' ? 'gated' : 'open');
         const v = store.ensureVault(
           normalizeVaultName(name),
           {
-            mode: String(flags.mode || 'on-demand'),
-            encryptionTier: String(flags['encryption-tier'] || flags.tier || 'open'),
+            mode: resolvedMode,
+            encryptionTier: resolvedTier,
           },
           ctx
         );
@@ -2016,6 +2028,65 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         ].join('\n')
       );
       return 0;
+    }
+
+    if (command === 'packs') {
+      const { listMemoryPackIndex, syncMemoryPacks, updateHooklessClientPackIndexes } = await import('../src/packs.mjs');
+      const sub = cmdArgs[0] || 'list';
+      if (sub === 'sync') {
+        const synced = syncMemoryPacks({
+          store,
+          dataDir: store.paths.dataRoot,
+          env: process.env,
+          dryRun: Boolean(flags['dry-run']),
+          offTheRecord,
+        });
+        if (!flags['dry-run'] && !offTheRecord) {
+          updateHooklessClientPackIndexes({
+            packs: synced.packs,
+            store,
+            dataDir: store.paths.dataRoot,
+            homeOverride: flags.home ? String(flags.home) : undefined,
+            env: process.env,
+          });
+        }
+        writeOut(
+          synced,
+          asJson,
+          (r) =>
+            r.skippedOffTheRecord
+              ? 'Skipped pack sync (off-the-record active).'
+              : `Synced ${r.packs.length} memory pack(s) in ${r.packsDir} (${r.writtenCount} written, ${r.removedCount} pruned)${r.dryRun ? ' (dry-run)' : ''}.`
+        );
+        return 0;
+      }
+      if (sub === 'list') {
+        const packs = listMemoryPackIndex({
+          store,
+          maxPacks: flags.limit !== undefined ? Number(flags.limit) : 25,
+          ctx,
+        });
+        const payload = {
+          packsDir: store.paths.packsDir.replace(/\\/g, '/'),
+          packs,
+        };
+        writeOut(
+          payload,
+          asJson,
+          (r) =>
+            r.packs.length === 0
+              ? `No compiled memory packs yet (${r.packsDir}).`
+              : r.packs
+                  .map(
+                    (p) =>
+                      `- ${p.label} (${p.filePath}): ${p.count} slip(s)${p.sampleTitles?.length ? ` - ${p.sampleTitles.join('; ')}` : ''}`
+                  )
+                  .join('\n')
+        );
+        return 0;
+      }
+      process.stderr.write(`[slipdex] Unknown packs subcommand "${sub}" (expected sync|list)\n`);
+      return 2;
     }
 
     if (command === 'radar') {

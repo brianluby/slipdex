@@ -68,8 +68,24 @@ export function translateLegacyBrainArgs(rawArgs) {
   return out;
 }
 
+function isQuietShimCall(rawArgs) {
+  if (process.env.SLIPDEX_QUIET_SHIM === '1') {
+    return true;
+  }
+  return Array.isArray(rawArgs) && rawArgs.some((arg) => {
+    const token = String(arg);
+    return (
+      token === '--json' ||
+      token === '--quiet' ||
+      token === '-q' ||
+      token.startsWith('--json=') ||
+      token.startsWith('--quiet=')
+    );
+  });
+}
+
 export async function runBrainShim(rawArgs = process.argv.slice(2)) {
-  if (process.env.SLIPDEX_QUIET_SHIM !== '1') {
+  if (!isQuietShimCall(rawArgs)) {
     process.stderr.write('[slipdex] Deprecation notice: "brain" is deprecated; migrate to "slipdex" (run "slipdex migrate-v1").\n');
   }
   const first = rawArgs[0] || '';
