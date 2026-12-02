@@ -409,12 +409,38 @@ export function seedDemoWorkspace(targetDataDir) {
           vault: 'engineering',
           kind: 'decision',
           domain: 'frontend',
-          title: 'Proportional sqrt(N) domain rings and hover-spotlight lineage arcs on Canvas',
-          text: 'Size constellation domain ellipses proportionally to Math.sqrt(memberCount), float domain pills above top rims, rest cross-cluster edges at 0.085 alpha, and spotlight 1-hop multi-domain neighbors at 0.90 alpha on hover.',
-          rationale: 'Eliminates edge spaghetti and label collisions when vaults scale past 80 slips.',
+          title: 'Group lineage nodes with soft domain gravity',
+          text: 'Start nodes at seeded positions near their domain. Let edge springs respond to dragging, highlight two hops around the selection, and stop the animation loop when the graph settles.',
+          rationale: 'Stable initial positions make repeated visits easier to compare. Sleeping between interactions leaves the canvas idle.',
           tags: ['canvas', 'visualization', 'ux', 'frontend'],
           files: ['public/app.js'],
           humanVerified: true,
+        },
+      },
+
+      {
+        slug: 'frontSearchReview',
+        ctx: claudeCtx,
+        input: {
+          vault: 'engineering',
+          kind: 'decision',
+          domain: 'frontend',
+          title: 'Keep quick search inside the map toolbar',
+          text: 'Highlight matching slips directly in the lineage map while retaining neighboring nodes for orientation.',
+          tags: ['search', 'canvas'],
+        },
+      },
+
+      {
+        slug: 'importedSearchNote',
+        ctx: opencodeCtx,
+        input: {
+          vault: 'engineering',
+          kind: 'preference',
+          domain: 'frontend',
+          title: 'Imported map search guidance',
+          text: 'Highlight matching slips directly in the lineage map while retaining neighboring nodes for orientation during search.',
+          tags: ['search', 'interop'],
         },
       },
 
