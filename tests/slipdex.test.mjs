@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { openSqlite } from '../src/driver.mjs';
 import { VERSION, foldTurkish, redactSecrets } from '../src/contracts.mjs';
 import { classifyIngest, enforceSecretGuard } from '../src/classifier.mjs';
-import { listMemoryPackIndex, syncMemoryPacks, updateHooklessClientPackIndexes } from '../src/packs.mjs';
+import { listMemoryPackIndex, refreshHooklessIdentityLine, syncMemoryPacks, updateHooklessClientPackIndexes } from '../src/packs.mjs';
 import { createSlipdexStore } from '../src/store.mjs';
 import { migrateLegacyBrainDb } from '../src/migrate.mjs';
 import {
@@ -29,7 +29,7 @@ import {
 import { createSealedStore } from '../src/sealed.mjs';
 import { createProfileStore } from '../src/profile.mjs';
 import { createLeaseManager } from '../src/leases.mjs';
-import { exportExternal, importExternal } from '../src/interop.mjs';
+import { discoverExternalMemorySources, exportExternal, importExternal } from '../src/interop.mjs';
 import {
   compileForkCapsule,
   discoverSessions,
@@ -3074,7 +3074,7 @@ test('17. v0.4 migrates legacy 8-field profile.db, routes routine/role/focus PII
   const localKeyPath = path.join(profileDir, '.profile.key');
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-  assert.equal(VERSION, '0.4.1');
+  assert.equal(VERSION, '0.4.2');
 
   const CANARY_UNSHARED_EMAIL = 'canary-unshared-040@example.test';
   const CANARY_GATED_PACK = 'CANARY_GATED_PACK_991122_NEVER_IN_MD';
@@ -3459,7 +3459,7 @@ test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B 
   const stack = createStack(dataDir);
 
   try {
-    assert.equal(VERSION, '0.4.1');
+    assert.equal(VERSION, '0.4.2');
 
     // 1. Read-only subagent detection & per-session hook_sessions in leases.db (Items #1 & #2)
     assert.equal(isReadOnlySubagentHook({ subagentType: 'research' }, {}), true);
@@ -3913,6 +3913,426 @@ test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B 
     }
   } finally {
     stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('19. v0.4.2 Presentation-Ready: 1-click source discovery, Doctor auto-fix + prompt, monotonic full reset, settings API, hookless identity, and Cursor self-heal', async () => {
+  const tmp = makeTempDir('slipdex-v042-');
+  const fakeHome = path.join(tmp, 'home');
+  const fakeWorkspace = path.join(tmp, 'workspace');
+  const dataDir = path.join(tmp, 'data');
+  const env = {
+    ...makeCleanHumanEnv(),
+    SLIPDEX_HOME_OVERRIDE: fakeHome,
+    CODEX_HOME: path.join(fakeHome, '.codex'),
+    XDG_CONFIG_HOME: path.join(fakeHome, '.config'),
+    APPDATA: path.join(fakeHome, 'AppData', 'Roaming'),
+  };
+  let studio = null;
+  let stack = null;
+
+  try {
+    // 1. 1-Click source discovery across Claude (directory with linked notes), Codex, Cursor (excluding slipdex.mdc), OpenCode, Obsidian, MCP
+    fs.mkdirSync(path.join(fakeHome, '.claude', 'projects', 'demo-app', 'memory'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.cursor', 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.gemini'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.mcp'), { recursive: true });
+    fs.mkdirSync(path.join(fakeWorkspace, 'src'), { recursive: true });
+    const obsidianDir = path.join(tmp, 'obsidian-vault');
+    fs.mkdirSync(obsidianDir, { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.config', 'obsidian'), { recursive: true });
+
+    fs.writeFileSync(path.join(fakeHome, '.claude', 'CLAUDE.md'), '# Claude Global\n- Always run strict typecheck before release.\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude', 'projects', 'demo-app', 'memory', 'MEMORY.md'),
+      '# Demo Memory\n- [Redis Pool](redis-pool.md)\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude', 'projects', 'demo-app', 'memory', 'redis-pool.md'),
+      '# Redis Pool Note\nSet maxRetriesPerRequest to null on BullMQ worker connections.\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(fakeHome, '.codex', 'AGENTS.md'), '# Codex Rules\n- Keep migrations reversible.\n', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.cursor', 'rules', 'slipdex.mdc'), '## Slipdex Dynamic Memory Protocol\nSelf rule must be ignored.\n', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.cursor', 'rules', 'team.mdc'), '---\ndescription: Team rule\n---\nAlways use keyset pagination on audit logs.\n', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.config', 'opencode', 'AGENTS.md'), '# OpenCode\n- Avoid global mutable singletons.\n', 'utf8');
+    fs.writeFileSync(path.join(fakeHome, '.gemini', 'GEMINI.md'), '# Gemini\n- Run deterministic tests before shipping.\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fakeHome, '.config', 'obsidian', 'obsidian.json'),
+      JSON.stringify({ vaults: { v1: { path: obsidianDir, ts: Date.now() } } }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(obsidianDir, 'architecture.md'), '# Architecture\nPrefer WAL mode for concurrent local SQLite reads.\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fakeHome, '.mcp', 'memory.json'),
+      JSON.stringify({ entities: [{ name: 'CachePolicy', entityType: 'rule', observations: ['TTL for session cache is 300 seconds'] }] }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(fakeWorkspace, 'src', 'valid.mjs'), 'export const ok = true;\n', 'utf8');
+
+    const leaseManager = createLeaseManager({ dataDir });
+    const profileStore = createProfileStore({ dataDir, leaseManager, env });
+    const sealedStore = createSealedStore({ dataDir });
+    const store = createSlipdexStore({ dataDir, leaseManager, profileStore, sealedStore, env });
+    stack = {
+      leaseManager,
+      profileStore,
+      sealedStore,
+      store,
+      close() {
+        store.close();
+        profileStore.close();
+        sealedStore.close();
+      },
+    };
+    const discovered = discoverExternalMemorySources({ homeDir: fakeHome, cwd: fakeWorkspace, env, store: stack.store });
+    const ids = discovered.sources.map((s) => s.id);
+    assert.ok(ids.includes('claude-global'), 'Must detect Claude global CLAUDE.md');
+    assert.ok(ids.some((id) => id.startsWith('claude-project-')), 'Must detect Claude project memory directory');
+    assert.ok(ids.includes('codex-global'), 'Must detect Codex global AGENTS.md');
+    assert.ok(ids.includes('cursor-global'), 'Must detect Cursor non-slipdex .mdc rules');
+    assert.ok(ids.includes('opencode-global'), 'Must detect OpenCode AGENTS.md');
+    assert.ok(ids.includes('antigravity-global'), 'Must detect Antigravity GEMINI.md');
+    assert.ok(ids.some((id) => id.startsWith('obsidian-')), 'Must detect Obsidian vault');
+    assert.ok(ids.includes('mcp-home'), 'Must detect MCP memory JSON');
+
+    const claudeProj = discovered.sources.find((s) => s.id.startsWith('claude-project-'));
+    assert.equal(claudeProj.kind, 'dir', 'Claude project memory source must target memory directory so linked notes import');
+    const claudeImport = importExternal({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      sourcePath: claudeProj.path,
+      format: 'claude-memory',
+      vault: 'engineering',
+      ctx: { actor: 'import', sessionId: 'import-claude', harness: 'claude-memory', env },
+    });
+    assert.ok(claudeImport.imported >= 1, 'Importing discovered Claude project memory dir must ingest linked sibling notes');
+    const recalledClaude = stack.store.recallSlips('BullMQ maxRetriesPerRequest', { ctx: { actor: 'human' } });
+    assert.ok(recalledClaude.hits.some((h) => h.text.includes('BullMQ')), 'Linked Claude note must be searchable after 1-click import');
+
+    // Cursor 1-click import must exclude slipdex.mdc
+    const cursorSrc = discovered.sources.find((s) => s.id === 'cursor-global');
+    const cursorImport = importExternal({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      sourcePath: cursorSrc.path,
+      format: 'cursor',
+      vault: 'engineering',
+      ctx: { actor: 'import', sessionId: 'import-cursor', harness: 'cursor', env },
+    });
+    assert.equal(cursorImport.imported, 1, 'Cursor import must ingest team.mdc and ignore slipdex.mdc');
+
+    // 2. Doctor deterministic auto-fixes (including dropped current_fts + cross-vault workspace safety) & copyable Agent Fix Prompt
+    const humanCtx = { actor: 'human', sessionId: 'h-v042', harness: 'web-ui', env, workspaceRoot: fakeWorkspace };
+    const lowSig = stack.store.rememberSlip(
+      { kind: 'fact', domain: 'general', text: 'TODO' },
+      humanCtx
+    );
+    const brokenFileSlip = stack.store.rememberSlip(
+      {
+        kind: 'fact',
+        domain: 'backend',
+        text: 'File reference audit slip with valid and missing paths.',
+        files: ['src/valid.mjs', 'src/deleted-file.mjs'],
+      },
+      humanCtx
+    );
+    const otherProjSlip = stack.store.rememberSlip(
+      {
+        vault: 'project:other-repo',
+        kind: 'fact',
+        domain: 'backend',
+        text: 'Relative path from another repository that bulk fix-all-safe must keep.',
+        files: ['crates/engine/lib.rs'],
+      },
+      humanCtx
+    );
+    const missingFixGotcha = stack.store.rememberSlip(
+      { kind: 'gotcha', domain: 'backend', text: 'Connection pool stalls during failover without explicit keepalive.' },
+      humanCtx
+    );
+    const dupA = stack.store.rememberSlip(
+      { kind: 'decision', domain: 'ops', text: 'Always rotate signing keys every ninety days for production tokens.', rationale: 'Limits blast radius.' },
+      humanCtx
+    );
+    const dupB = stack.store.rememberSlip(
+      { kind: 'decision', domain: 'ops', text: 'Always rotate signing keys every ninety days for production tokens now.', rationale: 'Reduces exposure window.' },
+      humanCtx
+    );
+
+    // Simulate missing current_fts table in engineering vault -> runAudit must report BRAIN-008 instead of throwing, and rebuild-fts must recover it
+    const engMeta = stack.store.listVaults({ sessionContext: humanCtx }).find((v) => v.name === 'engineering');
+    const engDbPath = path.join(dataDir, 'vaults', `${engMeta.vaultId}.db`);
+    const rawEng = openSqlite(engDbPath);
+    try {
+      rawEng.exec('DROP TABLE current_fts;');
+    } finally {
+      rawEng.close();
+    }
+    const auditBefore = stack.store.runAudit({ ctx: humanCtx, workspaceRoot: fakeWorkspace });
+    assert.ok(auditBefore.findings.some((f) => f.ruleId === 'BRAIN-008'), 'Missing current_fts must surface as BRAIN-008');
+    assert.ok(auditBefore.findings.some((f) => f.ruleId === 'BRAIN-002'), 'Low-signal slip must surface as BRAIN-002');
+    assert.ok(auditBefore.findings.some((f) => f.ruleId === 'BRAIN-006'), 'Broken workspace file must surface as BRAIN-006');
+    assert.ok(auditBefore.findings.some((f) => f.ruleId === 'BRAIN-003'), 'Gotcha without fix must surface as BRAIN-003');
+
+    const promptRes = stack.store.buildHygieneAgentPrompt({ ctx: humanCtx });
+    assert.ok(promptRes.findingCount >= 1);
+    assert.ok(
+      promptRes.prompt.includes(`slipdex edit ${missingFixGotcha.slip.id} --vault engineering --if-rev 1 --fix`),
+      'Agent fix prompt must emit actionable CLI edit command with exact headRev'
+    );
+
+    // Bulk fix-all-safe WITHOUT workspaceRoot must NOT strip project:other-repo relative files
+    const bulkSafe = stack.store.applyHygieneFix({
+      action: 'fix-all-safe',
+      ctx: { actor: 'human', sessionId: 'h-v042', harness: 'web-ui', env },
+    });
+    assert.ok(bulkSafe.details.ftsRebuilt >= 1, 'fix-all-safe must rebuild dropped FTS table');
+    assert.equal(bulkSafe.details.lowSignalArchived, 1, 'fix-all-safe must archive low-signal slip');
+    const otherAfterBulk = stack.store.getSlip('project:other-repo', otherProjSlip.slip.id, humanCtx).slip;
+    assert.deepEqual(otherAfterBulk.files, ['crates/engine/lib.rs'], 'Bulk fix-all-safe without workspaceRoot must preserve other project relative paths');
+    assert.equal(stack.store.getSlip('engineering', lowSig.slip.id, humanCtx).slip.state, 'archived');
+
+    // Explicit prune-broken-files with workspaceRoot strips only the missing path and preserves append-only revision history
+    const pruneRes = stack.store.applyHygieneFix({
+      action: 'prune-broken-files',
+      vault: 'engineering',
+      slipId: brokenFileSlip.slip.id,
+      ctx: humanCtx,
+    });
+    assert.equal(pruneRes.fixedCount, 1);
+    const prunedSlip = stack.store.getSlip('engineering', brokenFileSlip.slip.id, humanCtx).slip;
+    assert.deepEqual(prunedSlip.files, ['src/valid.mjs']);
+    assert.equal(prunedSlip.headRev, 2, 'Doctor file prune must append a new revision rather than mutating in place');
+
+    // Supersede duplicate
+    const supRes = stack.store.applyHygieneFix({
+      action: 'supersede-duplicate',
+      vault: 'engineering',
+      slipId: dupA.slip.id,
+      duplicateId: dupB.slip.id,
+      ctx: humanCtx,
+    });
+    assert.equal(supRes.fixedCount, 1);
+    assert.equal(stack.store.getSlip('engineering', dupB.slip.id, humanCtx).slip.state, 'superseded');
+
+    // 3. Corrupted duplicate Cursor slipdex.mdc self-heals on slipdex init (and installs hookless pack block in .codex/AGENTS.md)
+    const corruptedCursorPath = path.join(fakeHome, '.cursor', 'rules', 'slipdex.mdc');
+    fs.writeFileSync(
+      corruptedCursorPath,
+      [
+        '---',
+        'description: Slipdex memory',
+        'alwaysApply: true',
+        '---',
+        '## Slipdex Dynamic Memory Protocol',
+        'Legacy duplicated text above marker.',
+        '<!-- slipdex:protocol:start -->',
+        '## Slipdex Memory (`slipdex`)',
+        'Marker block.',
+        '<!-- slipdex:protocol:end -->',
+      ].join('\n'),
+      'utf8'
+    );
+    runOnboardInit({ homeDir: fakeHome, dataDir, configureMcp: false, installDesktop: false, env });
+    const healedCursor = fs.readFileSync(corruptedCursorPath, 'utf8');
+    assert.equal(healedCursor.includes('Legacy duplicated text above marker'), false, 'slipdex init must remove legacy duplicated Cursor protocol text');
+    assert.equal((healedCursor.match(/<!-- slipdex:protocol:start -->/g) || []).length, 1);
+
+    // 4. Hookless consented identity line auto-sync + instant strip on card_enabled=0
+    stack.profileStore.setCardEnabled(true, { actor: 'human', sessionId: 'h-v042' });
+    stack.profileStore.setField('name', 'Ada Lovelace', { actor: 'human', sessionId: 'h-v042', shareWithAgents: true });
+    stack.profileStore.setField('routine', 'Weekday classes 09:00-15:00', { actor: 'human', sessionId: 'h-v042', shareWithAgents: true });
+    const codexAgentsAfterOn = fs.readFileSync(path.join(fakeHome, '.codex', 'AGENTS.md'), 'utf8');
+    assert.ok(codexAgentsAfterOn.includes('Consented user identity:'), 'Hookless AGENTS.md must receive consented identity summary');
+    assert.ok(codexAgentsAfterOn.includes('Ada Lovelace'));
+
+    // Importing AGENTS.md after slipdex init must strip managed slipdex:protocol and slipdex:packs blocks
+    const codexReimport = importExternal({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      sourcePath: path.join(fakeHome, '.codex', 'AGENTS.md'),
+      format: 'codex',
+      vault: 'engineering',
+      dryRun: true,
+      ctx: { actor: 'import', sessionId: 'import-codex-managed', harness: 'codex', env },
+    });
+    const previewJson = JSON.stringify(codexReimport.preview || []);
+    assert.equal(previewJson.includes('Ada Lovelace'), false, 'Managed slipdex:packs identity line must never be self-imported');
+    assert.equal(previewJson.includes('Slipdex Memory'), false, 'Managed slipdex:protocol block must never be self-imported');
+
+    // Prune-broken-files must never mutate already-archived slips
+    const archivedBroken = stack.store.rememberSlip(
+      { kind: 'fact', domain: 'backend', text: 'Archived slip with missing file ref.', files: ['src/never-existed.mjs'] },
+      humanCtx
+    );
+    stack.store.archiveSlip('engineering', archivedBroken.slip.id, { ifRev: 1 }, humanCtx);
+    const pruneArchivedRes = stack.store.applyHygieneFix({
+      action: 'prune-broken-files',
+      vault: 'engineering',
+      slipId: archivedBroken.slip.id,
+      ctx: humanCtx,
+    });
+    assert.equal(pruneArchivedRes.fixedCount, 0, 'prune-broken-files must ignore archived slips');
+    assert.equal(stack.store.getSlip('engineering', archivedBroken.slip.id, humanCtx).slip.headRev, 2);
+
+    stack.profileStore.setCardEnabled(false, { actor: 'human', sessionId: 'h-v042' });
+    const codexAgentsAfterOff = fs.readFileSync(path.join(fakeHome, '.codex', 'AGENTS.md'), 'utf8');
+    assert.equal(codexAgentsAfterOff.includes('Ada Lovelace'), false, 'Disabling Identity Card must strip consented identity from hookless AGENTS.md immediately');
+
+    // 5. Authenticated Studio API (i18n.js, settings PATCH + OTR block, discover, hygiene/fix, hygiene/prompt, maintenance/clean)
+    studio = await startStudioServer({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      sealedStore: stack.sealedStore,
+      leaseManager: stack.leaseManager,
+      port: 0,
+      demo: false,
+      env,
+      allowHostSessions: false,
+    });
+    const validHost = `127.0.0.1:${studio.port}`;
+    const baseUrl = `http://${validHost}`;
+    const apiReq = (reqPath, opts = {}) =>
+      rawHttpRequest({ port: studio.port, path: reqPath, ...opts, headers: { host: validHost, ...(opts.headers || {}) } });
+
+    const i18nRes = await apiReq('/i18n.js');
+    assert.equal(i18nRes.status, 200);
+    assert.ok(i18nRes.text.includes('__SLIPDEX_I18N__'), '/i18n.js must serve bilingual dictionary bundle');
+
+    const exchange = await apiReq('/api/v1/session/exchange', {
+      method: 'POST',
+      headers: { origin: baseUrl, 'content-type': 'application/json' },
+      body: JSON.stringify({ code: studio.bootstrapCode }),
+    });
+    assert.equal(exchange.status, 200, exchange.text);
+    const { token } = parseJsonSafe(exchange.text);
+    const readHeaders = { authorization: `Bearer ${token}` };
+    const authHeaders = { origin: baseUrl, authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    const patchSettings = await apiReq('/api/v1/settings', {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ uiLanguage: 'tr', packAutoSync: false, graphPrefs: { orbStyle: 'glass', nodeScale: 1.25 } }),
+    });
+    assert.equal(patchSettings.status, 200, patchSettings.text);
+    const savedSettings = parseJsonSafe(patchSettings.text);
+    assert.equal(savedSettings.uiLanguage, 'tr');
+    assert.equal(savedSettings.packAutoSync, false);
+    assert.equal(savedSettings.memoryLanguage, 'en', 'PATCH settings must preserve untouched memoryLanguage');
+    assert.equal(savedSettings.graphPrefs.orbStyle, 'glass');
+
+    // OTR must block PATCH /api/v1/settings
+    const otrOn = await apiReq('/api/v1/session/off-the-record', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(otrOn.status, 200, otrOn.text);
+    const blockedSettings = await apiReq('/api/v1/settings', {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ uiLanguage: 'en' }),
+    });
+    assert.equal(blockedSettings.status, 403, 'OTR must block settings writes');
+    await apiReq('/api/v1/session/off-the-record', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: false }),
+    });
+
+    const apiDiscover = await apiReq('/api/v1/interop/discover', { headers: readHeaders });
+    assert.equal(apiDiscover.status, 200, apiDiscover.text);
+    const liveSources = parseJsonSafe(apiDiscover.text).sources;
+    assert.ok(liveSources.length >= 5);
+    assert.equal(liveSources.some((s) => s.id === 'harvest-sessions'), false, 'Isolated home discovery must not leak real host sessions');
+
+    // Live --demo mode must never leak real host filesystem paths on /api/v1/interop/discover
+    const demoStudio = await startStudioServer({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      sealedStore: stack.sealedStore,
+      leaseManager: stack.leaseManager,
+      port: 0,
+      demo: true,
+      env,
+      allowHostSessions: false,
+    });
+    try {
+      const demoHost = `127.0.0.1:${demoStudio.port}`;
+      const demoEx = await rawHttpRequest({
+        port: demoStudio.port,
+        method: 'POST',
+        path: '/api/v1/session/exchange',
+        headers: { host: demoHost, origin: `http://${demoHost}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: demoStudio.bootstrapCode }),
+      });
+      const demoToken = parseJsonSafe(demoEx.text).token;
+      const demoDisc = await rawHttpRequest({
+        port: demoStudio.port,
+        method: 'GET',
+        path: '/api/v1/interop/discover',
+        headers: { host: demoHost, authorization: `Bearer ${demoToken}` },
+      });
+      assert.equal(demoDisc.status, 200, demoDisc.text);
+      assert.equal(demoDisc.text.includes(fakeHome), false, 'Live --demo discover must never expose host home paths');
+      assert.ok(demoDisc.text.includes('~/.claude/CLAUDE.md'), 'Live --demo discover must return synthetic sample paths');
+    } finally {
+      await demoStudio.close();
+    }
+
+    const apiPrompt = await apiReq('/api/v1/hygiene/prompt', { headers: readHeaders });
+    assert.equal(apiPrompt.status, 200, apiPrompt.text);
+    assert.ok(parseJsonSafe(apiPrompt.text).findingCount >= 1);
+
+    // 6. Cleanup & Full Reset safety: rejects missing confirmation / agent actor, backs up, preserves sealed + profile, keeps IDs strictly monotonic
+    assert.throws(
+      () => stack.store.cleanWorkspace({ scope: 'all', confirmReset: false, ctx: humanCtx }),
+      (err) => err.code === 'RESET_CONFIRMATION_REQUIRED'
+    );
+    assert.throws(
+      () => stack.store.cleanWorkspace({ scope: 'all', confirmReset: true, ctx: { actor: 'agent', sessionId: 'a1' } }),
+      (err) => err.code === 'RESET_CONFIRMATION_REQUIRED'
+    );
+
+    // Seed sealed-journal entry to prove full reset never touches protected vaults
+    stack.sealedStore.initialize('v042-sealed-passphrase-123!');
+    const sealedAdded = stack.sealedStore.append('Private note that must survive full reset intact.');
+    assert.ok(sealedAdded.receipt);
+
+    const prevMaxId = Math.max(dupA.slip.id, dupB.slip.id, brokenFileSlip.slip.id, missingFixGotcha.slip.id);
+    const cleanAllRes = await apiReq('/api/v1/maintenance/clean', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ scope: 'all', createBackup: true, confirmReset: true }),
+    });
+    assert.equal(cleanAllRes.status, 200, cleanAllRes.text);
+    const resetReport = parseJsonSafe(cleanAllRes.text);
+    assert.equal(resetReport.ok, true);
+    assert.ok(resetReport.backupDir && fs.existsSync(resetReport.backupDir), 'Full reset must create backup directory');
+    assert.deepEqual(resetReport.preservedVaults.sort(), ['personal-profile', 'sealed-journal']);
+    assert.equal(stack.store.listSlips({ vault: 'engineering', state: 'active', ctx: humanCtx }).items.length, 0);
+
+    // Protected vaults remain completely intact
+    assert.equal(stack.profileStore.getHumanView().fields.name?.value, 'Ada Lovelace');
+    assert.equal(stack.sealedStore.unlockAndRead('v042-sealed-passphrase-123!').length, 1);
+
+    // Post-reset new slip ID must be strictly greater than pre-reset max ID (zero ID reuse!)
+    const postResetSlip = stack.store.rememberSlip(
+      { kind: 'fact', domain: 'engineering', text: 'Fresh slip created after full reset.' },
+      humanCtx
+    );
+    assert.ok(
+      postResetSlip.slip.id > prevMaxId,
+      `Post-reset slip ID (${postResetSlip.slip.id}) must exceed pre-reset max ID (${prevMaxId}) to prevent stale reference collisions`
+    );
+  } finally {
+    if (studio) await studio.close();
+    if (stack) stack.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -8,7 +8,7 @@ description: >-
   architectural decisions, benchmark facts, reusable patterns, and repo handoffs.
 ---
 
-# Slipdex Memory Skill (`slipdex` v0.4.1)
+# Slipdex Memory Skill (`slipdex` v0.4.2)
 
 Use Slipdex for low-token cross-session memory, consented user context, and append-only revision lineage across coding agents.
 
@@ -93,4 +93,10 @@ Never store unverified guesses, transient chat filler, API keys, tokens, or pass
   ```bash
   slipdex handoff save --project <repo-slug> --goal "Current milestone" --summary "Progress summary" --done "Step A;Step B" --next "Step C;Step D"
   slipdex handoff show --project <repo-slug>
+  ```
+- **Maintenance, Auto-Fix & 1-Click Migration:**
+  ```bash
+  slipdex audit --fix                      # Auto-fix safe FTS5/file-ref/low-signal issues
+  slipdex interop discover                 # Auto-detect Claude, Codex, Cursor, OpenCode, Obsidian sources
+  slipdex clean --scope cache --dry-run    # Preview safe cache/pack cleanup (human-only for vault/all)
   ```

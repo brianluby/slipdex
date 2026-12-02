@@ -55,7 +55,7 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 - **Historical Session Harvester (`slipdex harvest`):** Scans local transcripts across Antigravity, Codex, Claude Code, and OpenCode to extract recurring preferences, root-cause fixes, and architectural decisions with `BRAIN-001` secret scrubbing and 100% provenance idempotency (plus `--agent-pack` / `--apply-pack`).
 - **Anti-Self-Lobotomy Revision Lineage:** Append-only `memory_revisions` and `origins` tables guarded by SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers. Agent edits targeting `human_verified = 1` or `legacy_locked = 1` slips open reviewable diff proposals in `memory_proposals` instead of mutating head directly.
 - **Consent-First Identity Card & X25519 Sealed Journal:** 11-field profile card (`name`, `role`, `routine`, `focus`, `email`, `age`, `timezone`, `location`, `handles`, `languages`, `hardware`) encrypted at rest (`scrypt` + `ChaCha20-Poly1305`) where newly heard routines/roles queue as pending candidates until human approval, paired with a `write-only` `sealed-journal` (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`).
-- **One-Click Desktop Studio Launcher (`0 MB` Idle RAM):** Native OS shortcut (`Slipdex Studio.lnk` + `.ico` on Windows without console flash, `.desktop` on Linux, `.app` on macOS). Reuses a running instance in `< 150 ms` and shuts down cleanly after `--idle-timeout` (default `30m`, `0` = stay resident).
+- **Obsidian-Inspired Liquid-Glass Studio (`EN` / `TR`, Collapsible Sidebar, `0 MB` Idle RAM):** Organic force-directed Lineage Map with live drag physics, configurable Liquid Glass / Minimal / Rings orb styles, 1-hop neighborhood glow, collapsible icon rail, full English & Turkish interface, dedicated **Settings** (`Temizle` / `Tümden Temizle` with automatic safety backup), **1-Click Migration** from Claude/Codex/Cursor/OpenCode/Obsidian/Sessions, and **Doctor Auto-Fix + Copyable Agent Fix Prompt**. Native OS shortcut (`Slipdex Studio.lnk` + `.ico` on Windows without console flash, `.desktop` on Linux, `.app` on macOS) reuses a running instance in `< 150 ms` and shuts down cleanly after `--idle-timeout` (default `30m`).
 
 ---
 
@@ -78,7 +78,15 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 ### Prerequisites
 - **Node.js `>= 22.13.0`** (`node:sqlite` built-in) or **Bun `>= 1.1.0`** (`bun:sqlite` built-in). No C++ compiler, Python, or `node-gyp` needed.
 
-### Install & Initialize
+### 1-Step Setup (Recommended: Paste Into Your Coding Agent)
+
+Paste this single line into **Antigravity**, **Claude Code**, **Codex**, **Cursor**, or **OpenCode** (works even inside an already-open chat):
+
+> `Install https://github.com/phosphorhouse/slipdex globally with npm install -g git+https://github.com/phosphorhouse/slipdex.git and run slipdex init`
+
+Your agent installs Slipdex, auto-detects installed harnesses, wires hooks + `< 5 ms` `read_file` Memory Packs + `SKILL.md`, creates the **Slipdex Studio** Desktop icon (`0 MB` idle RAM), and prints `[SLIPDEX ACTIVE IN CURRENT SESSION]` so memory starts working immediately without restarting your chat.
+
+### Manual CLI Install
 
 ```bash
 # 1. Install globally from GitHub (0 npm runtime dependencies)
@@ -90,18 +98,14 @@ slipdex init
 # Zero-MCP option (0 MCP schema tokens; uses CLI + Hooks + <5ms read_file Memory Packs)
 slipdex init --no-mcp
 
-# Optional: store memories in your native language instead of the default English ('en')
-slipdex config --memory-lang native
+# Optional: switch UI language (en/tr) or memory storage language (en/tr/native)
+slipdex config --ui-lang tr --memory-lang en
 
 # Optional: inject the idempotent Slipdex protocol block into a team repo's AGENTS.md
 slipdex init --workspace .
 ```
 
-**Or let your coding agent set it up inside an already-open session:** paste this into Antigravity, Codex, Claude Code, Cursor, or OpenCode:
-
-> `Install git+https://github.com/phosphorhouse/slipdex.git globally with npm install -g, then run slipdex init.`
-
-`slipdex init` prints `[SLIPDEX ACTIVE IN CURRENT SESSION]` with your compiled pack paths directly to stdout so your active chat starts using Slipdex immediately without restarting. It also places a custom-icon **Slipdex Studio** shortcut on your Desktop & Start Menu (pass `--no-desktop` to skip).
+Pass `--no-desktop` if you want CLI-only setup without the Desktop & Start Menu **Slipdex Studio** shortcut.
 
 ---
 
@@ -199,7 +203,8 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 | `slipdex import` / `slipdex export` | Run 2-way sync across all 8 ecosystem adapters (`--dry-run` supported). |
 | `slipdex ui` (alias `studio`) | Start or reuse hardened `127.0.0.1` Visual Studio (`--singleton`, `--idle-timeout`, `--demo`). |
 | `slipdex export-static <dir>` | Emit a static, CSP-clean studio bundle (`index.html`, `styles.css`, `app.js`, `demo-data.js`). |
-| `slipdex audit` / `slipdex audit-stale` / `slipdex doctor` | Run `BRAIN-001..008` hygiene checks, contradiction detection, and SQLite health checks. |
+| `slipdex audit [--fix\|--prompt]` / `slipdex audit-stale` / `slipdex doctor` | Run `BRAIN-001..008` hygiene checks, deterministic safe auto-fixes (`--fix`), copyable agent fix prompt (`--prompt`), and SQLite health checks. |
+| `slipdex interop discover` / `slipdex clean --scope cache\|stale\|vault\|all` | Auto-detect local Claude/Codex/Cursor/OpenCode/Obsidian memory sources for 1-click migration, or run safe cache cleanup / confirmed backup-first reset. |
 | `slipdex migrate-v1 [legacy-brain.db]` | Snapshot via `VACUUM INTO` and migrate or merge (`--merge`) legacy v1.1 stores losslessly (`brain` shim included). |
 | `slipdex setup --client <name>` / `slipdex --mcp` | Merge MCP config with `.bak` backup or launch the 6-tool JSON-RPC 2.0 stdio server. |
 
@@ -207,7 +212,7 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 
 ## Security Model (Honest Boundaries)
 
-Slipdex `v0.4.1` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
+Slipdex `v0.4.2` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
 
 - **Strict Vault & Canary Isolation:** Separate SQLite files, pre-query vault allowlists, redacted `BRAIN-001` SHA-256 secret fingerprints, and strict `sealed-journal` / `on-demand` / `share = 0` omission across CLI, `packs/`, radar, taxonomy, hooks, MCP, exports, stats, audits, and graphs.
 - **Encryption at Rest for Private Stores:** Unshared profile fields (`role`, `routine`, `email`, etc.) and `sealed-journal` payloads are encrypted at rest (`scrypt` + `X25519` + `ChaCha20-Poly1305`) and remain unreadable on disk while locked.
@@ -234,7 +239,7 @@ MIT. See [LICENSE](./LICENSE).
 
 ### Slipdex Nedir?
 
-Slipdex (`v0.4.1`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, `< 5 ms` `read_file` bellek paketleri, çoklu bağlantı radarı, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
+Slipdex (`v0.4.2`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, `< 5 ms` `read_file` bellek paketleri, çoklu bağlantı radarı, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
 
 Tek bir Markdown dosyasına tüm notları doldurmak zamanla bağlam kirliliğine, yanlışlıkla silinen kurallara ve kişisel bilgilerin kodlama istemlerine sızmasına yol açar. Slipdex her kapsamı ayrı `STRICT` SQLite WAL + FTS5 veritabanlarına bölerek ve açık kasaları otomatik olarak hızlı `.md` paketlerine derleyerek bu sorunu çözer.
 
@@ -243,7 +248,7 @@ Tek bir Markdown dosyasına tüm notları doldurmak zamanla bağlam kirliliğine
 - **Skill Hızında `read_file` Bellek Paketleri ve Otomatik Bağlayıcı (`packs/<alan>.md`):** Açık kasalara eklenen kayıtlar otomatik olarak ilişkili diğer alanlarla (`See Also`) bağlanır ve `<dataDir>/packs/` altına derlenir. Ajanlar kabuk süreci başlatmadan doğrudan `read_file` ile `< 5 ms` içinde ilgili paketi okur; kancası olmayan araçlarda (`Codex`, `Cursor`, `OpenCode`) paket haritası kural dosyalarında otomatik güncel tutulur.
 - **Çoklu Bağlantı Radarı ve Açık Oturumda Anında Aktivasyon:** Yerel saat + gün bilgisi, onayladığın Kimlik Kartı alanları (`name`, `role`, `routine`, `focus`), son yapılan iş (`Recent pulse`) ve bellek paketi haritası ilk turda ajanın önünde durur. Slipdex açık bir sohbetin ortasında kurulsa bile sohbeti kapatıp açmadan o anda devreye girer.
 - **Geçmiş Oturumlardan Otomatik Hafıza Hasadı (`slipdex harvest`):** Eski ajan konuşmalarını tarayıp tekrar eden tercihleri, hata çözümlerini ve mimari kararları gizli anahtarları temizleyerek (`BRAIN-001`) ilgili kasalara aktarır.
-- **Tek-Tık Masaüstü Kısayolu (`slipdex desktop`):** Masaüstüne özel `.ico` simgeli **Slipdex Studio** kısayolu kurar. Studio kapalıyken `0 MB` arka plan yükü vardır; tıkladığında `< 150 ms` içinde açılır ve `30m` boşta kalınca kendi kendini kapatır.
+- **Obsidian İlhamlı Sıvı-Cam Studio (`TR` / `EN`, Daraltılabilir Kenar Çubuğu, Ayarlar & Tek Tıkla Geçiş):** Organik fizik motorlu soy ağacı haritası, yapılandırılabilir Sıvı Cam düğüm stilleri, açılır-kapanır kenar çubuğu, Türkçe/İngilizce dil desteği, Claude/Codex/Cursor/OpenCode/Obsidian kaynaklarından tek tıkla geçiş, Doctor otomatik düzeltme + kopyalanabilir ajan düzeltme istemi ve yedekli `Temizle` / `Tümden Temizle` bakım modları. Masaüstü simgesiyle `< 150 ms` içinde açılır, kapalıyken `0 MB` RAM harcar.
 
 ### Hızlı Kurulum ve Kullanım
 
@@ -271,6 +276,6 @@ Kodlama ajanına açık bir sohbetin içinden tek satırla kurdurmak için:
 
 ### Güvenlik Sınırları (Mode A)
 
-`v0.4.1` sürümünde izolasyon ayrı SQLite dosyaları, yetki listeleri, şifreli `sealed-journal` / paylaşılmayan profil alanları (bunlar `packs/` klasörüne asla yazılmaz) ve sıkılaştırılmış `127.0.0.1` sunucu kontrolleriyle sağlanır. Aynı işletim sistemi kullanıcısı altında serbest kabuk çalıştıran bir süreç açık kasaları diskten doğrudan okuyabilir; işletim sistemi kullanıcı ayrımı (Mode B) `v1.0.0` sürümü için planlanmıştır.
+`v0.4.2` sürümünde izolasyon ayrı SQLite dosyaları, yetki listeleri, şifreli `sealed-journal` / paylaşılmayan profil alanları (bunlar `packs/` klasörüne asla yazılmaz) ve sıkılaştırılmış `127.0.0.1` sunucu kontrolleriyle sağlanır. Aynı işletim sistemi kullanıcısı altında serbest kabuk çalıştıran bir süreç açık kasaları diskten doğrudan okuyabilir; işletim sistemi kullanıcı ayrımı (Mode B) `v1.0.0` sürümü için planlanmıştır.
 
 </details>

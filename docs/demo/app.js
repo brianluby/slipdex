@@ -7,21 +7,18 @@
   const tiers = ['open', 'gated', 'encrypted'];
   const modes = ['read-write', 'on-demand'];
   const fields = ['name', 'role', 'routine', 'focus', 'email', 'age', 'timezone', 'location', 'handles', 'languages', 'hardware'];
-  const fieldLabels = {
-    role: 'Role / Studies',
-    routine: 'Daily Routine & Schedule',
-    focus: 'Current Focus',
-  };
+  const fieldLabel = key => t('identity.field.' + key);
   const harnesses = ['antigravity', 'codex', 'claude-code', 'opencode'];
   const adapters = ['obsidian', 'opencode', 'antigravity', 'claude-memory', 'codex', 'cursor', 'mcp-memory', 'native-jsonl'];
   const edgeKinds = ['supersedes', 'contradicts', 'relates_to', 'derived_from', 'blocks'];
   const workbenches = [
-    ['constellation', 'Constellation', 'atlas'],
-    ['slips', 'Slip Index', 'slips'],
-    ['identity', 'Identity Card', 'identity'],
-    ['vaults', 'Vaults & Leases', 'lock'],
-    ['sessions', 'Sessions & Fork', 'fork'],
-    ['hygiene', 'Hygiene & Bridge', 'health'],
+    ['constellation', 'atlas'],
+    ['slips', 'slips'],
+    ['identity', 'identity'],
+    ['vaults', 'lock'],
+    ['sessions', 'fork'],
+    ['hygiene', 'health'],
+    ['settings', 'settings'],
   ];
   const paths = {
     atlas: 'M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4',
@@ -29,6 +26,7 @@
     identity: 'M3 5h18v14H3zM13 9h5m-5 5h5M6 15c0-3 5-3 5 0m-1-5a1.4 1.4 0 1 1-2.8 0 1.4 1.4 0 1 1 2.8 0',
     lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2',
     fork: 'M6 5v14M6 15c0-5 12 0 12-9M4 4h4v4H4zm12 0h4v4h-4zM4 17h4v4H4z',
+    settings: 'M9 3h6l.5 2.5 2 .9 2.1-.9 2.1 3.7-1.8 1.6v2.4l1.8 1.6-2.1 3.7-2.1-.9-2 .9L15 21H9l-.5-2.5-2-.9-2.1.9-2.1-3.7 1.8-1.6v-2.4L2.3 9.2l2.1-3.7 2.1.9 2-.9L9 3Zm6 9a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
     health: 'M3 12h4l3-7 4 14 3-7h4',
     add: 'M12 5v14M5 12h14',
     copy: 'M9 9h11v12H9zM15 5V3H4v12h2',
@@ -36,7 +34,7 @@
     sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19m0-14-1.5 1.5m-11 11L5 19',
     moon: 'M20.9 13.4A8.9 8.9 0 0 1 10.6 3a9 9 0 1 0 10.3 10.4Z',
   };
-  const fmt = new Intl.NumberFormat('en-US');
+  let fmt = new Intl.NumberFormat('en');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const all = (value) => Array.isArray(value) ? value : [];
   const fold = (value) => String(value ?? '').toLocaleLowerCase('en').replace(/ı/g, 'i').normalize('NFKD').replace(/\p{M}/gu, '');
@@ -65,6 +63,7 @@
   let staticPassphraseDigest = '';
   let toastTimer;
   let leaseTimers = [];
+  let leaseClock;
   let graphFilter = { domain: '', kind: '' };
   let graphFilterIndex = -1;
   let slipFilters = { vault: 'engineering', state: 'active', kind: '', domain: '', tag: '', q: '' };
@@ -82,6 +81,120 @@
   let timelineVersion = 0;
   let bridgeReport = null;
 
+  const graphDefaults = Object.freeze({ orbStyle: 'glass', nodeScale: 1, repulsion: 185, linkForce: 0.78,
+    labelDensity: 1, showHalos: true, showArrows: true });
+  const prefKey = 'slipdex.studio.preferences';
+  function readPrefs() {
+    try {
+      const value = JSON.parse(localStorage.getItem(prefKey));
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    }
+    catch { return {}; }
+  }
+  const preferences = readPrefs();
+  let uiLang = preferences.uiLanguage === 'tr' ? 'tr' : 'en';
+  function normalizedGraphPrefs(value = {}) {
+    const prefs = { ...graphDefaults };
+    if (['glass', 'minimal', 'rings'].includes(value?.orbStyle)) prefs.orbStyle = value.orbStyle;
+    for (const [key, min, max] of [['nodeScale', .6, 1.8], ['repulsion', 40, 260], ['linkForce', .2, 2], ['labelDensity', 0, 2]]) {
+      if (Number.isFinite(value?.[key])) prefs[key] = Math.max(min, Math.min(max, value[key]));
+    }
+    for (const key of ['showHalos', 'showArrows']) if (typeof value?.[key] === 'boolean') prefs[key] = value[key];
+    return prefs;
+  }
+  let graphPrefs = normalizedGraphPrefs(preferences.graphPrefs);
+  let pendingSettings = {};
+  let savingSettings = false;
+  let settingsTimer;
+  let cleanReport;
+  let sourceReport;
+  let doctorReport;
+  const t = (key, vars) => window.__SLIPDEX_I18N__.t(uiLang, key, vars);
+  const localText = (en, tr) => uiLang === 'tr' ? tr : en;
+  const motionReduced = () => preferences.reducedMotion ?? reduced.matches;
+  function rememberPrefs(update, remote = false) {
+    Object.assign(preferences, update);
+    try { localStorage.setItem(prefKey, JSON.stringify(preferences)); }
+    catch { notify(localText('Settings apply to this tab only.', 'Ayarlar yalnızca bu sekmede geçerli.')); }
+    if (remote && mode === 'live') {
+      Object.assign(pendingSettings, update);
+      clearTimeout(settingsTimer);
+      if (update.graphPrefs) settingsTimer = setTimeout(flushSettings, 220);
+      else void flushSettings();
+    }
+  }
+
+  async function flushSettings(keepalive = false) {
+    if (savingSettings || !Object.keys(pendingSettings).length) return;
+    const patch = pendingSettings;
+    pendingSettings = {};
+    savingSettings = true;
+    try { await api('/settings', { method: 'PATCH', body: patch, keepalive }); }
+    catch (error) { notify(error.message); }
+    finally {
+      savingSettings = false;
+      if (Object.keys(pendingSettings).length) void flushSettings();
+    }
+  }
+
+  function applyAppearance() {
+    const root = document.documentElement;
+    root.lang = uiLang;
+    fmt = new Intl.NumberFormat(uiLang);
+    root.dataset.theme = preferences.theme === 'dark' ? 'dark' : 'light';
+    root.dataset.reducedMotion = String(motionReduced());
+    const collapsed = Boolean(preferences.compactSidebar);
+    document.querySelector('.studio').dataset.collapsed = $('rail').dataset.collapsed = String(collapsed);
+    const label = t(collapsed ? 'masthead.expandSidebar' : 'masthead.collapseSidebar');
+    $('rail-toggle').title = label + ' [';
+    $('rail-toggle').setAttribute('aria-label', label);
+    $('rail-toggle').setAttribute('aria-expanded', String(!collapsed));
+    for (const pill of document.querySelectorAll('[data-language]')) {
+      pill.setAttribute('aria-pressed', String(pill.dataset.language === uiLang));
+    }
+    const dark = root.dataset.theme === 'dark';
+    $('theme-button').setAttribute('aria-label', t(dark ? 'masthead.switchLight' : 'masthead.switchDark'));
+    $('theme-button').setAttribute('aria-pressed', String(dark));
+    $('theme-button').replaceChildren(icon(dark ? 'sun' : 'moon', 18));
+    graphColors = null;
+    requestGraph();
+  }
+
+  function translateShell() {
+    for (const item of document.querySelectorAll('[data-i18n]')) item.textContent = t(item.dataset.i18n);
+    for (const item of document.querySelectorAll('[data-i18n-aria]')) item.setAttribute('aria-label', t(item.dataset.i18nAria));
+    for (const item of document.querySelectorAll('[data-i18n-placeholder]')) item.placeholder = t(item.dataset.i18nPlaceholder);
+    applyAppearance();
+    buildNav();
+    renderBudget();
+    modeChrome();
+    $('toast').hidden = true;
+    renderGraphSettings();
+    renderPack();
+    renderReadout();
+    for (const [selector, en, tr] of [
+      ['#rail','Studio sidebar','Stüdyo kenar çubuğu'], ['#navigation','Studio workbenches','Stüdyo çalışma alanları'],
+      ['#atlas-stats','Lineage totals','Harita toplamları'], ['#graph-filters','Graph filters','Harita filtreleri'],
+      ['.graph-tools','Map controls','Harita denetimleri'], ['#graph-readout','Selected slip','Seçili kayıt'],
+      ['.edge-key','Lineage legend','Bağlantı türleri'],
+      ['#lineage','Interactive lineage map. Arrow keys select slips, Enter opens a slip, plus and minus zoom.',
+        'Etkileşimli harita. Ok tuşlarıyla kayıt seçin, Enter ile açın, artı ve eksiyle yakınlaştırın.'],
+    ]) document.querySelector(selector).setAttribute('aria-label', localText(en, tr));
+    navigate(active);
+  }
+
+  function setLanguage(lang) {
+    uiLang = lang === 'tr' ? 'tr' : 'en';
+    rememberPrefs({ uiLanguage: uiLang }, true);
+    translateShell();
+  }
+
+  function setCompact(value) {
+    rememberPrefs({ compactSidebar: value });
+    applyAppearance();
+    if (active === 'settings') renderSettings();
+  }
+
   function el(tag, attrs = {}, children = [], ns = null) {
     const node = ns ? document.createElementNS(ns, tag) : document.createElement(tag);
     for (const [name, value] of Object.entries(attrs)) {
@@ -89,9 +202,10 @@
       if (name === 'className') node.setAttribute('class', value);
       else if (name.startsWith('on') && typeof value === 'function') node.addEventListener(name.slice(2), value);
       else if (name === 'text') node.textContent = value;
-      else if (name === 'value' && !ns) node.value = value;
+      else if (name === 'value' && !ns) continue;
       else node.setAttribute(name, value === true ? '' : String(value));
     }
+    if (!ns && attrs.value != null) node.value = attrs.value;
     for (const child of (Array.isArray(children) ? children : [children]).flat()) {
       if (child instanceof Node) node.append(child);
       else if (child != null && child !== false) node.append(document.createTextNode(String(child)));
@@ -171,10 +285,16 @@
     return el('textarea', { name, rows: 3, value, ...attrs });
   }
 
+  const enumLabels = { active: 'etkin', archived: 'arşivlenmiş', superseded: 'değiştirilmiş', fact: 'bilgi', gotcha: 'tuzak',
+    decision: 'karar', preference: 'tercih', pattern: 'örüntü', wisdom: 'deneyim', open: 'açık', gated: 'izinli',
+    encrypted: 'şifreli', 'read-write': 'okuma ve yazma', 'on-demand': 'isteğe bağlı', read: 'okuma',
+    blocks: 'engeller', supersedes: 'yerine geçer', contradicts: 'çelişir', relates_to: 'ilişkili', derived_from: 'türetilmiş' };
+  const enumLabel = value => uiLang === 'tr' && Object.hasOwn(enumLabels, value) ? enumLabels[value] : value;
+
   function select(name, options, current, attrs = {}) {
     const node = el('select', { name, ...attrs }, options.map((item) => {
       const [value, label] = Array.isArray(item) ? item : [item, item];
-      return el('option', { value, text: label });
+      return el('option', { value, text: ['state','kind','graph-kind','mode','tier','scope'].includes(name) ? enumLabel(label) : label });
     }));
     node.value = current ?? options[0]?.[0] ?? '';
     return node;
@@ -229,13 +349,13 @@
       else if (methodOrOpts.body !== undefined) body = methodOrOpts.body;
     }
     const isExchange = path === '/session/exchange' || path === '/api/v1/session/exchange';
-    if (!isExchange && mode !== 'live') throw new Error('Open an authenticated Studio to use this operation.');
+    if (!isExchange && mode !== 'live') throw new Error(localText("Open an authenticated Studio to use this operation.", "Bu işlem için kimliği doğrulanmış bir Studio oturumu açın."));
     const headers = { Accept: 'application/json' };
     if (sessionToken) headers.Authorization = 'Bearer ' + sessionToken;
     if (rawBody !== undefined || body !== undefined) headers['Content-Type'] = 'application/json';
     const targetPath = path.startsWith('/api/') ? path : '/api/v1' + path;
     const response = await fetch(targetPath, {
-      method, headers, signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
+      method, headers, signal, keepalive: methodOrOpts?.keepalive === true, cache: 'no-store', credentials: 'omit', redirect: 'error',
       body: rawBody !== undefined ? rawBody : (body === undefined ? undefined : JSON.stringify(body)),
     });
     const data = await response.json();
@@ -264,16 +384,16 @@
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(value);
     } else {
-      const snapshot = el('textarea', { className: 'clipboard-snapshot', value, readonly: true, 'aria-label': 'Text to copy' });
+      const snapshot = el('textarea', { className: 'clipboard-snapshot', value, readonly: true, 'aria-label': localText('Text to copy', 'Kopyalanacak metin') });
       const previous = document.activeElement;
       ($('dialog').open ? $('dialog-content') : document.body).append(snapshot);
       snapshot.select();
       const copied = document.execCommand('copy');
       snapshot.remove();
       previous?.focus();
-      if (!copied) throw new Error('Clipboard access is unavailable.');
+      if (!copied) throw new Error(t('masthead.clipboardUnavailable'));
     }
-    notify('Copied to clipboard.');
+    notify(t('pack.copied'));
   }
 
   function meter(segments, label, height = 12) {
@@ -298,10 +418,11 @@
   }
 
   function modeChrome() {
-    const labels = { opening: 'Opening workspace', live: 'Local session', static: 'Static workspace', unavailable: 'Disconnected' };
+    const labels = { opening: t('masthead.openingWorkspace'), live: t('masthead.localSession'), static: t('masthead.staticDemo'), unavailable: t('masthead.disconnected') };
     $('mode-label').textContent = labels[mode];
+    $('mode-signal').parentElement.title = labels[mode];
     $('mode-signal').dataset.mode = mode;
-    $('release').textContent = 'v' + (state.version || '0.4.1');
+    $('release').textContent = 'v' + (state.version || '0.4.2');
     $('rail-format').textContent = state.storeFormat ? 'Store ' + state.storeFormat : 'Studio';
     $('privacy-banner').hidden = !state.offTheRecord;
   }
@@ -314,20 +435,24 @@
     const mainEl = document.querySelector('main');
     if (mainEl) mainEl.inert = isOpen;
     $('menu-button').setAttribute('aria-expanded', String(isOpen));
-    $('menu-button').setAttribute('aria-label', isOpen ? 'Close workbench navigation' : 'Open workbench navigation');
+    $('menu-button').setAttribute('aria-label', isOpen ? t('masthead.closeNav') : t('masthead.openNav'));
     if (isOpen) $('navigation').querySelector('[aria-current="page"]')?.focus();
     if (restore) $('menu-button').focus();
   }
 
   function buildNav() {
-    $('navigation').replaceChildren(...workbenches.map(([id, label, symbol]) => el('button', {
-      className: 'nav-button', type: 'button', 'data-bench': id, onclick: () => navigate(id, true),
-    }, [icon(symbol, 16), label])));
+    $('navigation').replaceChildren(...workbenches.map(([id, symbol]) => el('button', {
+      title: t('nav.' + id), 'aria-label': t('nav.' + id), className: 'nav-button', type: 'button', 'data-bench': id, onclick: () => navigate(id, true),
+    }, [icon(symbol, 16), el('span', { className: 'nav-label', text: t('nav.' + id) })])));
   }
 
   function navigate(id, focus = false) {
     if (!workbenches.some(([bench]) => bench === id)) return;
-    if (active === 'vaults' && id !== active) lockJournal(false);
+    if (active === 'vaults' && id !== active) {
+      clearTimeout(leaseClock);
+      lockJournal(false);
+    }
+    if (id !== 'constellation') toggleGraphSettings(false);
     active = id;
     for (const [key] of workbenches) {
       $(key).hidden = key !== id;
@@ -352,17 +477,14 @@
     else if (active === 'identity') renderIdentity();
     else if (active === 'vaults') renderVaults();
     else if (active === 'sessions') renderSessions();
-    else if (active === 'hygiene') renderHygiene();
+    else if (active === 'hygiene') { renderHygiene(); void discoverSources(); }
+    else if (active === 'settings') renderSettings();
   }
 
   function toggleTheme() {
-    const dark = document.documentElement.dataset.theme === 'light';
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    $('theme-button').setAttribute('aria-pressed', String(dark));
-    $('theme-button').setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme');
-    $('theme-button').replaceChildren(icon(dark ? 'sun' : 'moon', 18));
-    graphColors = null;
-    requestGraph();
+    rememberPrefs({ theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark' });
+    applyAppearance();
+    if (active === 'settings') renderSettings();
   }
 
   async function hydrate() {
@@ -403,7 +525,7 @@
     try {
       if (hasCode) {
         const exchange = await api('/session/exchange', 'POST', { code });
-        if (typeof exchange.token !== 'string' || !exchange.token) throw new Error('The launch code did not establish a session.');
+        if (typeof exchange.token !== 'string' || !exchange.token) throw new Error(localText("The launch code did not establish a session.", "Başlatma koduyla oturum açılamadı."));
         sessionToken = exchange.token;
         mode = 'live';
         await hydrate();
@@ -412,8 +534,18 @@
         const exported = window.__SLIPDEX_STATIC_DATA__;
         const fallback = new URLSearchParams(location.search).get('demo') === '1' && window.__SLIPDEX_DEMO_FALLBACK__;
         const source = isDataset(exported) ? exported : fallback;
-        if (!isDataset(source)) throw new Error('Open Studio from a fresh Slipdex launch link or load a static export.');
+        if (!isDataset(source)) throw new Error(localText("Open Studio from a fresh Slipdex launch link or load a static export.", "Studio’yu yeni bir Slipdex başlatma bağlantısıyla açın veya statik dışa aktarımı yükleyin."));
         state = structuredClone(source);
+        if (state.demo && all(state.discoveredSources).some(item => item.id === 'obsidian-demo')) {
+          for (const [format, label, path] of [
+            ['cursor', 'Cursor', '~/.cursor/rules'], ['opencode', 'OpenCode', '~/.config/opencode/AGENTS.md'],
+            ['antigravity', 'Antigravity', '~/.gemini/GEMINI.md'], ['mcp-memory', 'MCP Memory', '~/.mcp/memory.json'],
+          ]) {
+            if (!state.discoveredSources.some(item => item.format === format)) {
+              state.discoveredSources.push({ id: 'demo-' + format, tool: format, format, label, path, recommendedVault: 'engineering' });
+            }
+          }
+        }
         mode = 'static';
         state.profile ||= {};
         state.graph ||= emptyGraph();
@@ -436,18 +568,23 @@
       $('boot-status').hidden = false;
       $('boot-status').textContent = error.message;
     }
-    modeChrome();
-    renderBudget();
-    renderPack();
-    renderActive();
+    const config = state.settings || {};
+    const effective = mode === 'live' ? { ...preferences, ...config } : { ...config, ...preferences };
+    uiLang = effective.uiLanguage === 'tr' ? 'tr' : 'en';
+    graphPrefs = normalizedGraphPrefs(effective.graphPrefs);
+    preferences.memoryLanguage = effective.memoryLanguage || 'en';
+    preferences.packAutoSync = effective.packAutoSync !== false;
+    if (state.graph) state.graph = normalizeGraph(state.graph);
+    translateShell();
+    rebuildGraph();
   }
 
 
   const packParts = [
-    ['Shared Profile', 'meter-profile', 'sharedProfile'],
-    ['Preferences', 'meter-preferences', 'preferences'],
-    ['Gotchas', 'meter-gotchas', 'gotchas'],
-    ['Decisions', 'meter-decisions', 'decisionsAndPatterns'],
+    ['pack.legendSharedProfile', 'meter-profile', 'sharedProfile'],
+    ['pack.legendPreferences', 'meter-preferences', 'preferences'],
+    ['pack.legendGotchas', 'meter-gotchas', 'gotchas'],
+    ['pack.legendDecisions', 'meter-decisions', 'decisionsAndPatterns'],
   ];
   const tokenEstimate = (value) => Math.ceil(Array.from(String(value || '')).length / 4);
   const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -486,7 +623,7 @@
     const profile = state.offTheRecord ? {} : state.profile || {};
     const sharedProfile = profile.agentPreviewJson || null;
     const profileText = sharedProfile ? profile.agentPreviewMarkdown || '## Shared profile\n' + JSON.stringify(sharedProfile) : '';
-    const headings = { preferences: 'Preferences', gotchas: 'Gotchas', decisionsAndPatterns: 'Decisions & patterns' };
+    const headings = { preferences: t('pack.legendPreferences'), gotchas: t('pack.legendGotchas'), decisionsAndPatterns: 'Decisions & patterns' };
     const vaultPolicy = all(state.vaults).find((item) => item.name === vault);
     const canRead = !state.offTheRecord && (!vaultPolicy || (vaultPolicy.mode !== 'write-only' && vaultPolicy.encryptionTier === 'open'));
     const options = canRead ? staticSlips().filter((slip) => (slip.state || 'active') === 'active' &&
@@ -529,13 +666,14 @@
     const total = weights.reduce((sum, weight) => sum + weight, 0);
     const segments = packParts.map(([, type], index) => [total ? weights[index] / total * used / limit : 0, type]);
     $('pack-result').replaceChildren(
-      el('div', { className: 'pack-totals' }, [el('strong', { text: fmt.format(used) + ' / ' + fmt.format(limit) }), mono('tokens')]),
+      el('div', { className: 'pack-totals' }, [el('strong', { text: fmt.format(used) + ' / ' + fmt.format(limit) }), mono(t('pack.tokensUnit'))]),
       meter(segments, used + ' of ' + limit + ' tokens'),
       el('ul', { className: 'pack-key' }, packParts.map(([label, type]) => el('li', {}, [
-        el('i', { className: 'swatch ' + type, 'aria-hidden': 'true' }), label,
+        el('i', { className: 'swatch ' + type, 'aria-hidden': 'true' }), t(label),
       ]))),
-      ...(markdown ? [preview(markdown, 'Exact context-pack Markdown'), action('Copy Markdown', () => copy(markdown), { icon: 'copy' })] : []),
+      ...(markdown ? [preview(markdown, localText("Exact context-pack Markdown", "Bağlam paketinin Markdown içeriği")), action(t('pack.copyMarkdown'), () => copy(markdown), { icon: 'copy' })] : []),
     );
+    updatePackedNodes();
     requestGraph();
   }
 
@@ -554,15 +692,62 @@
     }).filter(Boolean));
   }
 
+  function toggleGraphSettings(open) {
+    $('graph-settings').hidden = !open;
+    $('graph-settings-toggle').setAttribute('aria-expanded', String(open));
+    if (open) $('graph-settings').querySelector('select')?.focus();
+  }
+
+  function setGraphPref(key, value) {
+    graphPrefs = { ...graphPrefs, [key]: value };
+    rememberPrefs({ graphPrefs }, true);
+    if (['nodeScale', 'repulsion', 'linkForce'].includes(key)) {
+      for (const n of graphNodes) n.r = radius(n);
+      heatGraph();
+    }
+    requestGraph();
+  }
+
+  function renderGraphSettings() {
+    const slider = (key, label, min, max, step) => {
+      const output = el('output', { text: graphPrefs[key], for: 'graph-' + key });
+      const control = input(key, graphPrefs[key], { id: 'graph-' + key, type: 'range', min, max, step,
+        oninput: event => {
+          output.value = event.target.value;
+          setGraphPref(key, event.target.valueAsNumber);
+        } });
+      return el('label', { className: 'field' }, [t(label), control, output]);
+    };
+    $('graph-settings').replaceChildren(el('h3', { id: 'graph-settings-title', text: t('graph.settingsTitle') }),
+      field(t('graph.orbStyle'), select('orbStyle', [['glass', t('graph.orbLiquidGlass')], ['minimal', t('graph.orbMinimal')], ['rings', t('graph.orbRings')]],
+        graphPrefs.orbStyle, { onchange: event => setGraphPref('orbStyle', event.target.value) })),
+      slider('nodeScale', 'graph.nodeSize', .6, 1.8, .1),
+      slider('repulsion', 'graph.repulsion', 40, 260, 5),
+      slider('linkForce', 'graph.linkPull', .2, 2, .1),
+      slider('labelDensity', 'graph.labelDensity', 0, 2, 1),
+      ...[['showHalos','graph.domainHalos'], ['showArrows','graph.edgeArrows']].map(([key,label]) =>
+        check(key, t(label), graphPrefs[key], { change: event => setGraphPref(key, event.target.checked) })),
+      el('div', { className: 'actions' }, [
+        button(t('graph.relayout'), () => { layoutSeed += .8; rebuildGraph(); }),
+        button(t('graph.resetDefaults'), () => {
+          graphPrefs = { ...graphDefaults };
+          rememberPrefs({ graphPrefs }, true);
+          layoutSeed = 0;
+          renderGraphSettings();
+          rebuildGraph();
+        }),
+      ]));
+  }
+
   function renderAtlas() {
     const { nodes, edges } = graphData();
     const domains = unique(all(nodes).map(domainOf)).sort();
-    $('atlas-stats').replaceChildren(...[[all(nodes).length, 'Slips'], [all(edges).length, 'Links'], [domains.length, 'Domains']].map(([value, label]) =>
+    $('atlas-stats').replaceChildren(...[[all(nodes).length, t('atlas.statsSlips')], [all(edges).length, t('atlas.statsLinks')], [domains.length, t('atlas.statsDomains')]].map(([value, label]) =>
       el('div', {}, [el('dt', { text: label }), el('dd', { text: fmt.format(value) })])));
     const focusDomain = graphFilter.domain;
     const featured = unique([...domains.slice(0, 4), focusDomain]);
     $('graph-filters').replaceChildren(
-      ...[['', 'All domains'], ...featured.map((name) => [name, name])].map(([value, name]) => el('button', {
+      ...[['', t('atlas.allDomains')], ...featured.map((name) => [name, name])].map(([value, name]) => el('button', {
         type: 'button', className: 'chip', 'aria-pressed': String(focusDomain === value),
         onclick: (event) => {
           graphFilter.domain = value;
@@ -570,21 +755,21 @@
           [...$('graph-filters').querySelectorAll('button')].find((item) => item.textContent === event.target.textContent)?.focus();
         },
       }, [name])),
-      ...(domains.length > featured.length ? [select('graph-domain', [['', 'More domains'], ...domains.filter((name) => !featured.includes(name)).map((name) => [name, name])], '', {
-        className: 'filter-select', 'aria-label': 'More graph domains', onchange: (event) => {
+      ...(domains.length > featured.length ? [select('graph-domain', [['', t('atlas.moreDomains')], ...domains.filter((name) => !featured.includes(name)).map((name) => [name, name])], '', {
+        className: 'filter-select', 'aria-label': localText("More graph domains", "Diğer harita alanları"), onchange: (event) => {
           graphFilter.domain = event.target.value;
           updateGraphFilters();
         },
       })] : []),
-      select('graph-kind', [['', 'All kinds'], ...kinds], graphFilter.kind, {
-        className: 'filter-select', 'aria-label': 'Graph kind', onchange: (event) => {
+      select('graph-kind', [['', t('atlas.allKinds')], ...kinds], graphFilter.kind, {
+        className: 'filter-select', 'aria-label': localText("Graph kind", "Kayıt türü"), onchange: (event) => {
           graphFilter.kind = event.target.value;
           updateGraphFilters();
           $('graph-filters').querySelector('[name="graph-kind"]')?.focus();
         },
       }),
     );
-    $('graph-note').textContent = [focusDomain, graphFilter.kind].filter(Boolean).join(' / ') || 'All domains';
+    $('graph-note').textContent = [focusDomain, graphFilter.kind].filter(Boolean).join(' / ') || t('atlas.allDomains');
   }
 
   function updateGraphFilters() {
@@ -648,7 +833,7 @@
     }
 
     step(delta) {
-      if (reduced.matches) return this.snap(this.target);
+      if (motionReduced()) return this.snap(this.target);
       const frequency = 28;
       const displacement = this.value - this.target;
       const change = this.velocity + frequency * displacement;
@@ -671,24 +856,53 @@
   const view = { width: 0, height: 0, dpr: 1 };
   const zoom = new SecondOrderDynamics(1);
   const pan = { x: 0, y: 0 };
-  const pinPositions = new Map();
+  const panX = new SecondOrderDynamics(0);
+  const panY = new SecondOrderDynamics(0);
   const camera = { scale: 1, x: 0, y: 0 };
   let zoomAnchor = null;
   let graphColors = null;
   let graphNodes = [];
   let graphLinks = [];
   let graphGroups = [];
-  let tagLinks = [];
+  let spotlight = new Set();
+  let matches = new Set();
+  let graphQuery = '';
+  let cooling = 0;
+  let animatingLight = false;
+  let layoutSeed = 0;
+  let packedNodes = new Set();
   let mini = null;
   let hover = null;
   let graphSelection = null;
   let dragging = null;
   let graphFrame = 0;
   let lastFrame = 0;
-  let graphSteps = 0;
+  let simulating = false;
 
   function radius(node) {
-    return clamp(4.2 + Math.sqrt(Number(node.hitCount ?? node.hit_count) || 0) * 0.9 + Number(Boolean(node.pinned)) * 2.6, 4.2, 12);
+    const weight = Math.sqrt(node.neighbors.size) * 1.15 + (node.slip.pinned ? 1.1 : 0) + (node.verified ? 0.9 : 0);
+    return Math.min(11.5, 4.8 + weight) * graphPrefs.nodeScale;
+  }
+
+  function heatGraph() {
+    cooling = 1;
+    simulating = graphNodes.length > 0;
+    requestGraph();
+  }
+
+  function focusGraph() {
+    const current = hover || graphSelection;
+    spotlight = new Set();
+    if (current) {
+      spotlight.add(current);
+      for (const first of current.neighbors) {
+        spotlight.add(first);
+        for (const second of first.neighbors) spotlight.add(second);
+      }
+    }
+    matches = new Set(graphQuery ? graphNodes.filter(node => node.search.includes(graphQuery)) : []);
+    animatingLight = true;
+    requestGraph();
   }
 
   function resizeGraph() {
@@ -707,261 +921,115 @@
   function rebuildGraph() {
     if (!view.width) return;
     const { nodes, edges } = graphSlice();
-    const backup = new Map(graphNodes.map((node) => [node.key, node]));
     const domains = new Map();
-    const dominant = (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || Number(b.hitCount || 0) - Number(a.hitCount || 0);
-    nodes.forEach((node) => {
-      const domain = domainOf(node);
+    for (const slip of nodes) {
+      const domain = domainOf(slip);
       if (!domains.has(domain)) domains.set(domain, []);
-      domains.get(domain).push(node);
-    });
-    const domainGroups = [...domains].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
-    const count = domainGroups.length;
-    if (!count) {
-      graphGroups = [];
-      graphNodes = [];
-      graphLinks = [];
-      tagLinks = [];
-      hover = null;
-      graphSelection = null;
-      renderReadout();
-      requestGraph();
-      return;
+      domains.get(domain).push(slip);
     }
-
-    const padX = view.width < 520 ? 18 : 28;
-    const padTop = view.height < 380 ? 30 : 38;
-    const padBottom = view.height < 380 ? 20 : 28;
-    const minGap = view.width < 520 ? 18 : 28;
-    const vGap = Math.max(minGap, 32);
-    const availW = Math.max(160, view.width - padX * 2);
-    const availH = Math.max(140, view.height - padTop - padBottom);
-
-    const unscaled = domainGroups.map(([domain, members], index) => {
-      const sorted = members.sort(dominant);
-      const baseRx = clamp(34 + 15.5 * Math.sqrt(sorted.length), 46, 148);
-      const baseRy = Math.round(baseRx * 0.85 * 10) / 10;
-      return { domain, members: sorted, index, baseRx, baseRy };
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    const entries = [...domains].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+    graphGroups = entries.map(([domain, members], index) => {
+      const angle = index * goldenAngle + 0.32 + layoutSeed;
+      const distance = index === 0 ? 0 : 0.46 + 0.54 * Math.sqrt(index / Math.max(1, entries.length - 1));
+      const x = view.width * (0.49 + Math.cos(angle) * distance * 0.4);
+      const y = view.height * (0.51 + Math.sin(angle) * distance * 0.39);
+      return { domain, members, index, x, y };
     });
-
-    const cols = Math.max(1, Math.min(count, Math.ceil(Math.sqrt(count * (availW / availH) * 0.92))));
-    const rows = Math.max(1, Math.ceil(count / cols));
-    const buckets = Array.from({ length: rows }, () => ({ items: [], spanW: 0, maxRy: 0 }));
-    for (const item of unscaled) {
-      let best = buckets[0];
-      for (const bucket of buckets) {
-        if (bucket.items.length < cols && (best.items.length >= cols || bucket.spanW < best.spanW)) {
-          best = bucket;
-        }
-      }
-      if (best.items.length >= cols) {
-        best = buckets.reduce((a, b) => (a.spanW <= b.spanW ? a : b));
-      }
-      best.spanW += (best.items.length ? minGap : 0) + item.baseRx * 2;
-      best.maxRy = Math.max(best.maxRy, item.baseRy);
-      best.items.push(item);
-    }
-    const activeBuckets = buckets.filter((b) => b.items.length > 0);
-    const maxRowW = Math.max(...activeBuckets.map((b) => b.spanW), 1);
-    const totalColH = activeBuckets.reduce((sum, b, idx) => sum + b.maxRy * 2 + (idx ? vGap : 0), 0);
-    const totalBoxArea = unscaled.reduce((sum, g) => sum + (g.baseRx * 2 + minGap) * (g.baseRy * 2 + vGap), 0);
-
-    const scaleW = availW / maxRowW;
-    const scaleH = availH / Math.max(totalColH, 1);
-    const scaleArea = Math.sqrt((availW * availH * 0.78) / Math.max(totalBoxArea, 1));
-    const clusterScale = clamp(Math.min(1, scaleW, scaleH, scaleArea), 0.36, 1);
-    const gapX = Math.max(view.width < 520 ? 14 : 26, Math.round(minGap * clusterScale));
-    const gapY = Math.max(gapX + 4, Math.round(vGap * clusterScale));
-
-    const totalScaledH = activeBuckets.reduce((sum, b, idx) => sum + b.maxRy * clusterScale * 2 + (idx ? gapY : 0), 0);
-    let cursorY = padTop + Math.max(0, (availH - totalScaledH) / 2);
-
-    graphGroups = [];
-    activeBuckets.forEach((bucket, rowIdx) => {
-      const rowRy = bucket.maxRy * clusterScale;
-      const rowCenterY = cursorY + rowRy;
-      const rowScaledW = bucket.items.reduce((sum, item, idx) => sum + item.baseRx * clusterScale * 2 + (idx ? gapX : 0), 0);
-      let cursorX = padX + Math.max(0, (availW - rowScaledW) / 2);
-      bucket.items.forEach((item, colIdx) => {
-        const rx = Math.round(item.baseRx * clusterScale * 10) / 10;
-        const ry = Math.round(item.baseRy * clusterScale * 10) / 10;
-        const jitterY = activeBuckets.length > 1 ? ((colIdx + rowIdx) % 2 ? 4 : -4) * clusterScale : 0;
-        const anchorX = cursorX + rx;
-        const anchorY = rowCenterY + jitterY;
-        cursorX += rx * 2 + gapX;
-        graphGroups.push({
-          domain: item.domain,
-          members: item.members,
-          index: item.index,
-          rx,
-          ry,
-          x: anchorX,
-          y: anchorY,
-          anchorX,
-          anchorY,
-        });
-      });
-      cursorY += rowRy * 2 + gapY;
-    });
-    graphGroups.sort((a, b) => a.index - b.index);
-
-    for (let iter = 0; iter < 25; iter++) {
-      for (let i = 0; i < graphGroups.length; i++) {
-        const a = graphGroups[i];
-        const invA = 1 / Math.sqrt(Math.max(1, a.members.length));
-        for (let j = i + 1; j < graphGroups.length; j++) {
-          const b = graphGroups[j];
-          const invB = 1 / Math.sqrt(Math.max(1, b.members.length));
-          const sumRx = a.rx + b.rx + gapX;
-          const sumRy = a.ry + b.ry + gapY;
-          let dx = b.x - a.x;
-          let dy = b.y - a.y;
-          let nd = Math.hypot(dx / sumRx, dy / sumRy);
-          if (nd >= 1) continue;
-          if (nd < 0.001) {
-            const ang = i * 2.39996 + j * 0.7;
-            dx = Math.cos(ang) * 0.01 * sumRx;
-            dy = Math.sin(ang) * 0.01 * sumRy;
-            nd = Math.hypot(dx / sumRx, dy / sumRy);
-          }
-          const factor = (1 / nd - 1) * 0.72;
-          const pushX = dx * factor;
-          const pushY = dy * factor;
-          const weightSum = invA + invB;
-          a.x -= pushX * (invA / weightSum);
-          a.y -= pushY * (invA / weightSum);
-          b.x += pushX * (invB / weightSum);
-          b.y += pushY * (invB / weightSum);
-        }
-      }
-      for (const g of graphGroups) {
-        if (iter < 16) {
-          g.x += (g.anchorX - g.x) * 0.04;
-          g.y += (g.anchorY - g.y) * 0.04;
-        }
-        const toolsW = view.width < 520 ? 54 : 50;
-        const toolsH = view.width < 520 ? 152 : 126;
-        if (g.x + g.rx > view.width - toolsW && g.y - g.ry - 22 < toolsH) {
-          const leftRoom = (g.x - g.rx) - padX;
-          if (leftRoom > 8) g.x -= Math.min(leftRoom, (g.x + g.rx) - (view.width - toolsW)) * 0.45;
-          else g.y += (toolsH - (g.y - g.ry - 22)) * 0.35;
-        }
-        const minX = padX + g.rx;
-        const maxX = Math.max(minX, view.width - padX - g.rx);
-        const minY = padTop + g.ry;
-        const maxY = Math.max(minY, view.height - padBottom - g.ry);
-        g.x = clamp(g.x, minX, maxX);
-        g.y = clamp(g.y, minY, maxY);
-      }
-    }
-
-    graphNodes = graphGroups.flatMap((group) => group.members.map((slip, index) => {
+    graphNodes = graphGroups.flatMap(group => group.members.slice().sort((a, b) => keyOf(a).localeCompare(keyOf(b))).map((slip, i) => {
       const key = keyOf(slip);
-      const len = group.members.length;
-      const angle = len === 2 ? index * Math.PI + 0.35 : index * 2.39996 + group.index * 1.2;
-      const orbit = len === 1 ? 0 : len === 2 ? 0.36 : (index === 0 ? 0 : 0.22 + 0.52 * Math.sqrt(index / len));
-      const tx = group.x + Math.cos(angle) * group.rx * orbit;
-      const ty = group.y + Math.sin(angle) * group.ry * orbit;
-      const fixed = pinPositions.get(key);
-      const old = backup.get(key);
-      const retain = old && Math.hypot(tx - old.tx, ty - old.ty) < 12;
-      return { key, slip, group, tx, ty, x: fixed?.x ?? (retain ? old.x : tx), y: fixed?.y ?? (retain ? old.y : ty),
-        vx: 0, vy: 0, r: radius(slip), fixed: Boolean(fixed), rank: index };
+      const angle = goldenAngle * i + group.index + layoutSeed;
+      const distance = Math.min(Math.sqrt(i + 0.5) * 26, view.width * 0.22, view.height * 0.28);
+      return { key, slip, group, x: group.x + Math.cos(angle) * distance, y: group.y + Math.sin(angle) * distance,
+        vx: 0, vy: 0, neighbors: new Set(), light: 1, fixed: false,
+        verified: flag(slip, 'humanVerified', 'human_verified') || flag(slip, 'legacyLocked', 'legacy_locked'),
+        search: fold([titleOf(slip), slip.text, group.domain, slip.kind, ...tagsOf(slip.tags), key].join(' ')) };
     }));
-    const graphByKey = new Map(graphNodes.map((node) => [node.key, node]));
-    graphLinks = edges.map((edge) => ({ edge, from: graphByKey.get(edge.fromKey), to: graphByKey.get(edge.toKey) }));
-    const tagGroups = new Map();
-    graphNodes.forEach((node) => tagsOf(node.slip.tags).forEach((tag) => {
-      if (!tagGroups.has(tag)) tagGroups.set(tag, []);
-      const group = tagGroups.get(tag);
-      if (group.length < 12) group.push(node);
-    }));
-    const pairs = new Set(graphLinks.map(({ from, to }) => [from.key, to.key].sort().join('|')));
-    tagLinks = [];
-    tagGroups.forEach((group) => {
-      for (let i = 1; i < group.length && tagLinks.length < 180; i++) {
-        const a = group[i - 1];
-        const b = group[i];
-        const key = [a.key, b.key].sort().join('|');
-        if (!pairs.has(key)) {
-          tagLinks.push([a, b]);
-          pairs.add(key);
-        }
-      }
+    const byKey = new Map(graphNodes.map(node => [node.key, node]));
+    graphLinks = edges.map(edge => {
+      const from = byKey.get(edge.fromKey);
+      const to = byKey.get(edge.toKey);
+      from.neighbors.add(to);
+      to.neighbors.add(from);
+      return { edge, from, to, light: 0 };
     });
-    graphSteps = graphNodes.length > 200 ? 18 : 65;
-    for (let i = 0; i < (reduced.matches ? graphSteps : 18); i++) integrateGraph();
-    if (reduced.matches) graphSteps = 0;
+    for (const node of graphNodes) node.r = radius(node);
     hover = null;
-    if (graphSelection && !graphByKey.has(graphSelection.key)) graphSelection = null;
-    else if (graphSelection) graphSelection = graphByKey.get(graphSelection.key);
+    dragging = null;
+    graphSelection = byKey.get(graphSelection?.key) || null;
+    updatePackedNodes();
     renderReadout();
-    requestGraph();
+    heatGraph();
   }
 
-  function integrateGraph() {
+  function updatePackedNodes() {
+    const keys = packedKeys();
+    const counts = new Map();
+    for (const { slip } of graphNodes) counts.set(slip.id, (counts.get(slip.id) || 0) + 1);
+    packedNodes = new Set(graphNodes.filter(n => keys.has(n.key) || (counts.get(n.slip.id) === 1 && keys.has(String(n.slip.id)))));
+  }
+
+  function integrateGraph(dt) {
     const grid = new Map();
-    const cell = 36;
-    for (const node of graphNodes) {
-      node.vx += (node.tx - node.x) * 0.026;
-      node.vy += (node.ty - node.y) * 0.026;
-      const gx = Math.floor(node.x / cell);
-      const gy = Math.floor(node.y / cell);
+    const cell = Math.max(64, Math.sqrt(graphPrefs.repulsion) * 6);
+    for (const n of graphNodes) {
+      const toolLeft = view.width - 52 - n.r;
+      const toolBottom = 172 + n.r;
+      if (n.x > toolLeft && n.y < toolBottom) {
+        if (n.x - toolLeft < toolBottom - n.y) n.vx -= (n.x - toolLeft) * .25;
+        else n.vy += (toolBottom - n.y) * .25;
+      }
+      n.vx += (n.group.x - n.x) * 0.024;
+      n.vy += (n.group.y - n.y) * 0.024;
+      const gx = Math.floor(n.x / cell);
+      const gy = Math.floor(n.y / cell);
       for (let x = gx - 1; x <= gx + 1; x++) {
         for (let y = gy - 1; y <= gy + 1; y++) {
-          for (const other of grid.get(x + ':' + y) || []) {
-            if (node.group !== other.group) continue;
-            const dx = node.x - other.x || 0.01;
-            const dy = node.y - other.y || 0.01;
-            const distance = Math.hypot(dx, dy);
-            const densePad = node.group.members.length > 24 ? 8 : 13;
-            const overlap = Math.min(cell, node.r + other.r + densePad) - distance;
-            if (overlap <= 0) continue;
-            const force = overlap * 0.11 / distance;
-            node.vx += dx * force;
-            node.vy += dy * force;
-            other.vx -= dx * force;
-            other.vy -= dy * force;
+          const bucket = grid.get(x + ':' + y);
+          if (!bucket) continue;
+          for (const other of bucket) {
+            const dx = n.x - other.x || 0.01;
+            const dy = n.y - other.y || 0.01;
+            const d = Math.max(1, Math.hypot(dx, dy));
+            if (d >= cell) continue;
+            const overlap = Math.max(0, n.r + other.r + 14 - d);
+            const push = (graphPrefs.repulsion * 9 / (d*d + 20) * (1 - d/cell) + overlap * 0.24) / d;
+            n.vx += dx * push;
+            n.vy += dy * push;
+            other.vx -= dx * push;
+            other.vy -= dy * push;
           }
         }
       }
       const key = gx + ':' + gy;
       if (!grid.has(key)) grid.set(key, []);
-      grid.get(key).push(node);
+      grid.get(key).push(n);
     }
     for (const { from, to } of graphLinks) {
-      if (from.group !== to.group) continue;
       const dx = to.x - from.x;
       const dy = to.y - from.y;
-      const distance = Math.hypot(dx, dy);
-      const ideal = Math.min(48, from.group.rx * 0.62);
-      const force = clamp((distance - ideal) * 0.005, -0.14, 0.24);
-      from.vx += dx * force / Math.max(distance, 1);
-      from.vy += dy * force / Math.max(distance, 1);
-      to.vx -= dx * force / Math.max(distance, 1);
-      to.vy -= dy * force / Math.max(distance, 1);
+      const d = Math.max(1, Math.hypot(dx, dy));
+      const rest = from.group === to.group ? 62 : 96;
+      const pull = (d - rest) * graphPrefs.linkForce * 0.009 / (d * Math.sqrt(Math.max(from.neighbors.size, to.neighbors.size)));
+      from.vx += dx * pull;
+      from.vy += dy * pull;
+      to.vx -= dx * pull;
+      to.vy -= dy * pull;
     }
-    for (const node of graphNodes) {
-      if (node.fixed) continue;
-      node.x += node.vx *= 0.68;
-      node.y += node.vy *= 0.68;
-      const maxRx = Math.max(node.r + 1, node.group.rx * 0.84);
-      const maxRy = Math.max(node.r + 1, node.group.ry * 0.84);
-      const dx = node.x - node.group.x;
-      const dy = node.y - node.group.y;
-      const norm = Math.hypot(dx / maxRx, dy / maxRy);
-      if (norm > 0.82) {
-        const pull = (norm - 0.82) * 0.22;
-        node.vx -= (dx / norm) * pull;
-        node.vy -= (dy / norm) * pull;
-      }
-      if (norm > 1) {
-        node.x = node.group.x + dx / norm;
-        node.y = node.group.y + dy / norm;
-        node.vx *= 0.3;
-        node.vy *= 0.3;
-      }
+    let energy = 0;
+    for (const n of graphNodes) {
+      if (n.fixed) { n.vx = n.vy = 0; continue; }
+      n.vx *= 0.74 * cooling;
+      n.vy *= 0.74 * cooling;
+      const pad = n.r + 9;
+      const x = clamp(n.x + n.vx, pad, view.width - pad);
+      const y = clamp(n.y + n.vy, pad, view.height - pad);
+      energy = Math.max(energy, (x-n.x)**2 + (y-n.y)**2);
+      n.x = x;
+      n.y = y;
     }
+    cooling *= Math.exp(-3.1 * dt);
+    simulating = !motionReduced() && energy >= 0.04;
   }
 
   function requestGraph() {
@@ -971,7 +1039,7 @@
 
   function colorSet() {
     const computed = getComputedStyle(document.documentElement);
-    return Object.fromEntries(['ink', 'secondary', 'muted', 'green', 'gold', 'accent', 'blue', 'violet', 'line', 'paper', 'rail'].map((key) =>
+    return Object.fromEntries(['ink', 'secondary', 'muted', 'green', 'gold', 'accent', 'blue', 'violet', 'teal', 'rose', 'specular', 'line', 'paper', 'rail'].map((key) =>
       [key, computed.getPropertyValue('--' + key).trim()]));
   }
 
@@ -991,18 +1059,12 @@
     ctx.globalAlpha = 1;
   }
 
-  function roundBox(x, y, w, h, r) {
-    ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, r);
-    else ctx.rect(x, y, w, h);
-  }
-
   function clipLabel(value, maxChars) {
     const str = String(value ?? '').trim();
     return str.length <= maxChars ? str : str.slice(0, Math.max(1, maxChars - 1)).trimEnd() + '\u2026';
   }
 
-  function drawEdge(link, stateMode) {
+  function drawEdge(link, focused) {
     const { edge, from, to } = link;
     const kind = edge.edgeKind;
     const intra = from.group === to.group;
@@ -1021,8 +1083,7 @@
     const endX = to.x - Math.cos(angle) * (to.r + 3);
     const endY = to.y - Math.sin(angle) * (to.r + 3);
 
-    const spotlight = stateMode === 'spotlight';
-    const dimmed = stateMode === 'dim';
+    const spotlight = link.light > 0.5;
     const color = kind === 'contradicts'
       ? graphColors.gold
       : kind === 'supersedes'
@@ -1032,9 +1093,10 @@
           : spotlight
             ? graphColors.blue
             : graphColors.muted;
-    const alpha = spotlight ? 0.90 : dimmed ? 0.03 : (intra ? 0.22 : 0.085);
-    const lineWidth = spotlight ? 1.75 : dimmed ? 0.75 : (intra ? 1.0 : 0.85);
-    const arrowSize = spotlight ? 6 : dimmed ? 3 : (intra ? 4.2 : 3.5);
+    const rest = document.documentElement.dataset.theme === 'dark' ? 0.17 : 0.15;
+    const alpha = link.light * 0.88 + (1 - link.light) * rest * (focused ? 0.18 : 1);
+    const lineWidth = 0.78 + link.light * 0.82;
+    const arrowSize = 4.6;
 
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
@@ -1047,6 +1109,7 @@
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.beginPath();
+    if (!graphPrefs.showArrows || !spotlight) { ctx.globalAlpha = 1; return; }
     ctx.moveTo(endX, endY);
     ctx.lineTo(endX - arrowSize * Math.cos(angle - 0.49), endY - arrowSize * Math.sin(angle - 0.49));
     ctx.lineTo(endX - arrowSize * Math.cos(angle + 0.49), endY - arrowSize * Math.sin(angle + 0.49));
@@ -1055,12 +1118,12 @@
   }
 
   function groupColor(index) {
-    return graphColors[['accent', 'green', 'blue', 'gold', 'violet'][index % 5]];
+    return graphColors[['accent', 'green', 'blue', 'gold', 'violet', 'teal', 'rose'][index % 7]];
   }
 
   function drawGraph(time) {
     graphFrame = 0;
-    if (!view.width || active !== 'constellation') {
+    if (document.hidden || !view.width || active !== 'constellation') {
       lastFrame = 0;
       return;
     }
@@ -1072,260 +1135,149 @@
       pan.y = zoomAnchor.y - zoomAnchor.worldY * scale - view.height * (1 - scale) / 2;
       if (zoom.value === zoom.target) zoomAnchor = null;
     }
-    camera.scale = scale;
-    camera.x = pan.x + view.width * (1 - scale) / 2;
-    camera.y = pan.y + view.height * (1 - scale) / 2;
-    if (graphSteps > 0) {
-      integrateGraph();
-      graphSteps--;
+    if (zoomAnchor || zoom.value !== zoom.target) {
+      panX.snap(pan.x);
+      panY.snap(pan.y);
     }
+    panX.target = pan.x;
+    panY.target = pan.y;
+    camera.scale = scale;
+    camera.x = panX.step(dt) + view.width * (1 - scale) / 2;
+    camera.y = panY.step(dt) + view.height * (1 - scale) / 2;
+    if (simulating) integrateGraph(dt);
     ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
     ctx.clearRect(0, 0, view.width, view.height);
     graphColors ||= colorSet();
+    animatingLight = false;
     if (!graphNodes.length) {
       ctx.fillStyle = graphColors.secondary;
       ctx.font = '500 14px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(mode === 'opening' ? 'Opening lineage map' : 'No slips in this view', view.width / 2, view.height / 2);
+      ctx.fillText(mode === 'opening' ? localText("Opening lineage map", "Harita açılıyor") : localText("No slips in this view", "Bu görünümde kayıt yok"), view.width / 2, view.height / 2);
       ctx.textAlign = 'left';
     } else {
       drawMapContents();
       drawMinimap();
     }
     $('zoom-level').textContent = Math.round(scale * 100) + '%';
-    if (graphSteps > 0 || zoom.value !== zoom.target) requestGraph();
+    if (simulating || animatingLight || zoom.value !== zoom.target || panX.value !== panX.target || panY.value !== panY.target) requestGraph();
     else lastFrame = 0;
   }
 
   function drawMapContents() {
     const current = hover || graphSelection;
-    const neighbors = new Set(current ? [current.key] : []);
-    const activeGroups = new Set();
-    if (current) {
-      activeGroups.add(current.group);
-      for (const link of graphLinks) {
-        if (link.from.key === current.key) {
-          neighbors.add(link.to.key);
-          activeGroups.add(link.to.group);
-        } else if (link.to.key === current.key) {
-          neighbors.add(link.from.key);
-          activeGroups.add(link.from.group);
-        }
-      }
-    }
-    const packed = packedKeys();
-    const idsInView = new Map();
-    for (const node of graphNodes) idsInView.set(String(node.slip.id), (idsInView.get(String(node.slip.id)) || 0) + 1);
-
-    const u = 1 / camera.scale;
-    const headerScale = clamp(1 / Math.pow(camera.scale, 0.55), 0.45, 1.15);
-    const occupied = [];
-    const overlapsBox = (box, list, pad = 3 * u) => list.some((other) =>
-      box.x - pad < other.x + other.w &&
-      box.x + box.w + pad > other.x &&
-      box.y - pad < other.y + other.h &&
-      box.y + box.h + pad > other.y
-    );
-
+    const focused = Boolean(current || graphQuery);
+    const visible = n => spotlight.has(n) || matches.has(n);
+    const ease = (value, target) => {
+      if (motionReduced() || Math.abs(target - value) < 0.015) return target;
+      animatingLight = true;
+      return value + (target - value) * 0.32;
+    };
     ctx.save();
     ctx.translate(camera.x, camera.y);
     ctx.scale(camera.scale, camera.scale);
-
-    for (const group of graphGroups) {
-      const color = groupColor(group.index);
-      const groupOn = !current || activeGroups.has(group);
-      ellipse(group.x, group.y, group.rx, group.ry, color, null, groupOn ? 0.042 : 0.012);
-      ctx.setLineDash([3, 5]);
-      ellipse(group.x, group.y, group.rx, group.ry, null, color, groupOn ? 0.28 : 0.22 * 0.45);
-      ctx.setLineDash([]);
-
-      const pillText = group.domain + ' \u00b7 ' + group.members.length;
-      ctx.font = '600 ' + (10 * headerScale) + 'px "JetBrains Mono", monospace';
-      const pillW = Math.ceil(ctx.measureText(pillText).width + 14 * headerScale);
-      const pillH = 18 * headerScale;
-      const pillCenterY = group.y - group.ry - 11 * headerScale;
-      const pillX = group.x - pillW / 2;
-      const pillY = pillCenterY - pillH / 2;
-      occupied.push({ x: pillX, y: pillY, w: pillW, h: pillH });
-
-      ctx.globalAlpha = groupOn ? 0.92 : 0.22;
-      ctx.fillStyle = graphColors.paper;
-      roundBox(pillX, pillY, pillW, pillH, 9 * headerScale);
-      ctx.fill();
-      ctx.globalAlpha = groupOn ? 0.35 : 0.14;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1 * headerScale;
-      ctx.stroke();
-      ctx.globalAlpha = groupOn ? 0.95 : 0.22;
-      ctx.fillStyle = color;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(pillText, group.x, pillCenterY + 0.5 * headerScale);
-    }
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.globalAlpha = 1;
-
-    if (current) {
-      ctx.save();
-      ctx.strokeStyle = graphColors.muted;
-      ctx.lineWidth = 0.75 * u;
-      ctx.setLineDash([2 * u, 4 * u]);
-      ctx.globalAlpha = 0.22;
-      ctx.beginPath();
-      for (const [a, b] of tagLinks) {
-        if (a.key === current.key || b.key === current.key) {
-          ctx.moveTo(a.x, a.y);
-          ctx.lineTo(b.x, b.y);
-        }
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    if (graphPrefs.showHalos) {
+      for (const g of graphGroups) {
+        const r = 54 + Math.sqrt(g.members.length) * 18;
+        const halo = ctx.createRadialGradient(g.x, g.y, 0, g.x, g.y, r);
+        halo.addColorStop(0, groupColor(g.index));
+        halo.addColorStop(0.55, groupColor(g.index));
+        halo.addColorStop(1, 'transparent');
+        const mist = isDark ? (focused ? 0.032 : 0.068) : (focused ? 0.022 : 0.044);
+        ellipse(g.x, g.y, r, r, halo, null, mist);
       }
-      ctx.stroke();
-      ctx.restore();
     }
-
-    const spotlightLinks = [];
     for (const link of graphLinks) {
-      if (!current) {
-        drawEdge(link, 'resting');
-      } else if (link.from.key === current.key || link.to.key === current.key) {
-        spotlightLinks.push(link);
+      link.light = ease(link.light, focused && ((spotlight.has(link.from) && spotlight.has(link.to)) || matches.has(link.from) || matches.has(link.to)) ? 1 : 0);
+      drawEdge(link, focused);
+    }
+    const labels = [];
+    const domainLabels = new Map();
+    for (const n of graphNodes) {
+      const { x, y, r } = n;
+      n.light = ease(n.light, !focused || visible(n) ? 1 : 0.18);
+      const a = n.light;
+      const color = groupColor(n.group.index);
+      const bright = n === current || matches.has(n) || packedNodes.has(n);
+      if (bright) {
+        const bloom = ctx.createRadialGradient(x, y, r * 0.4, x, y, r * 2.5);
+        bloom.addColorStop(0, color);
+        bloom.addColorStop(1, 'transparent');
+        ellipse(x, y, r * 2.5, r * 2.5, bloom, null, a * (isDark ? 0.36 : 0.22));
+      }
+      if (n.verified || bright) {
+        ctx.save();
+        ctx.globalAlpha = a * (bright ? 0.72 : 0.48);
+        ctx.strokeStyle = bright ? color : graphColors.green;
+        ctx.lineWidth = bright ? 1.15 : 0.9;
+        if (n.verified && !bright) ctx.setLineDash([2.5, 2.5]);
+        ctx.beginPath();
+        ctx.arc(x, y, r + 3.4, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (graphPrefs.orbStyle === 'glass') {
+        ellipse(x, y, r, r, graphColors.paper, null, a * (isDark ? 0.42 : 0.74));
+        const lens = ctx.createRadialGradient(x, y, r * 0.12, x, y, r);
+        lens.addColorStop(0, 'transparent');
+        lens.addColorStop(0.68, color);
+        lens.addColorStop(1, color);
+        ellipse(x, y, r, r, lens, null, a * (isDark ? 0.34 : 0.22));
+        ellipse(x, y, r, r, null, color, a * (isDark ? 0.84 : 0.7), 1.1);
+        ctx.strokeStyle = graphColors.specular;
+        ctx.lineWidth = 0.75;
+        ctx.globalAlpha = a * (isDark ? 0.4 : 0.7);
+        ctx.beginPath();
+        ctx.arc(x, y, Math.max(1.5, r - 1), Math.PI * 1.16, Math.PI * 1.84);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        const coreR = clamp(r * 0.34, 2, 3.6);
+        ellipse(x, y, coreR, coreR, color, null, a * 0.96);
+      } else if (graphPrefs.orbStyle === 'rings') {
+        ellipse(x, y, r, r, graphColors.paper, color, a * 0.9, 1.25);
+        ellipse(x, y, r * 0.62, r * 0.62, null, color, a * 0.45, 0.75);
+        ellipse(x, y, Math.max(1.8, r * 0.26), Math.max(1.8, r * 0.26), color, null, a * 0.95);
       } else {
-        drawEdge(link, 'dim');
+        ellipse(x, y, r * 0.76, r * 0.76, color, graphColors.paper, a * 0.96, 1.1);
       }
+      if (!focused && graphPrefs.labelDensity > 0) {
+        const leader = domainLabels.get(n.group);
+        if (!leader || n.y < leader.y) domainLabels.set(n.group, n);
+      }
+      if (n === current || matches.has(n) || (!focused && (graphPrefs.labelDensity === 2 ||
+          (graphPrefs.labelDensity === 1 && (camera.scale > 1.45 || (n.neighbors.size >= 7 && n.slip.pinned)))))) labels.push(n);
     }
-    for (const link of spotlightLinks) {
-      drawEdge(link, 'spotlight');
+    const occupied = [];
+    const toolsLeft = (view.width - 52 - camera.x) / camera.scale;
+    const toolsBottom = (175 - camera.y) / camera.scale;
+    const behindTools = (x, y, width) => x + width > toolsLeft && y < toolsBottom;
+    ctx.font = '600 ' + (10/camera.scale) + 'px ui-monospace, monospace';
+    ctx.textBaseline = 'middle';
+    for (const [group, top] of domainLabels) {
+      const label = group.domain;
+      const w = ctx.measureText(label).width;
+      const x = clamp(top.x-w/2, (5-camera.x)/camera.scale, (view.width-camera.x-5)/camera.scale-w);
+      const y = top.y - top.r - 12/camera.scale;
+      if (behindTools(x,y,w) || occupied.some(box => Math.abs(box.y-y)<15/camera.scale && x < box.x+box.w+4 && x+w+4 > box.x)) continue;
+      occupied.push({ x, y, w });
+      ctx.fillStyle = groupColor(group.index);
+      ctx.fillText(label,x,y);
     }
-
-    for (const node of graphNodes) {
-      const isNeighbor = current ? neighbors.has(node.key) : false;
-      const on = !current || isNeighbor;
-      const id = String(node.slip.id);
-      const selected = packed.has(node.key) || (idsInView.get(id) === 1 && packed.has(id));
-      const locked = flag(node.slip, 'humanVerified', 'human_verified') || flag(node.slip, 'legacyLocked', 'legacy_locked');
-      const color = groupColor(node.group.index);
-      if (selected) {
-        ctx.shadowBlur = on ? 12 : 0;
-        ctx.shadowColor = graphColors.gold;
-        ellipse(node.x, node.y, node.r + 7.5, node.r + 7.5, null, graphColors.gold, on ? 0.88 : 0.22, 1.3);
-        ctx.shadowBlur = 0;
-        ellipse(node.x, node.y, node.r + 5, node.r + 5, null, graphColors.green, on ? 0.88 : 0.22, 1);
-      }
-      if (current && isNeighbor) {
-        ellipse(node.x, node.y, node.r + (current === node ? 5 : 3.5), node.r + (current === node ? 5 : 3.5),
-          color, null, current === node ? 0.16 : 0.10);
-        ellipse(node.x, node.y, node.r + (current === node ? 3.6 : 2.6), node.r + (current === node ? 3.6 : 2.6),
-          null, color, current === node ? 0.94 : 0.58, current === node ? 1.45 : 1.1);
-      }
-      if (locked) {
-        ellipse(node.x, node.y, node.r + 3, node.r + 3, null, graphColors.green, on ? 0.82 : 0.22);
-        ellipse(node.x, node.y, node.r + 5, node.r + 5, null, graphColors.green, on ? 0.58 : 0.14);
-      }
-      ellipse(node.x, node.y, node.r, node.r, color, graphColors.paper, current ? (isNeighbor ? 0.98 : 0.22) : 0.94, 1.2);
-    }
-
-    const drawNodePill = (x, y, w, h, radiusPx, label, borderColor, primary) => {
-      ctx.globalAlpha = primary ? 0.96 : 0.90;
-      ctx.fillStyle = graphColors.paper;
-      roundBox(x, y, w, h, radiusPx);
-      ctx.fill();
-      ctx.globalAlpha = primary ? 0.85 : 0.42;
-      ctx.strokeStyle = borderColor;
-      ctx.lineWidth = (primary ? 1.25 : 1) * u;
-      ctx.stroke();
-      ctx.globalAlpha = primary ? 1 : 0.92;
-      ctx.fillStyle = primary ? graphColors.ink : graphColors.secondary;
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, x + (primary ? 8 : 6) * u, y + h / 2 + 0.5 * u);
-      ctx.textBaseline = 'alphabetic';
-      ctx.globalAlpha = 1;
-    };
-
-    if (current) {
-      const worldLeft = -camera.x / camera.scale + 8 * u;
-      const worldRight = (view.width - camera.x) / camera.scale - 8 * u;
-      const worldTop = -camera.y / camera.scale + 8 * u;
-      const worldBottom = (view.height - camera.y) / camera.scale - 8 * u;
-
-      const curLabel = clipLabel(titleOf(current.slip), 46);
-      ctx.font = '700 ' + (11 * u) + 'px "Plus Jakarta Sans", sans-serif';
-      const curW = Math.ceil(ctx.measureText(curLabel).width + 16 * u);
-      const curH = 22 * u;
-      let curX = current.x + current.r + 8 * u;
-      if (curX + curW > worldRight) {
-        curX = Math.max(worldLeft, current.x - current.r - 8 * u - curW);
-      }
-      const curY = clamp(current.y - curH / 2, worldTop, Math.max(worldTop, worldBottom - curH));
-      const curBox = { x: curX, y: curY, w: curW, h: curH };
-      occupied.push(curBox);
-      occupied.push({ x: current.x - current.r - 2 * u, y: current.y - current.r - 2 * u, w: (current.r + 2 * u) * 2, h: (current.r + 2 * u) * 2 });
-      drawNodePill(curX, curY, curW, curH, 5 * u, curLabel, groupColor(current.group.index), true);
-
-      const neighborNodes = graphNodes
-        .filter((n) => n !== current && neighbors.has(n.key))
-        .sort((a, b) => Number(b.group !== current.group) - Number(a.group !== current.group) || b.r - a.r);
-
-      let shown = 0;
-      ctx.font = '600 ' + (10 * u) + 'px "Plus Jakarta Sans", sans-serif';
-      for (const nb of neighborNodes) {
-        if (shown >= 4) break;
-        const nbLabel = clipLabel(titleOf(nb.slip), 26);
-        const nbW = Math.ceil(ctx.measureText(nbLabel).width + 12 * u);
-        const nbH = 18 * u;
-        const candidates = [
-          { x: nb.x + nb.r + 6 * u, y: nb.y - nbH / 2 },
-          { x: nb.x - nb.r - 6 * u - nbW, y: nb.y - nbH / 2 },
-          { x: nb.x - nbW / 2, y: nb.y + nb.r + 5 * u },
-          { x: nb.x - nbW / 2, y: nb.y - nb.r - 5 * u - nbH },
-        ];
-        const placed = candidates
-          .map((pos) => ({
-            x: clamp(pos.x, worldLeft, Math.max(worldLeft, worldRight - nbW)),
-            y: clamp(pos.y, worldTop, Math.max(worldTop, worldBottom - nbH)),
-            w: nbW,
-            h: nbH,
-          }))
-          .find((box) => !overlapsBox(box, occupied, 3 * u));
-        if (!placed) continue;
-        occupied.push(placed);
-        drawNodePill(placed.x, placed.y, placed.w, placed.h, 4 * u, nbLabel, groupColor(nb.group.index), false);
-        shown++;
-      }
-    } else if (camera.scale < 1.42) {
-      const anchors = graphNodes.filter((node) => node.rank === 0 && node.group.rx >= 92 && node.group.members.length >= 4);
-      ctx.font = '600 ' + (9.5 * u) + 'px "Plus Jakarta Sans", sans-serif';
-      for (const node of anchors) {
-        const label = clipLabel(titleOf(node.slip), 20);
-        const w = Math.ceil(ctx.measureText(label).width + 12 * u);
-        const h = 16 * u;
-        if (w > node.group.rx * 1.56) continue;
-        const minX = node.group.x - node.group.rx * 0.78;
-        const maxX = node.group.x + node.group.rx * 0.78 - w;
-        const x = clamp(node.x - w / 2, minX, Math.max(minX, maxX));
-        const y = node.y + node.r + 4 * u;
-        const box = { x, y, w, h };
-        if (overlapsBox(box, occupied, 4 * u)) continue;
-        occupied.push(box);
-        drawNodePill(x, y, w, h, 4 * u, label, graphColors.line, false);
-      }
-    } else {
-      const dotBoxes = graphNodes.map((n) => ({ x: n.x - n.r, y: n.y - n.r, w: n.r * 2, h: n.r * 2 }));
-      const maxChars = camera.scale >= 2.2 ? 34 : 24;
-      const sortedNodes = [...graphNodes].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.rank - b.rank);
-      ctx.font = '600 ' + (10 * u) + 'px "Plus Jakarta Sans", sans-serif';
-      for (const node of sortedNodes) {
-        const label = clipLabel(titleOf(node.slip), maxChars);
-        const w = Math.ceil(ctx.measureText(label).width + 12 * u);
-        const h = 18 * u;
-        const candidates = [
-          { x: node.x + node.r + 6 * u, y: node.y - h / 2, w, h },
-          { x: node.x - node.r - 6 * u - w, y: node.y - h / 2, w, h },
-        ];
-        const placed = candidates.find((box) => !overlapsBox(box, occupied, 3 * u) && !overlapsBox(box, dotBoxes, 1 * u));
-        if (!placed) continue;
-        occupied.push(placed);
-        drawNodePill(placed.x, placed.y, placed.w, placed.h, 4 * u, label, groupColor(node.group.index), false);
-      }
+    ctx.font = '500 ' + (11/camera.scale) + 'px system-ui';
+    ctx.textBaseline = 'middle';
+    for (const n of labels.sort((a,b) => Number(b === current)-Number(a === current) || b.neighbors.size-a.neighbors.size)) {
+      const label = clipLabel(titleOf(n.slip), n === current ? 44 : 24);
+      const w = ctx.measureText(label).width;
+      const x = clamp(n.x+n.r+5, (4-camera.x)/camera.scale, (view.width-camera.x-4)/camera.scale-w);
+      const y = n.y;
+      if (behindTools(x,y,w) || occupied.some(box => Math.abs(box.y-y)<16/camera.scale && x < box.x+box.w+3 && x+w+3 > box.x)) continue;
+      occupied.push({x,y,w});
+      ctx.lineWidth = 3/camera.scale;
+      ctx.strokeStyle = graphColors.paper;
+      ctx.strokeText(label,x,y);
+      ctx.fillStyle = graphColors.ink;
+      ctx.fillText(label,x,y);
     }
     ctx.restore();
   }
@@ -1378,6 +1330,7 @@
 
   function renderReadout() {
     const node = hover || graphSelection;
+    focusGraph();
     const display = $('graph-readout');
     display.hidden = !node;
     if (!node) {
@@ -1388,7 +1341,7 @@
     display.replaceChildren(
       mono(vaultOf(slip) + ' #' + slip.id + ' / rev ' + revOf(slip)),
       el('strong', { text: titleOf(slip) }), mono(slip.kind + ' / ' + domainOf(slip)),
-      ...(graphSelection === node ? [action('Open slip', () => showSlip(slip))] : []),
+      ...(graphSelection === node ? [action(t('graph.openSlip'), () => showSlip(slip))] : []),
     );
   }
 
@@ -1401,7 +1354,7 @@
 
   function fitGraph() {
     pan.x = pan.y = 0;
-    zoom.snap(1);
+    zoom.target = 1;
     zoomAnchor = null;
     requestGraph();
   }
@@ -1447,7 +1400,7 @@
         if (dragging.node) {
           const position = world(p);
           Object.assign(dragging.node, position, { fixed: true });
-          pinPositions.set(dragging.node.key, position);
+          heatGraph();
         } else {
           pan.x = dragging.x + dx;
           pan.y = dragging.y + dy;
@@ -1465,6 +1418,7 @@
     const endPan = (event) => {
       if (dragging?.id !== event.pointerId) return;
       if (!dragging.moved && event.type === 'pointerup') graphSelection = dragging.node;
+      if (dragging.node && dragging.moved) { dragging.node.fixed = false; heatGraph(); }
       dragging = null;
       delete canvas.dataset.dragging;
       renderReadout();
@@ -1509,7 +1463,7 @@
     const edges = all(raw.edges).map((edge) => {
       const [fromVault, from] = splitKey(edge.source);
       const [toVault, to] = splitKey(edge.target);
-      return { ...edge, fromVault, toVault, fromId: edge.fromId ?? from, toId: edge.toId ?? to,
+      return { ...edge, fromVault: fromVault || edge.fromVault, toVault: toVault || edge.toVault, fromId: edge.fromId ?? from, toId: edge.toId ?? to,
         edgeId: edge.edgeId ?? edge.id, edgeKind: edge.edgeKind ?? edge.kind };
     });
     return { ...raw, nodes, edges };
@@ -1561,7 +1515,7 @@
   const statusOf = (slip) => slip.state || 'active';
   const when = (value) => {
     const date = new Date(value);
-    return value == null || Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+    return value == null || Number.isNaN(date.getTime()) ? '' : new Intl.DateTimeFormat(uiLang, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
   };
   const displayValue = (value) => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
 
@@ -1575,32 +1529,32 @@
     }));
     const canWrite = mode === 'live' || mode === 'static';
     $('slips').replaceChildren(
-      heading('slips', 'ARCHIVE', 'Slip Index', 'Browse slips, inspect revision history, and review suggested edits.',
-        button('New slip', () => slipDialog(), { className: 'primary', icon: 'add', disabled: !canWrite })),
+      heading('slips', t('slips.eyebrow'), t('slips.title'), t('slips.subtitle'),
+        button(t('slips.newSlip'), () => slipDialog(), { className: 'primary', icon: 'add', disabled: !canWrite })),
       el('div', { className: 'split index-split' }, [
         el('div', { className: 'stack' }, [
-          panel('Index filters', [el('div', { className: 'filter-grid' }, [
-            field('Search slips', input('q', slipFilters.q, { id: 'slip-search', type: 'search', placeholder: 'Search titles, text, and tags',
+          panel(t('slips.filtersTitle'), [el('div', { className: 'filter-grid' }, [
+            field(t('slips.search'), input('q', slipFilters.q, { id: 'slip-search', type: 'search', placeholder: t('slips.searchPlaceholder'),
               oninput: (event) => changeSlipFilter('q', event.target.value, true) }), true),
-            filter('vault', 'Vault', vaultNames()),
-            filter('state', 'State', ['active', 'superseded', 'archived']),
-            filter('kind', 'Kind', [['', 'All kinds'], ...kinds]),
-            filter('domain', 'Domain', [['', 'All domains'], ...domains]),
-            field('Tag', input('tag', slipFilters.tag, {
-              list: 'slip-tags', placeholder: 'Any tag', onchange: (event) => changeSlipFilter('tag', clean(event.target.value)),
+            filter('vault', t('slips.filterVault'), vaultNames()),
+            filter('state', t('slips.filterState'), ['active', 'superseded', 'archived']),
+            filter('kind', t('slips.filterKind'), [['', t('atlas.allKinds')], ...kinds]),
+            filter('domain', t('slips.filterDomain'), [['', t('atlas.allDomains')], ...domains]),
+            field(t('slips.filterTag'), input('tag', slipFilters.tag, {
+              list: 'slip-tags', placeholder: t('slips.anyTag'), onchange: (event) => changeSlipFilter('tag', clean(event.target.value)),
             }), true),
             el('datalist', { id: 'slip-tags' }, tags.map((tag) => el('option', { value: tag }))),
           ])], 'slips'),
           el('section', { className: 'panel' }, [
-            el('header', { className: 'panel-heading' }, [el('h2', { text: 'Slips' }), el('span', { id: 'slip-count', className: 'technical', role: 'status' })]),
+            el('header', { className: 'panel-heading' }, [el('h2', { text: t('slips.listTitle') }), el('span', { id: 'slip-count', className: 'technical', role: 'status' })]),
             el('div', { id: 'slip-list', className: 'index-list' }),
           ]),
-          panel('Proposal inbox', [
+          panel(t('slips.proposalInbox'), [
             ...(pending(state.proposals).length ? pending(state.proposals).map((proposal) => {
               const slip = proposalSlip(proposal);
               return button((proposal.candidate?.title || slip.title || 'Slip #' + slip.id) + ' / ' + slip.vault,
                 () => proposal.create ? reviewNewProposal(proposal) : showSlip(slip).catch((error) => notify(error.message)));
-            }) : [empty('No pending proposals.')]),
+            }) : [empty(t('slips.noProposals'))]),
           ]),
         ]),
         el('div', { id: 'slip-inspector' }),
@@ -1620,12 +1574,12 @@
       onclick: () => showSlip(slip, false).catch((error) => notify(error.message)),
     }, [mono(vaultOf(slip) + ' #' + slip.id + ' / rev ' + revOf(slip)),
       el('strong', { text: titleOf(slip) }),
-      el('div', { className: 'badges' }, [badge(slip.kind), badge(domainOf(slip)),
-        flag(slip, 'humanVerified', 'human_verified') && badge('Verified', 'good'),
-        slip.pinned && badge('Pinned', 'accent')]),
-    ])) : [empty('No slips match these filters.')]));
+      el('div', { className: 'badges' }, [badge(enumLabel(slip.kind)), badge(domainOf(slip)),
+        flag(slip, 'humanVerified', 'human_verified') && badge(t('graph.legendVerified'), 'good'),
+        slip.pinned && badge(t('slips.pinned'), 'accent')]),
+    ])) : [empty(t('slips.noMatches'))]));
     if (slipCursor != null) {
-      target.append(el('div', { className: 'panel-body' }, action('Load more slips', () => loadIndex(true))));
+      target.append(el('div', { className: 'panel-body' }, action(t('slips.loadMore'), () => loadIndex(true))));
     }
   }
 
@@ -1634,7 +1588,7 @@
     const existing = state.detailsByKey[key];
     if (existing) return existing;
     const item = staticSlips().find((candidate) => keyOf(candidate) === key);
-    if (!item) throw new Error('This slip is unavailable in the static workspace.');
+    if (!item) throw new Error(localText('This slip is unavailable in the static workspace.', 'Bu kayıt statik çalışma alanında yok.'));
     return { slip: item, revisions: [item], proposals: [], edges: [] };
   }
 
@@ -1684,21 +1638,21 @@
     const harness = source.sourceHarness ?? source.harness ?? source.sourceActor;
     const session = source.sourceSessionId ?? source.sessionId;
     const turn = source.sourceTurn ?? source.turnIndex ?? source.turn;
-    return [harness, session, turn != null ? 'turn #' + turn : ''].filter(Boolean).join(' / ');
+    return [harness, session, turn != null ? localText('turn #', 'tur #') + turn : ''].filter(Boolean).join(' / ');
   }
 
   function inspectorText(item) {
     const value = revisionContent(item);
-    return [value.text || '', value.fix ? 'Fix\n' + value.fix : '',
-      value.rationale ? 'Rationale\n' + value.rationale : '',
-      value.alternatives ? 'Alternatives\n' + value.alternatives : ''].filter(Boolean).join('\n\n');
+    return [value.text || '', value.fix ? t('slips.fieldFix') + '\n' + value.fix : '',
+      value.rationale ? t('slips.fieldRationale') + '\n' + value.rationale : '',
+      value.alternatives ? localText('Alternatives', 'Seçenekler') + '\n' + value.alternatives : ''].filter(Boolean).join('\n\n');
   }
 
   function renderInspector(moveFocus = false) {
     const target = $('slip-inspector');
     if (!target) return;
     if (!slipDetails) {
-      target.replaceChildren(panel('Inspector', [empty(selectedSlip ? 'Opening slip…' : 'Select a slip to inspect its history.')], 'slips'));
+      target.replaceChildren(panel(t('slips.inspectorTitle'), [empty(selectedSlip ? t('slips.openingSlip') : t('slips.selectToInspect'))], 'slips'));
       return;
     }
     const { slip, revisions, proposals, edges } = slipDetails;
@@ -1710,14 +1664,14 @@
     const value = revisionContent(selected);
     const viewingHead = revision === head;
     const distinctTags = (item) => tagsOf(item.tags).filter((tag) => tag !== (item.kind || slip.kind) && tag !== domainOf(item));
-    const revCounterNode = mono('rev ' + revision + ' / ' + head);
+    const revCounterNode = mono(t('slips.revCounter', { rev: revision, head }));
     const titleNode = el('h3', { id: 'inspected-title', tabindex: '-1', text: titleOf(value) });
     const badgesNode = el('div', { className: 'badges' });
     const originHost = el('div', {});
-    const previewNode = preview(inspectorText(value), 'Revision text');
+    const previewNode = preview(inspectorText(value), localText("Revision text", "Sürüm metni"));
     const actionsNode = el('div', { className: 'actions' });
     let verifiedInput = null;
-    const verifiedSwitch = check('verified', 'Human verified', flag(value, 'humanVerified', 'human_verified'), {
+    const verifiedSwitch = check('verified', t('slips.humanVerified'), flag(value, 'humanVerified', 'human_verified'), {
       switch: true, disabled: !viewingHead, change: async (event) => {
         const control = event.currentTarget;
         const checked = control.checked;
@@ -1738,22 +1692,22 @@
       const cur = history.get(revision) || slip;
       const curVal = revisionContent(cur);
       const isHead = revision === head;
-      revCounterNode.textContent = 'rev ' + revision + ' / ' + head;
-      slider.setAttribute('aria-valuetext', 'Revision ' + revision + ' of ' + head);
+      revCounterNode.textContent = t('slips.revCounter', { rev: revision, head });
+      slider.setAttribute('aria-valuetext', t('slips.revCounter', { rev: revision, head }));
       titleNode.textContent = titleOf(curVal);
       badgesNode.replaceChildren(
-        badge(curVal.kind || slip.kind),
+        badge(enumLabel(curVal.kind || slip.kind)),
         badge(domainOf(curVal)),
         ...distinctTags(curVal).map((tag) => badge(tag)),
       );
-      originHost.replaceChildren(originLabel(curVal) ? mono(originLabel(curVal)) : empty('No provenance recorded.'));
+      originHost.replaceChildren(originLabel(curVal) ? mono(originLabel(curVal)) : empty(t('slips.noProvenance')));
       previewNode.textContent = inspectorText(curVal);
       actionsNode.replaceChildren(
         ...(isHead ? [
-          button('Edit slip', () => slipDialog(slip), { className: 'primary' }),
-          button('Add link', () => linkDialog(slip)),
-          ...(statusOf(slip) === 'active' ? [button('Archive', () => confirmArchive(slip))] : []),
-        ] : [action('Restore rev ' + revision + ' as rev ' + (head + 1), () => changeSlip(slip, 'undo', { toRev: revision, ifRev: head }), { className: 'primary' })]),
+          button(t('slips.editSlip'), () => slipDialog(slip), { className: 'primary' }),
+          button(t('slips.addLink'), () => linkDialog(slip)),
+          ...(statusOf(slip) === 'active' ? [button(t('slips.archive'), () => confirmArchive(slip))] : []),
+        ] : [action(t('slips.restoreRev', { rev: revision, next: head+1 }), () => changeSlip(slip, 'undo', { toRev: revision, ifRev: head }), { className: 'primary' })]),
       );
       if (verifiedInput) {
         verifiedInput.checked = flag(curVal, 'humanVerified', 'human_verified');
@@ -1763,7 +1717,7 @@
 
     const slider = el('input', { type: 'range', min: 0, max: available.length - 1, step: 1,
       value: Math.max(0, available.indexOf(revision)), id: 'revision-slider', disabled: available.length <= 1,
-      'aria-valuetext': 'Revision ' + revision + ' of ' + head });
+      'aria-valuetext': t('slips.revCounter', { rev: revision, head }) });
     slider.addEventListener('input', () => {
       revision = available[Number(slider.value)];
       syncRevisionView();
@@ -1771,13 +1725,13 @@
     syncRevisionView();
     const filteredProposals = pending([...all(proposals), ...pending(state.proposals).filter((item) => keyOf(proposalSlip(item)) === keyOf(slip))]);
     const distinct = [...new Map(filteredProposals.map((item) => [proposalId(item), item])).values()];
-    target.replaceChildren(panel('Inspector', [
+    target.replaceChildren(panel(t('slips.inspectorTitle'), [
       el('header', {}, [mono(vaultOf(slip) + ' #' + slip.id + ' / ' + statusOf(slip)),
         titleNode,
         badgesNode,
       ]),
       el('div', { className: 'budget-control' }, [
-        el('label', { for: 'revision-slider', text: 'Revision history' }),
+        el('label', { for: 'revision-slider', text: t('slips.revisionHistory') }),
         revCounterNode, slider,
         el('div', { className: 'range-ends technical' }, [el('span', { text: 'rev ' + available[0] }), el('span', { text: 'rev ' + head })]),
       ]),
@@ -1786,7 +1740,7 @@
       actionsNode,
       verifiedSwitch,
       ...(all(edges).length ? [el('details', {}, [
-        el('summary', { text: 'Lineage links (' + edges.length + ')' }),
+        el('summary', { text: t('slips.lineageLinks', { count: edges.length }) }),
         el('ul', { className: 'report-list' }, edges.map((edge) => {
           const other = String(edge.fromId) === String(slip.id) ? edge.toId : edge.fromId;
           return el('li', {}, [action((edge.edgeKind || 'Link') + ' / #' + other, () => showSlip({ vault: vaultOf(slip), id: other }))]);
@@ -1808,7 +1762,7 @@
       el('pre', { className: 'preview', tabindex: '0', role: 'region', 'aria-label': label + ' text' },
         lines.map((line, index) => el('span', { className: line && !compared.has(line) ? modifier : '',
           text: line + (index === lines.length - 1 ? '' : '\n') }))),
-    ] : [empty('No revision recorded.')]]);
+    ] : [empty(localText("No revision recorded.", "Sürüm kaydedilmemiş."))]]);
   }
 
   function proposalDiff(proposal, base, head) {
@@ -1818,27 +1772,27 @@
     const stale = !proposal.create && (Number(proposal.baseRev) !== revOf(head) || Boolean(proposal.stale));
     const defEdges = all(proposal.deferredEdges);
     return el('section', { className: 'stack proposal' }, [
-      el('header', {}, [el('h3', { text: 'Agent proposal' }),
-        mono([originLabel(proposal), stale ? 'Head changed since the proposal' : 'Base rev ' + (proposal.baseRev ?? 0)].filter(Boolean).join(' / '))]),
+      el('header', {}, [el('h3', { text: t('slips.agentProposal') }),
+        mono([originLabel(proposal), stale ? localText("Head changed since the proposal", "Öneriden sonra kayıt değişti") : 'Base rev ' + (proposal.baseRev ?? 0)].filter(Boolean).join(' / '))]),
       el('div', { className: 'three-way' }, [
-        diffColumn('Base', base, proposed, 'diff-remove'),
-        diffColumn('Current Head', head, base, 'diff-add'),
-        diffColumn('Agent Proposal', proposed, baseline, 'diff-add'),
+        diffColumn(localText("Base", "Temel sürüm"), base, proposed, 'diff-remove'),
+        diffColumn(localText("Current Head", "Güncel sürüm"), head, base, 'diff-add'),
+        diffColumn(localText("Agent Proposal", "Ajan önerisi"), proposed, baseline, 'diff-add'),
       ]),
       ...(defEdges.length ? [el('div', { className: 'stack' }, [
-        el('h4', { text: 'Deferred links on approval (' + defEdges.length + ')' }),
+        el('h4', { text: localText('Deferred links on approval (', 'Onay bekleyen bağlantılar (') + defEdges.length + ')' }),
         el('ul', { className: 'report-list' }, defEdges.map((edge) =>
           el('li', {}, [mono('#' + edge.fromId + ' -> #' + edge.toId + ' (' + (edge.edgeKind || 'relates_to') + (edge.label ? ': ' + edge.label : '') + (edge.requiresCompanionApproval ? ', waits for companion approval' : '') + ')')]))),
       ])] : []),
       el('div', { className: 'actions' }, [
-        action('Approve', () => decideProposal(proposal, 'accepted'), { className: 'primary', disabled: stale }),
-        action('Reject', () => decideProposal(proposal, 'rejected')),
+        action(t('identity.approve'), () => decideProposal(proposal, 'accepted'), { className: 'primary', disabled: stale }),
+        action(t('identity.reject'), () => decideProposal(proposal, 'rejected')),
       ]),
     ]);
   }
 
   function reviewNewProposal(proposal) {
-    modal('Review new slip', proposalDiff(proposal, null, null));
+    modal(t('slips.reviewNew'), proposalDiff(proposal, null, null));
   }
 
   function staticStoreSlip(slip, previous) {
@@ -1855,8 +1809,8 @@
   }
 
   function requireWrite() {
-    if (state.offTheRecord) throw new Error('Turn off the off-the-record latch to change stored memory.');
-    if (mode !== 'live' && mode !== 'static') throw new Error('Open a workspace to make changes.');
+    if (state.offTheRecord) throw new Error(localText("Turn off the off-the-record latch to change stored memory.", "Kayıtları değiştirmek için kayıt dışı modunu kapatın."));
+    if (mode !== 'live' && mode !== 'static') throw new Error(localText("Open a workspace to make changes.", "Değişiklik yapmak için bir çalışma alanı açın."));
   }
 
   const localUuid = (prefix) => prefix + (typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(++localId));
@@ -1879,10 +1833,10 @@
   function staticChange(slip, operation, payload) {
     const detail = staticDetail(slip);
     const head = detail.slip;
-    if (revOf(head) !== payload.ifRev) throw new Error('The slip head changed. Reopen the inspector and review the current revision.');
+    if (revOf(head) !== payload.ifRev) throw new Error(localText("The slip head changed. Reopen the inspector and review the current revision.", "Kayıt değişti. İnceleyiciyi açıp güncel sürümü kontrol edin."));
     const nextRev = revOf(head) + 1;
     const source = operation === 'undo' ? all(detail.revisions).find((item) => Number(item.rev) === payload.toRev) : payload;
-    if (!source) throw new Error('The requested revision is unavailable.');
+    if (!source) throw new Error(localText("The requested revision is unavailable.", "İstenen sürüm bulunamadı."));
     const changes = operation === 'archive' ? { state: 'archived' } : revisionContent(source);
     const draft = { ...head, ...changes, id: head.id, vault: vaultOf(head), rev: nextRev, headRev: nextRev,
       humanVerified: operation === 'undo' ? flag(head, 'humanVerified', 'human_verified') : changes.humanVerified ?? head.humanVerified,
@@ -1925,14 +1879,14 @@
     const result = mode === 'live' ? await api(route, operation === 'edit' ? 'PATCH' : 'POST', payload) : staticChange(slip, operation, payload);
     await refreshMemory();
     await refreshInspector(result.slip || slip);
-    notify(result.action === 'proposed' ? 'Proposal queued for review.' : 'Slip ' + result.action + '.');
+    notify(result.action === 'proposed' ? localText("Proposal queued for review.", "Öneri inceleme sırasına alındı.") : localText('Slip ' + result.action + '.', 'Kayıt güncellendi.'));
     return result;
   }
 
   function confirmArchive(slip) {
-    modal('Archive slip', el('div', { className: 'stack' }, [
+    modal(t('slips.archiveTitle'), el('div', { className: 'stack' }, [
       text(titleOf(slip)),
-      action('Archive slip', async () => {
+      action(t('slips.archiveTitle'), async () => {
         await changeSlip(slip, 'archive', { ifRev: revOf(slip) });
         closeModal();
       }, { className: 'danger-button' }),
@@ -1942,19 +1896,19 @@
   function slipDialog(slip) {
     const editing = Boolean(slip);
     const current = slip || {};
-    modal(editing ? 'Edit slip' : 'New slip', form([
+    modal(editing ? t('slips.editSlip') : t('slips.newSlip'), form([
       ...(editing ? [el('p', { className: 'technical span-all', text: vaultOf(slip) + ' #' + slip.id + ' / --if-rev ' + revOf(slip) })] : []),
-      field('Title', input('title', current.title, { maxlength: 96, required: editing, autofocus: true }), true),
-      field('Text', area('text', current.text, { required: true, minlength: 3, maxlength: 8000, rows: 5 }), true),
-      ...(!editing ? [field('Vault', select('vault', vaultNames(), slipFilters.vault))] : []),
-      field('Kind', select('kind', kinds, current.kind || 'fact')),
-      field('Domain', input('domain', current.domain || 'general', { maxlength: 96, required: true })),
-      field('Tags', input('tags', tagsOf(current.tags).join(', '), { placeholder: 'Comma-separated tags' })),
-      field('Actor', select('actor', [['human', 'Human'], ['agent', 'Agent (simulate)']], 'human')),
-      field('Fix', area('fix', current.fix, { maxlength: 8000 }), true),
-      field('Rationale', area('rationale', current.rationale, { maxlength: 8000 }), true),
-      check('humanVerified', 'Human verified', flag(current, 'humanVerified', 'human_verified')),
-      check('pinned', 'Pinned', Boolean(current.pinned)),
+      field(t('slips.fieldTitle'), input('title', current.title, { maxlength: 96, required: editing, autofocus: true }), true),
+      field(t('slips.fieldText'), area('text', current.text, { required: true, minlength: 3, maxlength: 8000, rows: 5 }), true),
+      ...(!editing ? [field(t('slips.filterVault'), select('vault', vaultNames(), slipFilters.vault))] : []),
+      field(t('slips.filterKind'), select('kind', kinds, current.kind || 'fact')),
+      field(t('slips.filterDomain'), input('domain', current.domain || 'general', { maxlength: 96, required: true })),
+      field(t('slips.fieldTags'), input('tags', tagsOf(current.tags).join(', '), { placeholder: localText("Comma-separated tags", "Virgülle ayrılmış etiketler") })),
+      field(localText("Actor", "Yazar"), select('actor', [['human', localText("Human", "İnsan")], ['agent', localText("Agent (simulate)", "Ajan (benzetim)")]], 'human')),
+      field(t('slips.fieldFix'), area('fix', current.fix, { maxlength: 8000 }), true),
+      field(t('slips.fieldRationale'), area('rationale', current.rationale, { maxlength: 8000 }), true),
+      check('humanVerified', t('slips.humanVerified'), flag(current, 'humanVerified', 'human_verified')),
+      check('pinned', t('slips.pinned'), Boolean(current.pinned)),
     ], async (data) => {
       requireWrite();
       const payload = {
@@ -1962,7 +1916,7 @@
         tags: tagsOf(data.get('tags')), fix: clean(data.get('fix')), rationale: clean(data.get('rationale')), actor: data.get('actor'),
         pinned: data.has('pinned'),
       };
-      if (payload.text.length < 3) throw new Error('Enter at least three characters of slip text.');
+      if (payload.text.length < 3) throw new Error(localText("Enter at least three characters of slip text.", "Kayıt için en az üç karakter girin."));
       if (payload.actor === 'human') payload.humanVerified = data.has('humanVerified');
       if (editing) await changeSlip(slip, 'edit', { ...payload, ifRev: revOf(slip) });
       else {
@@ -1974,10 +1928,10 @@
           if (result.candidate && mode === 'live') state.profile = await api('/profile');
           navigate(result.candidate ? 'identity' : 'slips');
         }
-        notify(result.proposal ? 'Proposal queued for review.' : result.candidate ? 'Identity candidate queued.' : 'Slip saved.');
+        notify(result.proposal ? localText("Proposal queued for review.", "Öneri inceleme sırasına alındı.") : result.candidate ? localText("Identity candidate queued.", "Kimlik önerisi sıraya alındı.") : t('slips.savedToast'));
       }
       closeModal();
-    }, editing ? 'Save revision' : 'Create slip'));
+    }, editing ? t('slips.saveRevision') : t('slips.createSlip')));
   }
 
   async function decideProposal(proposal, outcome) {
@@ -1991,7 +1945,7 @@
     } else {
       if (!pending(state.proposals).some((item) => proposalId(item) === proposalId(proposal)) &&
           !pending(state.detailsByKey[keyOf(ref)]?.proposals).some((item) => proposalId(item) === proposalId(proposal))) {
-        throw new Error('This proposal has already been decided.');
+        throw new Error(localText("This proposal has already been decided.", "Bu öneri için zaten karar verilmiş."));
       }
       if (outcome === 'accepted') {
         const draft = revisionContent(proposal.candidate);
@@ -1999,7 +1953,7 @@
         else {
           const detail = staticDetail(ref);
           const head = detail.slip;
-          if (Number(proposal.baseRev) !== revOf(head)) throw new Error('The head changed after this proposal was written.');
+          if (Number(proposal.baseRev) !== revOf(head)) throw new Error(localText("The head changed after this proposal was written.", "Öneri yazıldıktan sonra kayıt değişti."));
           const next = revOf(head) + 1;
           staticStoreSlip({ ...head, ...draft, vault: vaultOf(head), id: head.id, rev: next, headRev: next,
             humanVerified: head.humanVerified, legacyLocked: head.legacyLocked, origin: proposal.origin || head.origin }, detail);
@@ -2015,22 +1969,22 @@
       if (outcome === 'accepted') await showSlip(ref);
       else renderSlips();
     } else await refreshInspector(ref);
-    notify('Proposal ' + outcome + '.');
+    notify(localText('Proposal ' + outcome + '.', outcome === 'accepted' ? 'Öneri kabul edildi.' : 'Öneri reddedildi.'));
   }
 
   function linkDialog(source) {
     const choices = all(graphData().nodes).filter((target) => vaultOf(target) === vaultOf(source) && String(target.id) !== String(source.id));
-    modal('Add lineage link', choices.length ? form([
-      field('Target slip', select('to', choices.map((item) => [String(item.id), titleOf(item)]), String(choices[0].id)), true),
-      field('Relationship', select('kind', edgeKinds, 'relates_to')),
-      field('Label', input('label', '', { maxlength: 160 })),
+    modal(localText("Add lineage link", "Soy bağlantısı ekle"), choices.length ? form([
+      field(localText("Target slip", "Hedef kayıt"), select('to', choices.map((item) => [String(item.id), titleOf(item)]), String(choices[0].id)), true),
+      field(localText("Relationship", "İlişki"), select('kind', edgeKinds, 'relates_to')),
+      field(localText("Label", "Etiket"), input('label', '', { maxlength: 160 })),
     ], async (data) => {
       requireWrite();
       await saveEdge({ vault: vaultOf(source), fromId: Number(source.id), toId: Number(data.get('to')), edgeKind: data.get('kind'), label: clean(data.get('label')) });
       await refreshInspector(source);
       closeModal();
-      notify('Lineage link added.');
-    }, 'Add link') : empty('This vault has no other slips to link.'));
+      notify(localText("Lineage link added.", "Soy bağlantısı eklendi."));
+    }, t('slips.addLink')) : empty(localText("This vault has no other slips to link.", "Kasada bağlantı kurulacak başka kayıt yok.")));
   }
 
   async function saveEdge(payload) {
@@ -2040,7 +1994,7 @@
       const graph = graphData();
       if (all(graph.edges).some((item) => item.vault === edge.vault && Number(item.fromId) === edge.fromId &&
           Number(item.toId) === edge.toId && item.edgeKind === edge.edgeKind)) {
-        throw new Error('This lineage link already exists.');
+        throw new Error(localText("This lineage link already exists.", "Bu soy bağlantısı zaten var."));
       }
       state.graph = { ...graph, edges: [...all(graph.edges), edge] };
       for (const id of [edge.fromId, edge.toId]) {
@@ -2057,22 +2011,22 @@
     const profile = state.profile || {};
     const candidates = pending(profile.candidates);
     $('identity').replaceChildren(
-      heading('identity', 'PROFILE', 'Identity Card', 'Choose which identity fields appear in the agent context pack.'),
+      heading('identity', t('identity.eyebrow'), t('identity.title'), t('identity.subtitle')),
       el('div', { className: 'split' }, [
-        panel('Profile card', [
-          check('card', 'Card enabled', Boolean(profile.cardEnabled), { switch: true, change: (event) => applySwitch(event,
+        panel(localText('Profile card', 'Profil kartı'), [
+          check('card', t('identity.enableCard'), Boolean(profile.cardEnabled), { switch: true, change: (event) => applySwitch(event,
             () => updateProfile('/profile/card', 'PATCH', { enabled: event.target.checked }, () => { profile.cardEnabled = event.target.checked; })) }),
-          ...(profile.encryptedLocked ? [empty('Private fields are locked. Use your profile passphrase when editing or sharing.')] : []),
+          ...(profile.encryptedLocked ? [empty(t('identity.lockedNote'))] : []),
           el('div', { id: 'profile-fields', className: 'stack lined' }, fields.map((key) => {
             const row = profile.fields?.[key] || {};
-            const friendly = fieldLabels[key];
+            const friendly = fieldLabel(key);
             return el('div', { className: 'profile-row' }, [
               el('div', {}, [
-                el('h4', {}, friendly ? [friendly, ' ', mono(key)] : [key]),
-                text(row.locked ? 'Locked' : displayValue(row.value) || 'Not set'),
+                el('h4', { text: friendly }),
+                text(row.locked ? t('identity.locked') : displayValue(row.value) || t('identity.notSet')),
               ]),
-              check('share-' + key, el('span', { className: 'visually-hidden', text: 'Share ' + (friendly || key) + ' with agents' }), Boolean(row.shareWithAgents), {
-                switch: true, ariaLabel: 'Share ' + (friendly || key) + ' with agents', disabled: !row.locked && row.value == null,
+              check('share-' + key, el('span', { className: 'visually-hidden', text: localText('Share ' + friendly + ' with agents', friendly + ' alanını ajanlarla paylaş') }), Boolean(row.shareWithAgents), {
+                switch: true, ariaLabel: localText('Share ' + friendly + ' with agents', friendly + ' alanını ajanlarla paylaş'), disabled: !row.locked && row.value == null,
                 change: (event) => {
                   const checked = event.target.checked;
                   const requirePw = mode === 'live' && (row.locked || (checked && (profile.encryptedLocked || profile.cryptoMode === 'passphrase')));
@@ -2083,25 +2037,25 @@
                     () => { row.shareWithAgents = checked; }));
                 },
               }),
-              button('Edit', () => editProfileField(key, row), { ariaLabel: 'Edit ' + (friendly || key) }),
+              button(t('slips.edit'), () => editProfileField(key, row), { ariaLabel: localText('Edit ' + friendly, friendly + ' alanını düzenle') }),
               el('div', { id: 'edit-field-' + key, className: 'span-all field-editor', hidden: true }),
             ]);
           })),
         ], 'identity'),
         el('div', { className: 'stack' }, [
-          panel('Agent projection', profile.agentPreviewMarkdown ? [
-            ...(state.offTheRecord ? [empty('Off the record: profile edits and candidate capture are blocked; previously consented read-only fields remain visible.')] : []),
-            preview(profile.agentPreviewMarkdown, 'Exact shared profile Markdown'),
-            action('Copy agent preview', () => copy(profile.agentPreviewMarkdown), { icon: 'copy' }),
-          ] : [empty(state.offTheRecord ? 'Off the record: profile edits are blocked and no fields are currently shared.' : 'No profile fields are visible to agents.')], 'slips'),
-          panel('Pending identity candidates', candidates.length ? candidates.map((candidate) => el('article', { className: 'stack' }, [
+          panel(t('identity.agentPreview'), profile.agentPreviewMarkdown ? [
+            ...(state.offTheRecord ? [empty(localText("Off the record: profile edits and candidate capture are blocked; previously consented read-only fields remain visible.", "Kayıt dışı modunda profil düzenleme ve öneri ekleme kapalıdır. Daha önce paylaşılan alanlar okunabilir."))] : []),
+            preview(profile.agentPreviewMarkdown, localText("Exact shared profile Markdown", "Paylaşılan profilin Markdown içeriği")),
+            action(t('identity.copyPreview'), () => copy(profile.agentPreviewMarkdown), { icon: 'copy' }),
+          ] : [empty(state.offTheRecord ? localText("Off the record: profile edits are blocked and no fields are currently shared.", "Kayıt dışı modunda profil düzenleme kapalıdır. Paylaşılan alan yok.") : t('identity.noVisibleFields'))], 'slips'),
+          panel(t('identity.pendingCandidates'), candidates.length ? candidates.map((candidate) => el('article', { className: 'stack' }, [
             el('header', {}, [el('h3', { text: candidate.field }), mono(originLabel(candidate))]),
             text(displayValue(candidate.proposedValue ?? candidate.value)),
             el('div', { className: 'actions' }, [
-              button('Review candidate', () => profileCandidateDialog(candidate), { className: 'primary' }),
-              action('Reject', () => decideProfileCandidate(candidate, 'rejected', false)),
+              button(t('identity.reviewCandidate'), () => profileCandidateDialog(candidate), { className: 'primary' }),
+              action(t('identity.reject'), () => decideProfileCandidate(candidate, 'rejected', false)),
             ]),
-          ])) : [empty('No identity candidates are waiting.')], 'identity'),
+          ])) : [empty(t('identity.noCandidates'))], 'identity'),
         ]),
       ]),
     );
@@ -2145,12 +2099,12 @@
     }
   }
 
-  const passphraseField = (required = false) => field('Passphrase', input('passphrase', '', {
+  const passphraseField = (required = false) => field(t('sealed.passphrase'), input('passphrase', '', {
     type: 'password', required, maxlength: 256, autocomplete: 'off',
   }), true);
 
   function profileShareDialog(key, checked, expectedVersion) {
-    modal('Share ' + key, form([passphraseField(true)], async (data, node) => {
+    modal(localText('Share ', 'Paylaş: ') + key, form([passphraseField(true)], async (data, node) => {
       const passphrase = data.get('passphrase');
       node.elements.passphrase.value = '';
       await updateProfile('/profile/fields/' + key + '/share', 'PATCH', {
@@ -2159,7 +2113,7 @@
         expectedVersion: expectedVersion || 1,
       });
       closeModal();
-    }, 'Save sharing'));
+    }, localText('Save sharing', 'Paylaşımı kaydet')));
   }
 
   function editProfileField(key, row) {
@@ -2172,13 +2126,13 @@
     const structured = key === 'handles' || key === 'hardware';
     const multilineNote = key === 'routine' || key === 'focus';
     const controlLabel = structured
-      ? 'Value (JSON object)'
+      ? localText("Value (JSON object)", "Değer (JSON nesnesi)")
       : key === 'languages'
-        ? 'Language tags (comma separated)'
-        : (fieldLabels[key] || 'Value');
+        ? localText("Language tags (comma separated)", "Dil etiketleri (virgülle ayrılmış)")
+        : fieldLabel(key);
     const valueControl = key === 'age' ? [
-      field('Age', input('age', raw?.value, { type: 'number', min: 0, max: 150, required: true })),
-      field('As of', input('asOf', raw?.asOf, { type: 'date', required: true })),
+      field(t('identity.field.age'), input('age', raw?.value, { type: 'number', min: 0, max: 150, required: true })),
+      field(localText("As of", "Tarih"), input('asOf', raw?.asOf, { type: 'date', required: true })),
     ] : [field(controlLabel,
       structured ? area('value', raw == null ? '' : JSON.stringify(raw, null, 2), { required: true, maxlength: 8000 }) :
         multilineNote ? area('value', raw ?? '', {
@@ -2187,24 +2141,24 @@
           rows: 3,
           placeholder: key === 'routine'
             ? 'e.g. 09:00-12:30 deep engineering | Tue/Thu 14:00-16:00 lectures | async reviews after 17:00'
-            : 'e.g. Shipping Slipdex v0.4 lineage studio & SQLite FTS5 benchmarks',
+            : localText("e.g. Shipping Slipdex v0.4 lineage studio & SQLite FTS5 benchmarks", "Ör. Slipdex haritası ve SQLite FTS5 ölçümleri üzerinde çalışıyorum"),
         }) :
         input('value', key === 'languages' && Array.isArray(raw) ? raw.join(', ') : raw ?? '', {
           required: true,
           maxlength: key === 'role' ? 320 : 160,
           type: key === 'email' ? 'email' : 'text',
-          placeholder: key === 'role' ? 'e.g. Principal Systems Engineer & MSc Researcher' : undefined,
+          placeholder: key === 'role' ? localText("e.g. Principal Systems Engineer & MSc Researcher", "Ör. Sistem mühendisi ve yüksek lisans araştırmacısı") : undefined,
         }), true)];
     const editor = form([
       ...valueControl,
-      el('p', { className: 'empty span-all', text: 'A changed value becomes private until you explicitly consent to share it.' }),
-      el('div', { className: 'span-all' }, check('confirmShare', 'Share this value with agents', false)),
+      el('p', { className: 'empty span-all', text: localText("A changed value becomes private until you explicitly consent to share it.", "Değiştirdiğiniz değer, paylaşım için onay verene kadar gizli kalır.") }),
+      el('div', { className: 'span-all' }, check('confirmShare', localText("Share this value with agents", "Bu değeri ajanlarla paylaş"), false)),
       ...(mode === 'live' && (state.profile?.encryptedLocked || state.profile?.cryptoMode === 'passphrase') ? [passphraseField(true)] : []),
     ], async (data, node) => {
       let value = clean(data.get('value'));
       if (key === 'role' || key === 'routine' || key === 'focus') {
         value = value.replace(/\s*[\r\n\t]+\s*/g, ' | ').replace(/\s{2,}/g, ' ').trim();
-        if (!value || value.length > 320) throw new Error('Enter up to 320 characters.');
+        if (!value || value.length > 320) throw new Error(localText("Enter up to 320 characters.", "En fazla 320 karakter girin."));
       }
       if (key === 'age') value = { value: Number(data.get('age')), asOf: data.get('asOf') };
       if (key === 'languages') value = tagsOf(value);
@@ -2212,21 +2166,21 @@
         try {
           value = JSON.parse(value, (name, item) => ['__proto__', 'constructor', 'prototype'].includes(name) ? undefined : item);
         } catch {
-          throw new Error('Enter a valid JSON object.');
+          throw new Error(localText("Enter a valid JSON object.", "Geçerli bir JSON nesnesi girin."));
         }
         if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) {
-          throw new Error('Enter a non-empty JSON object.');
+          throw new Error(localText("Enter a non-empty JSON object.", "Boş olmayan bir JSON nesnesi girin."));
         }
       }
       if (key === 'timezone') {
         try {
           new Intl.DateTimeFormat('en', { timeZone: value });
         } catch {
-          throw new Error('Enter a recognized time zone.');
+          throw new Error(localText("Enter a recognized time zone.", "Geçerli bir saat dilimi girin."));
         }
       }
       if (key === 'languages' && (!value.length || value.length > 16 || value.some((item) => !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(item)))) {
-        throw new Error('Enter up to 16 valid language tags.');
+        throw new Error(localText("Enter up to 16 valid language tags.", "En fazla 16 geçerli dil etiketi girin."));
       }
       const confirmShare = data.has('confirmShare');
       const passphrase = data.get('passphrase') || undefined;
@@ -2237,9 +2191,9 @@
         const shareWithAgents = confirmShare || (unchanged && Boolean(row.shareWithAgents));
         state.profile.fields[key] = { value, shareWithAgents, locked: false, version: (row.version || 0) + 1, updatedAt: Date.now() };
       });
-      notify('Profile field saved.');
-    }, 'Save field');
-    target.append(editor, button('Cancel', () => {
+      notify(t('identity.fieldSaved'));
+    }, t('identity.saveField'));
+    target.append(editor, button(t('slips.cancel'), () => {
       target.hidden = true;
       target.replaceChildren();
       target.parentElement.querySelector('button').focus();
@@ -2250,8 +2204,8 @@
   function profileCandidateDialog(candidate, unlockedPassphrase) {
     const needsPassphrase = mode === 'live' && (state.profile?.encryptedLocked || state.profile?.cryptoMode === 'passphrase');
     if (mode === 'live' && candidate.proposedValue == null && candidate.value == null) {
-      modal('Unlock to inspect ' + candidate.field, form([
-        el('p', { className: 'empty span-all', text: 'Unlock your profile first to inspect the proposed value before deciding.' }),
+      modal(localText('Unlock to inspect ', 'İncelemek için kilidi aç: ') + candidate.field, form([
+        el('p', { className: 'empty span-all', text: localText("Unlock your profile first to inspect the proposed value before deciding.", "Önerilen değeri incelemek için profilinizin kilidini açın.") }),
         passphraseField(true),
       ], async (data, node) => {
         const passphrase = data.get('passphrase');
@@ -2263,20 +2217,20 @@
         const revealed = all(unlocked.candidates).find((item) => (item.candidateId ?? item.id) === id);
         closeModal();
         if (revealed) profileCandidateDialog(revealed, passphrase);
-      }, 'Unlock candidate'));
+      }, localText("Unlock candidate", "Önerinin kilidini aç")));
       return;
     }
-    modal('Review ' + candidate.field, form([
+    modal(localText('Review ', 'İncele: ') + candidate.field, form([
       el('div', { className: 'span-all stack' }, [text(displayValue(candidate.proposedValue ?? candidate.value)),
         originLabel(candidate) && mono(originLabel(candidate))]),
-      el('div', { className: 'span-all' }, check('share', 'Share approved value with agents', false)),
+      el('div', { className: 'span-all' }, check('share', localText("Share approved value with agents", "Onaylanan değeri ajanlarla paylaş"), false)),
       ...(needsPassphrase && !unlockedPassphrase ? [passphraseField(true)] : []),
     ], async (data, node) => {
       const passphrase = unlockedPassphrase || data.get('passphrase') || undefined;
       if (node.elements.passphrase) node.elements.passphrase.value = '';
       await decideProfileCandidate(candidate, 'approved', data.has('share'), passphrase);
       closeModal();
-    }, 'Approve candidate'));
+    }, localText("Approve candidate", "Öneriyi onayla")));
   }
 
   async function decideProfileCandidate(candidate, outcome, shareWithAgents, passphrase) {
@@ -2289,10 +2243,10 @@
         profile.fields[candidate.field] = { value: candidate.proposedValue ?? candidate.value, shareWithAgents, locked: false };
       }
     });
-    notify('Identity candidate ' + outcome + '.');
+    notify(localText('Identity candidate ' + outcome + '.', outcome === 'approved' ? 'Kimlik önerisi onaylandı.' : 'Kimlik önerisi reddedildi.'));
   }
 
-  const ttlOptions = [['900000', '15 minutes'], ['1800000', '30 minutes'], ['3600000', '1 hour']];
+  const ttlOptions = () => [['900000', localText("15 minutes", "15 dakika")], ['1800000', localText("30 minutes", "30 dakika")], ['3600000', localText("1 hour", "1 saat")]];
   const expires = (lease) => {
     const value = lease.expiresAt ?? lease.expires_at;
     return typeof value === 'number' ? value : Date.parse(value);
@@ -2304,7 +2258,7 @@
     const canWrite = mode === 'live' || mode === 'static';
     const isEncryptedVaultName = (vName) => all(state.vaults).some((v) => v.name === vName && v.encryptionTier === 'encrypted');
     const leasePwWrap = el('div', { className: 'span-all', hidden: !isEncryptedVaultName('engineering') }, [
-      field('Vault passphrase', input('passphrase', '', { type: 'password', maxlength: 256, autocomplete: 'off' }), true),
+      field(localText("Vault passphrase", "Kasa parolası"), input('passphrase', '', { type: 'password', maxlength: 256, autocomplete: 'off' }), true),
     ]);
     const leaseVaultSelect = select('vault', vaultNames(), 'engineering', {
       onchange: (event) => {
@@ -2318,28 +2272,28 @@
       },
     });
     $('vaults').replaceChildren(
-      heading('vaults', 'ACCESS CONTROL', 'Vaults & Leases', 'Set vault policies, grant temporary access, and capture sealed notes.',
-        button('Create vault', () => vaultDialog(), { icon: 'add', className: 'primary', disabled: !canWrite })),
+      heading('vaults', t('vaults.eyebrow'), t('vaults.title'), t('vaults.subtitle'),
+        button(t('vaults.newVault'), () => vaultDialog(), { icon: 'add', className: 'primary', disabled: !canWrite })),
       el('div', { className: 'split' }, [
         el('div', { className: 'stack' }, [
-          panel('Vault policies', [el('div', { className: 'stack lined' }, [...listed, sealed].map((vault) => el('div', { className: 'row vault-row' }, [
+          panel(t('vaults.policies'), [el('div', { className: 'stack lined' }, [...listed, sealed].map((vault) => el('div', { className: 'row vault-row' }, [
             el('div', { className: 'stack vault-name' }, [el('h3', { text: vault.name }),
-              el('div', { className: 'badges' }, [badge(vault.encryptionTier || 'open', vault.encryptionTier === 'open' ? 'good' : 'accent'),
-                badge(vault.mode || 'read-write'), vault.locked && badge('Locked')])]),
-            vault.name !== 'sealed-journal' && vault.name !== 'personal-profile' && button('Edit policy', () => vaultDialog(vault)),
+              el('div', { className: 'badges' }, [badge(enumLabel(vault.encryptionTier || 'open'), vault.encryptionTier === 'open' ? 'good' : 'accent'),
+                badge(enumLabel(vault.mode || 'read-write')), vault.locked && badge(t('identity.locked'))])]),
+            vault.name !== 'sealed-journal' && vault.name !== 'personal-profile' && button(t('vaults.editPolicy'), () => vaultDialog(vault)),
           ])))], 'lock'),
-          panel('Session controls', [
-            check('off-record', 'Off the record', Boolean(state.offTheRecord), { switch: true, disabled: !canWrite,
+          panel(t('vaults.sessionControls'), [
+            check('off-record', t('vaults.offRecord'), Boolean(state.offTheRecord), { switch: true, disabled: !canWrite,
               change: (event) => applySwitch(event, () => toggleOffRecord(event.target.checked)) }),
-            action('PANIC LOCK ALL', async () => {
+            action(t('vaults.panicLockAll'), async () => {
               lockJournal();
               if (mode === 'live') {
                 const result = await api('/leases/panic-lock', 'POST', {});
                 state.leases = [];
-                notify('Cleared ' + result.clearedLeases + ' leases and ' + result.clearedKeys + ' keys.');
+                notify(localText('Leases and keys cleared', 'Kaldırılan izin ve anahtar sayısı') + ': ' + result.clearedLeases + ' / ' + result.clearedKeys);
               } else {
                 state.leases = [];
-                notify('All local leases cleared.');
+                notify(localText("All local leases cleared.", "Tüm yerel izinler kaldırıldı."));
               }
               renderVaults();
             }, { className: 'danger-button', icon: 'lock', disabled: !canWrite }),
@@ -2347,11 +2301,11 @@
           renderJournal(),
         ]),
         el('div', { className: 'stack' }, [
-          panel('Grant session lease', [form([
-            field('Vault', leaseVaultSelect),
-            field('Target session ID', input('sessionId', '*', { maxlength: 128, required: true })),
-            field('Scope', select('scope', ['read', 'read-write'], 'read')),
-            field('Time to live', select('ttlMs', ttlOptions, '1800000')),
+          panel(t('vaults.grantLease'), [form([
+            field(t('slips.filterVault'), leaseVaultSelect),
+            field(t('vaults.targetSession'), input('sessionId', '*', { maxlength: 128, required: true })),
+            field(t('vaults.scope'), select('scope', ['read', 'read-write'], 'read')),
+            field(t('vaults.ttl'), select('ttlMs', ttlOptions(), '1800000')),
             leasePwWrap,
           ], async (data, node) => {
             requireWrite();
@@ -2363,12 +2317,12 @@
             else if (mode === 'static') {
               const grantedAt = Date.now();
               state.leases = [...all(state.leases), { ...payload, grantedAt, expiresAt: grantedAt + payload.ttlMs, leaseId: localUuid('lease-') }];
-            } else throw new Error('Open a workspace to grant a lease.');
+            } else throw new Error(localText("Open a workspace to grant a lease.", "İzin vermek için çalışma alanı açın."));
             await loadLeases();
             renderLeaseTable();
-            notify('Session lease granted.');
-          }, 'Grant lease')], 'lock'),
-          panel('Active leases', [el('div', { id: 'lease-table' })], 'health'),
+            notify(localText("Session lease granted.", "Oturum izni verildi."));
+          }, t('vaults.grantLease'))], 'lock'),
+          panel(t('vaults.activeLeases'), [el('div', { id: 'lease-table' })], 'health'),
         ]),
       ]),
     );
@@ -2392,10 +2346,10 @@
         }
       },
     });
-    modal(editing ? 'Edit ' + vault.name + ' policy' : 'Create vault', form([
-      ...(!editing ? [field('Vault name', input('name', '', { required: true, maxlength: 72, autofocus: true }), true)] : []),
-      field('Access mode', modeControl),
-      field('Privacy tier', tierControl),
+    modal(editing ? localText('Edit ' + vault.name + ' policy', vault.name + ' kasa ilkesini düzenle') : t('vaults.newVault'), form([
+      ...(!editing ? [field(t('vaults.vaultName'), input('name', '', { required: true, maxlength: 72, autofocus: true }), true)] : []),
+      field(t('vaults.accessMode'), modeControl),
+      field(t('vaults.privacyTier'), tierControl),
     ], async (data) => {
       requireWrite();
       const selectedMode = data.get('mode') || 'on-demand';
@@ -2412,7 +2366,7 @@
         name !== 'sealed-journal' &&
         name !== 'personal-profile';
       if (!isValidName) {
-        throw new Error('Enter a valid text vault name.');
+        throw new Error(localText("Enter a valid text vault name.", "Geçerli bir metin kasası adı girin."));
       }
       if (mode === 'live') {
         await api('/vaults' + (editing ? '/' + pathPart(name) : ''), editing ? 'PATCH' : 'POST', editing ? payload : { name, ...payload });
@@ -2423,13 +2377,13 @@
         }
       } else if (editing) Object.assign(vault, payload);
       else {
-        if (all(state.vaults).some((item) => item.name === name)) throw new Error('A vault with this name already exists.');
+        if (all(state.vaults).some((item) => item.name === name)) throw new Error(localText("A vault with this name already exists.", "Bu adda bir kasa zaten var."));
         state.vaults = [...all(state.vaults), { name, ...payload }];
       }
       closeModal();
       renderVaults();
-      notify(editing ? 'Vault policy saved.' : 'Vault created.');
-    }, editing ? 'Save policy' : 'Create vault'));
+      notify(editing ? localText("Vault policy saved.", "Kasa ilkesi kaydedildi.") : localText("Vault created.", "Kasa oluşturuldu."));
+    }, editing ? localText("Save policy", "İlkeyi kaydet") : t('vaults.newVault')));
   }
 
   async function loadLeases() {
@@ -2458,33 +2412,34 @@
   function renderLeaseTable() {
     const target = $('lease-table');
     if (!target) return;
+    clearTimeout(leaseClock);
     leaseTimers = [];
     const leases = all(state.leases).filter((lease) => expires(lease) > Date.now());
     if (!leases.length) {
-      target.replaceChildren(empty('No active session leases.'));
+      target.replaceChildren(empty(t('vaults.noLeases')));
       return;
     }
-    target.replaceChildren(el('table', { className: 'lease-table', 'aria-label': 'Active session leases' }, [
-      el('thead', {}, el('tr', {}, ['Vault / session', 'Scope', 'Time left', 'Action'].map((label) => el('th', { scope: 'col', text: label })))),
+    target.replaceChildren(el('table', { className: 'lease-table', 'aria-label': t('vaults.activeLeases') }, [
+      el('thead', {}, el('tr', {}, [localText("Vault / session", "Kasa / oturum"), t('vaults.scope'), localText("Time left", "Kalan süre"), localText("Action", "İşlem")].map((label) => el('th', { scope: 'col', text: label })))),
       el('tbody', {}, leases.map((lease) => {
-        const gauge = meter([[1, 'meter-lease']], 'Lease time remaining');
+        const gauge = meter([[1, 'meter-lease']], localText("Lease time remaining", "İznin kalan süresi"));
         const time = el('time', { className: 'technical' });
         const row = el('tr', {}, [
           el('td', {}, [el('strong', { text: lease.vault }), el('p', { className: 'technical', text: lease.sessionId })]),
           el('td', { text: lease.scope }), el('td', {}, [time, gauge]),
-          el('td', {}, action('Revoke', async () => {
+          el('td', {}, action(t('vaults.revoke'), async () => {
             const id = lease.leaseId ?? lease.id;
             if (mode === 'live') await api('/leases/' + pathPart(id), 'DELETE');
             state.leases = all(state.leases).filter((item) => (item.leaseId ?? item.id) !== id);
             renderLeaseTable();
-            notify('Session lease revoked.');
+            notify(localText("Session lease revoked.", "Oturum izni kaldırıldı."));
           })),
         ]);
         leaseTimers.push({ lease, gauge, time });
         return row;
       })),
     ]));
-    tickLeases();
+    if (active === 'vaults') tickLeases();
   }
 
   function tickLeases() {
@@ -2503,9 +2458,10 @@
       const label = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
       time.textContent = label;
       time.dateTime = 'PT' + seconds + 'S';
-      gauge.setAttribute('aria-label', label + ' remaining');
+      gauge.setAttribute('aria-label', localText(label + ' remaining', 'Kalan süre ' + label));
       gauge.lastElementChild.setAttribute('width', clamp(remaining / Math.max(end - start, 1), 0, 1) * 400);
     }
+    leaseClock = setTimeout(tickLeases, 1000);
   }
 
   const encoder = new TextEncoder();
@@ -2560,13 +2516,13 @@
   }
 
   async function unlockStatic(phrase) {
-    if (!journalKeys) throw new Error('Initialize the sealed journal first.');
+    if (!journalKeys) throw new Error(localText("Initialize the sealed journal first.", "Önce mühürlü günlüğü başlatın."));
     const key = await phraseKey(phrase, journalKeys.salt, 'decrypt');
     let unpacked;
     try {
       unpacked = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: journalKeys.iv }, key, journalKeys.wrapped));
     } catch {
-      throw new Error('The passphrase did not unlock the journal.');
+      throw new Error(localText("The passphrase did not unlock the journal.", "Günlük bu parolayla açılamadı."));
     }
     try {
       const privateKey = await crypto.subtle.importKey('pkcs8', unpacked, journalKeyAlgorithm, false, ['decrypt']);
@@ -2606,10 +2562,10 @@
     const initialized = Boolean(state.sealedStatus?.initialized);
     const bootstrapPending = Boolean(state.sealedStatus?.bootstrapPending) && !initialized;
     const canCapture = mode === 'live' || (mode === 'static' && Boolean(journalKeys));
-    const capture = form([field('Private entry', area('text', '', { rows: 3, required: true, maxlength: 16000 }))], async (data, node) => {
+    const capture = form([field(t('sealed.privateEntry'), area('text', '', { rows: 3, required: true, maxlength: 16000 }))], async (data, node) => {
       requireWrite();
       const value = clean(data.get('text'));
-      if (!value) throw new Error('Enter a journal note.');
+      if (!value) throw new Error(localText("Enter a journal note.", "Günlük notu girin."));
       let receipt;
       if (mode === 'live') {
         receipt = (await api('/sealed/append', 'POST', { text: value })).receipt;
@@ -2623,9 +2579,9 @@
       }
       node.reset();
       const receiptNode = $('journal-receipt');
-      if (receiptNode) receiptNode.textContent = 'Receipt ' + receipt;
-    }, 'Seal entry', { className: 'stack' });
-    const reveal = form([field('Passphrase', input('passphrase', '', {
+      if (receiptNode) receiptNode.textContent = t('sealed.receipt', { receipt });
+    }, t('sealed.sealEntry'), { className: 'stack' });
+    const reveal = form([field(t('sealed.passphrase'), input('passphrase', '', {
       type: 'password', id: 'journal-passphrase', required: true, maxlength: 256, autocomplete: 'off',
     }))], async (data, node) => {
       const phrase = data.get('passphrase');
@@ -2637,26 +2593,26 @@
         sealedEntries = all(entries);
       } else {
         requireWrite();
-        if (phrase.length < 8) throw new Error('Use at least eight characters for the journal passphrase.');
+        if (phrase.length < 8) throw new Error(localText("Use at least eight characters for the journal passphrase.", "Günlük parolası için en az sekiz karakter kullanın."));
         if (mode === 'live') await api('/sealed/init', 'POST', { passphrase: phrase });
         else await initStaticJournal(phrase);
         state.sealedStatus = { initialized: true, bootstrapPending: false };
       }
       if (active === 'vaults') renderVaults();
-    }, initialized ? 'Unlock journal' : 'Initialize journal', { className: 'stack' });
-    return panel('Sealed Journal', [
+    }, initialized ? t('sealed.unlockJournal') : t('sealed.initJournal'), { className: 'stack' });
+    return panel(t('sealed.title'), [
       empty(sealedEntries
-        ? 'Decrypted entries are visible in this tab until you lock or leave the workbench.'
+        ? localText("Decrypted entries are visible in this tab until you lock or leave the workbench.", "Şifresi çözülen kayıtlar, kilitleyene veya çalışma alanından ayrılana kadar bu sekmede görünür.")
         : bootstrapPending
-          ? 'Bootstrap entries are sealed on disk. Set a journal passphrase below to finish setup and unlock them.'
-          : 'Entries can be captured while the journal is locked. The receipt identifies your submission.'),
+          ? localText("Bootstrap entries are sealed on disk. Set a journal passphrase below to finish setup and unlock them.", "İlk kayıtlar diskte mühürlü. Kurulumu tamamlamak ve kayıtları açmak için günlük parolası belirleyin.")
+          : localText("Entries can be captured while the journal is locked. The receipt identifies your submission.", "Günlük kilitliyken kayıt ekleyebilirsiniz. Makbuz, eklediğiniz kaydı tanımlar.")),
       ...(canCapture ? [capture, el('p', { className: 'technical', id: 'journal-receipt', role: 'status' })] : []),
-      ...(mode !== 'unavailable' ? [sealedEntries ? button('Lock journal', () => lockJournal(), { className: 'danger-button', icon: 'lock' }) : reveal] : []),
-      ...(state.demo && initialized && !sealedEntries ? [text('Demo passphrase: ' + demoPassphrase, 'technical')] : []),
+      ...(mode !== 'unavailable' ? [sealedEntries ? button(t('sealed.lockJournal'), () => lockJournal(), { className: 'danger-button', icon: 'lock' }) : reveal] : []),
+      ...(state.demo && initialized && !sealedEntries ? [text(localText('Demo passphrase: ', 'Demo parolası: ') + demoPassphrase, 'technical')] : []),
       el('div', { id: 'sealed-readout', className: 'stack lined', hidden: !sealedEntries }, sealedEntries ? (
         sealedEntries.length ? sealedEntries.map((entry) => el('article', { className: 'stack' }, [
-          mono(entry.receipt + (when(entry.capturedAt) ? ' / ' + when(entry.capturedAt) : '')), preview(entry.text, 'Decrypted journal entry'),
-        ])) : [empty('The journal is empty.')]) : []),
+          mono(entry.receipt + (when(entry.capturedAt) ? ' / ' + when(entry.capturedAt) : '')), preview(entry.text, localText("Decrypted journal entry", "Şifresi çözülmüş günlük kaydı")),
+        ])) : [empty(t('sealed.empty'))]) : []),
     ], 'lock');
   }
 
@@ -2673,7 +2629,7 @@
     } else {
       const staticMap = state.sessionTimelines || {};
       const found = staticMap[sessionRef] || all(state.sessions).find((item) => item.sessionId === sessionRef);
-      if (!found) throw new Error('Session timeline is unavailable in this workspace.');
+      if (!found) throw new Error(localText("Session timeline is unavailable in this workspace.", "Bu çalışma alanında oturum zaman çizelgesi yok."));
       timeline = found.turns ? found : { ...found, turns: [] };
     }
     if (active === 'sessions') renderSessions();
@@ -2719,16 +2675,16 @@
 
   function distillDialog(sessionData, turn) {
     const defaultText = clean(turn.textPreview || turn.summary || '');
-    modal('Distill Turn #' + turn.turnIndex + ' to slip', form([
+    modal(localText('Distill Turn #' + turn.turnIndex + ' to slip', 'Tur #' + turn.turnIndex + ' kaydını oluştur'), form([
       el('p', { className: 'technical span-all', text: sessionData.harness + ' / ' + sessionData.sessionId + ' / turn #' + turn.turnIndex }),
-      field('Title', input('title', clean(turn.summary).slice(0, 96), { maxlength: 96, required: true, autofocus: true }), true),
-      field('Text', area('text', defaultText.length >= 15 ? defaultText : defaultText + ' (distilled session insight)', { rows: 4, required: true, minlength: 3, maxlength: 8000 }), true),
-      field('Vault', select('vault', vaultNames(), 'engineering')),
-      field('Kind', select('kind', kinds, 'decision')),
-      field('Domain', input('domain', 'general', { maxlength: 64, required: true })),
-      field('Tags', input('tags', sessionData.harness, { placeholder: 'Comma-separated tags' })),
-      field('Fix (optional)', input('fix', '', { maxlength: 2000 }), true),
-      field('Rationale (optional)', input('rationale', '', { maxlength: 2000 }), true),
+      field(t('slips.fieldTitle'), input('title', clean(turn.summary).slice(0, 96), { maxlength: 96, required: true, autofocus: true }), true),
+      field(t('slips.fieldText'), area('text', defaultText.length >= 15 ? defaultText : defaultText + ' (distilled session insight)', { rows: 4, required: true, minlength: 3, maxlength: 8000 }), true),
+      field(t('slips.filterVault'), select('vault', vaultNames(), 'engineering')),
+      field(t('slips.filterKind'), select('kind', kinds, 'decision')),
+      field(t('slips.filterDomain'), input('domain', 'general', { maxlength: 64, required: true })),
+      field(t('slips.fieldTags'), input('tags', sessionData.harness, { placeholder: localText("Comma-separated tags", "Virgülle ayrılmış etiketler") })),
+      field(localText("Fix (optional)", "Çözüm (isteğe bağlı)"), input('fix', '', { maxlength: 2000 }), true),
+      field(localText("Rationale (optional)", "Gerekçe (isteğe bağlı)"), input('rationale', '', { maxlength: 2000 }), true),
     ], async (data) => {
       requireWrite();
       const payload = {
@@ -2768,18 +2724,18 @@
       }
       await refreshMemory();
       closeModal();
-      notify('Distilled turn #' + turn.turnIndex + ' to slip.');
+      notify(localText('Distilled turn #' + turn.turnIndex + ' to slip.', 'Tur #' + turn.turnIndex + ' kayda dönüştürüldü.'));
       if (created) await showSlip({ ...created, vault: payload.vault });
-    }, 'Save distilled slip'));
+    }, localText("Save distilled slip", "Kaydı kaydet")));
   }
 
   function forkDialog(sessionData, turnIndex) {
     const resultHost = el('div', { className: 'stack span-all', hidden: true });
     const f = form([
-      el('p', { className: 'technical span-all', text: sessionData.harness + ' / ' + sessionData.sessionId + ' / Fork at Turn #' + turnIndex }),
-      field('Branch goal', input('branchGoal', 'Explore alternative design without context bloat', { maxlength: 240, required: true, autofocus: true }), true),
-      field('Vault context', select('vault', vaultNames(), 'engineering')),
-      field('Context budget (tokens)', input('budget', '1000', { type: 'number', min: 200, max: 4000, required: true })),
+      el('p', { className: 'technical span-all', text: sessionData.harness + ' / ' + sessionData.sessionId + ' / ' + t('sessions.forkFromTurn', { n: turnIndex }) }),
+      field(t('sessions.branchGoal'), input('branchGoal', localText("Explore alternative design without context bloat", "Bağlamı büyütmeden başka bir tasarımı incele"), { maxlength: 240, required: true, autofocus: true }), true),
+      field(localText("Vault context", "Kasa bağlamı"), select('vault', vaultNames(), 'engineering')),
+      field(localText("Context budget (tokens)", "Bağlam bütçesi (token)"), input('budget', '1000', { type: 'number', min: 200, max: 4000, required: true })),
     ], async (data) => {
       const upToTurn = Number(turnIndex);
       const branchGoal = clean(data.get('branchGoal'));
@@ -2790,16 +2746,16 @@
         : buildStaticForkCapsule(sessionData, upToTurn, branchGoal, vault, budget);
       resultHost.hidden = false;
       resultHost.replaceChildren(
-        el('h3', { text: 'Compiled Fork Capsule' }),
-        preview(capsule.markdown, 'Fork capsule Markdown'),
+        el('h3', { text: t('sessions.compiledTitle') }),
+        preview(capsule.markdown, localText("Fork capsule Markdown", "Dallanma kapsülünün Markdown içeriği")),
         el('div', { className: 'actions' }, [
-          action('Copy capsule', () => copy(capsule.markdown), { className: 'primary', icon: 'copy' }),
-          action('Copy starter prompt', () => copy(capsule.starterPrompt), { icon: 'copy' }),
-          button('Download .md', () => download('fork-' + sessionData.sessionId + '-turn-' + upToTurn + '.md', capsule.markdown, 'text/markdown'), { icon: 'download' }),
+          action(t('sessions.copyCapsule'), () => copy(capsule.markdown), { className: 'primary', icon: 'copy' }),
+          action(t('sessions.copyStarter'), () => copy(capsule.starterPrompt), { icon: 'copy' }),
+          button(t('sessions.downloadMd'), () => download('fork-' + sessionData.sessionId + '-turn-' + upToTurn + '.md', capsule.markdown, 'text/markdown'), { icon: 'download' }),
         ]),
       );
-    }, 'Compile fork capsule');
-    modal('Fork from Turn #' + turnIndex, el('div', { className: 'stack' }, [f, resultHost]));
+    }, t('sessions.compileCapsule'));
+    modal(t('sessions.forkFromTurn', { n: turnIndex }), el('div', { className: 'stack' }, [f, resultHost]));
   }
 
   function renderSessions() {
@@ -2809,10 +2765,10 @@
       timeline = state.sessionTimelines?.[firstId] || null;
     }
     $('sessions').replaceChildren(
-      heading('sessions', 'PROVENANCE & BRANCHING', 'Sessions & Fork', 'Inspect multi-harness transcripts, distill turns into slips, or compile clean Turn #N fork capsules.'),
+      heading('sessions', t('sessions.eyebrow'), t('sessions.title'), t('sessions.subtitle')),
       el('div', { className: 'bench-toolbar' }, [
-        el('div', { className: 'filter-strip', 'aria-label': 'Harness filter' },
-          [['', 'All harnesses'], ...harnesses.map((h) => [h, h])].map(([val, label]) => el('button', {
+        el('div', { className: 'filter-strip', 'aria-label': localText("Harness filter", "Araç filtresi") },
+          [['', t('sessions.allHarnesses')], ...harnesses.map((h) => [h, h])].map(([val, label]) => el('button', {
             type: 'button',
             className: 'chip',
             'aria-pressed': String(sessionFilter === val),
@@ -2823,7 +2779,7 @@
           }, [label]))),
       ]),
       el('div', { className: 'split timeline-split' }, [
-        panel('Discovered sessions', list.length ? [
+        panel(t('sessions.discovered'), list.length ? [
           el('div', { className: 'index-list' }, list.map((session) => el('button', {
             type: 'button',
             className: 'index-row',
@@ -2834,15 +2790,15 @@
             el('strong', { text: session.title || session.sessionId }),
             mono(session.sessionId),
           ]))),
-        ] : [empty('No local harness transcripts matched this filter.')], 'fork'),
-        panel('Conversation stream & fork studio', timeline ? [
+        ] : [empty(t('sessions.noSessions'))], 'fork'),
+        panel(t('sessions.streamTitle'), timeline ? [
           el('header', {}, [
             mono(timeline.harness + ' / ' + timeline.sessionId),
             el('h3', { text: timeline.title || timeline.sessionId }),
           ]),
           all(timeline.turns).length ? el('div', { className: 'stack lined turn-stream' }, all(timeline.turns).map((turn) => el('article', { className: 'stack turn' }, [
             el('div', { className: 'row' }, [
-              badge('Turn #' + turn.turnIndex, 'accent'),
+              badge(localText('Turn #', 'Tur #') + turn.turnIndex, 'accent'),
               badge(turn.role || 'turn'),
               turn.timestamp && mono(when(turn.timestamp)),
             ]),
@@ -2850,28 +2806,274 @@
             (turn.textPreview || turn.text) && preview(turn.textPreview || turn.text, 'Turn #' + turn.turnIndex + ' preview'),
             ...(all(turn.filesTouched).length ? [el('div', { className: 'badges' }, all(turn.filesTouched).map((f) => badge(f)))] : []),
             ...(all(turn.linkedSlips).length ? [el('div', { className: 'actions' }, all(turn.linkedSlips).map((linked) =>
-              button('Linked ' + (linked.vault || 'engineering') + '#' + linked.id, () => showSlip({ vault: linked.vault || 'engineering', id: linked.id }))))] : []),
+              button(localText('Linked ', 'Bağlı kayıt ') + (linked.vault || 'engineering') + '#' + linked.id, () => showSlip({ vault: linked.vault || 'engineering', id: linked.id }))))] : []),
             el('div', { className: 'actions' }, [
-              button('Distill to Slip', () => distillDialog(timeline, turn), { className: 'primary' }),
-              button('Fork From Turn #' + turn.turnIndex, () => forkDialog(timeline, turn.turnIndex), { icon: 'fork' }),
+              button(t('sessions.distill'), () => distillDialog(timeline, turn), { className: 'primary' }),
+              button(t('sessions.forkFromTurn', { n: turn.turnIndex }), () => forkDialog(timeline, turn.turnIndex), { icon: 'fork' }),
             ]),
-          ]))) : empty('No turns parsed in this transcript.'),
-        ] : [empty(list.length ? 'Select a session on the left to inspect turns or compile a Fork Capsule.' : 'No sessions loaded.')], 'fork'),
+          ]))) : empty(localText("No turns parsed in this transcript.", "Bu dökümde tur bulunamadı.")),
+        ] : [empty(list.length ? t('sessions.selectPrompt') : localText("No sessions loaded.", "Yüklenmiş oturum yok."))], 'fork'),
       ]),
     );
+  }
+
+  const installPrompt = 'Install https://github.com/phosphorhouse/slipdex globally with npm install -g git+https://github.com/phosphorhouse/slipdex.git and run slipdex init';
+  const openVaults = () => all(state.vaults).filter(v => !['personal-profile', 'sealed-journal'].includes(v.name) &&
+    v.mode === 'read-write' && v.encryptionTier === 'open' && !v.locked).map(v => v.name);
+
+  function simulateCleanup(options) {
+    const { scope, vault, dryRun } = options;
+    const eligible = new Set(scope === 'vault' ? [vault].filter(v => openVaults().includes(v)) : openVaults());
+    const cutoff = Date.now() - 90 * 86400000;
+    const targets = staticSlips().filter(s => eligible.has(vaultOf(s)) && scope !== 'cache' &&
+      (scope === 'all' || (statusOf(s) === 'active' && (scope !== 'stale' || (!s.pinned &&
+        Math.max(s.updatedAt || s.createdAt || 0, s.lastAccessedAt || 0) < cutoff)))));
+    const keys = new Set(targets.map(keyOf));
+    if (!dryRun) {
+      if (scope === 'all') {
+        for (const name of eligible) state.slipsByVault[name] = [];
+        for (const key of keys) delete state.detailsByKey[key];
+        state.proposals = all(state.proposals).filter(p => !eligible.has(vaultOf(p)));
+        state.leases = [];
+      } else {
+        for (const slip of targets) staticChange(slip, 'archive', { ifRev: revOf(slip) });
+      }
+      state.graph.nodes = state.graph.nodes.filter(n => !keys.has(keyOf(n)));
+      state.graph.edges = state.graph.edges.filter(e => !keys.has((e.fromVault || e.vault || 'engineering') + ':' + e.fromId) &&
+        !keys.has((e.toVault || e.vault || 'engineering') + ':' + e.toId));
+      const stale = state.hygiene?.stale;
+      if (stale && keys.size) {
+        stale.codeGateCandidates = all(stale.codeGateCandidates).filter(s => !keys.has(keyOf(s)));
+        stale.contradictionCandidates = all(stale.contradictionCandidates).filter(pair =>
+          ![pair.a || pair.left || pair.first, pair.b || pair.right || pair.second].some(s => s && keys.has(keyOf(s))));
+      }
+      if (scope === 'all') {
+        for (const session of Object.values(state.sessionTimelines || {})) {
+          for (const turn of all(session?.turns)) turn.linkedSlips = all(turn.linkedSlips).filter(s => !eligible.has(vaultOf(s)));
+        }
+        sourceReport = doctorReport = bridgeReport = null;
+      }
+      const audit = state.hygiene?.audit;
+      if (audit && keys.size) {
+        audit.findings = auditFindings(audit).filter(f => {
+          const ref = parseFindingSource(f.source);
+          return !ref || !keys.has(keyOf(ref));
+        });
+        delete audit.score;
+        delete audit.summary;
+        audit.errors = audit.findings.filter(f => f.severity === 'error').length;
+        audit.warnings = audit.findings.filter(f => f.severity === 'warning').length;
+      }
+    }
+    return { mode: 'static-demo', scope, dryRun: Boolean(dryRun), affectedSlips: targets.length,
+      ...(scope === 'all' ? { backup: options.createBackup ? 'simulated' : 'disabled' } : {}) };
+  }
+
+  async function runCleanup(options) {
+    requireWrite();
+    cleanReport = mode === 'live' ? await api('/maintenance/clean', 'POST', options) : simulateCleanup(options);
+    if (!options.dryRun) {
+      selectedSlip = slipDetails = pack = null;
+      slipTagList = null;
+      slipDetailVersion++;
+      if (mode === 'live') {
+        await hydrate();
+        state.graph = normalizeGraph(state.graph);
+        await loadIndex();
+      } else slipItems = listStaticSlips();
+      renderPack();
+      rebuildGraph();
+    }
+    renderSettings();
+    notify(options.dryRun ? localText('Cleanup preview ready.', 'Temizlik önizlemesi hazır.') : localText('Cleanup complete.', 'Temizlik tamamlandı.'));
+  }
+
+  function renderSettings() {
+    const languages = [['en', 'English'], ['tr', 'Türkçe']];
+    const choose = (label, key, options, value, change) => field(t(label), select(key, options, value, {
+      onchange: e => change(e.target.value),
+    }));
+    const toggle = (key, label, value, change) => check(key, t(label), value, { switch: true, change: e => change(e.target.checked) });
+    const vaults = openVaults();
+    const vault = select('cleanVault', vaults, vaults[0], { disabled: !vaults.length });
+    const scope = select('cleanScope', [['cache', localText('Cache', 'Önbellek')], ['stale', localText('Stale entries', 'Eski kayıtlar')]], 'cache');
+    const writable = mode === 'live' || mode === 'static';
+    const confirmation = input('confirmReset', '', { autocomplete: 'off', spellcheck: 'false' });
+    const backup = check('createBackup', t('clean.backupBeforeReset'), true);
+    const reset = action(t('clean.fullResetAction'), async () => {
+      if (confirmation.value !== 'RESET') return;
+      await runCleanup({ scope: 'all', createBackup: backup.querySelector('input').checked, confirmReset: true });
+    }, { className: 'danger-button', disabled: true });
+    confirmation.addEventListener('input', () => { reset.disabled = !writable || confirmation.value !== 'RESET'; });
+    const danger = panel(t('clean.fullResetTitle'), [
+      text(localText('Clears all open vaults. Your identity card and sealed journal are preserved.', 'Tüm açık kasaları temizler. Kimlik kartınız ve mühürlü günlüğünüz korunur.')),
+      backup, field(t('clean.typeResetConfirm'), confirmation), reset,
+    ], 'lock');
+    danger.classList.add('danger-zone');
+    $('settings').replaceChildren(heading('settings', t('settings.eyebrow'), t('settings.title'), t('settings.subtitle')),
+      el('div', { className: 'split settings-layout' }, [
+        el('div', { className: 'stack' }, [
+          panel(t('settings.languageAppearance'), [
+            choose('settings.interfaceLanguage', 'uiLanguage', languages, uiLang, setLanguage),
+            choose('settings.theme', 'theme', [['light', t('settings.themeLight')], ['dark', t('settings.themeDark')]], document.documentElement.dataset.theme, toggleTheme),
+            toggle('compactSidebar', 'settings.compactSidebar', preferences.compactSidebar, setCompact),
+            toggle('reducedMotion', 'settings.reducedMotion', motionReduced(), value => {
+              rememberPrefs({ reducedMotion: value }); applyAppearance();
+            }),
+          ], 'settings'),
+          panel(t('settings.agentMemory'), [
+            choose('settings.memoryStorageLanguage', 'memoryLanguage', [...languages, ['native', localText('Native language', 'Özgün dil')]], preferences.memoryLanguage, value => rememberPrefs({ memoryLanguage: value }, true)),
+            toggle('packAutoSync', 'settings.autoSyncPacks', preferences.packAutoSync !== false, value => rememberPrefs({ packAutoSync: value }, true)),
+          ], 'slips'),
+          panel(t('settings.shareFriend'), [preview(installPrompt, t('settings.shareFriend')), action(t('settings.copyInstallPrompt'), () => copy(installPrompt), { icon: 'copy' })], 'fork'),
+        ]),
+        el('div', { className: 'stack' }, [
+          panel(t('clean.cacheTitle'), [text(localText('Preview expired cache entries or archive unpinned slips unused for 90 days.', 'Süresi dolan önbelleği önizleyin veya 90 gündür kullanılmayan sabitlenmemiş kayıtları arşivleyin.')),
+            field(t('vaults.scope'), scope), el('div', { className: 'actions' }, [
+              action(t('clean.previewClean'), () => runCleanup({ scope: scope.value, dryRun: true }), { disabled: !writable }),
+              action(t('clean.runClean'), () => runCleanup({ scope: scope.value, dryRun: false }), { disabled: !writable }),
+            ])], 'health'),
+          panel(t('clean.singleVaultTitle'), [field(t('slips.filterVault'), vault),
+            button(t('clean.runClean'), () => {
+              const name = vault.value;
+              modal(t('clean.singleVaultTitle'), el('div', { className: 'stack' }, [
+                text(localText('Archive all active slips in ', 'Tüm etkin kayıtların arşivleneceği kasa: ') + name + '?'),
+                el('div', { className: 'actions' }, [button(t('slips.cancel'), closeModal), action(t('clean.runClean'), async () => {
+                  await runCleanup({ scope: 'vault', vault: name }); closeModal();
+                }, { className: 'danger-button' })]),
+              ]));
+            }, { disabled: !writable || !vaults.length })], 'lock'),
+          danger,
+          cleanReport && panel(localText('Cleanup report', 'Temizlik raporu'), [
+            text(localText(cleanReport.dryRun ? 'Affected slips in preview' : 'Slips affected', 'Etkilenen kayıt sayısı') +
+              ': ' + fmt.format(cleanReport.affectedSlips ?? cleanReport.archivedCount ?? 0)),
+            cleanReport.backupDir && mono(cleanReport.backupDir),
+            el('details', {}, [el('summary', { text: localText('Report details', 'Rapor ayrıntıları') }),
+              preview(JSON.stringify(cleanReport, null, 2), t('clean.cacheTitle'))]),
+          ]),
+        ]),
+      ]));
+  }
+
+  let discoveryPending = false;
+  let discoveryError = '';
+  async function discoverSources(force = false) {
+    if (mode !== 'live' || discoveryPending || (!force && (state.discoveredSources || discoveryError))) return;
+    discoveryPending = true;
+    discoveryError = '';
+    try { state.discoveredSources = (await api('/interop/discover')).sources; }
+    catch (error) { discoveryError = error.message; }
+    finally { discoveryPending = false; if (active === 'hygiene') renderHygiene(); }
+  }
+
+  async function migrateSource(source, dryRun) {
+    requireWrite();
+    const harvest = source.format === 'harvest';
+    const payload = harvest ? { since: '30d', dryRun } : { sourcePath: source.path, format: source.format, vault: source.recommendedVault || 'engineering', dryRun };
+    if (mode === 'live') sourceReport = await api(harvest ? '/harvest' : '/interop/import', 'POST', payload);
+    else {
+      const vault = source.recommendedVault || 'engineering';
+      const existing = staticSlips().some(s => s.origin?.externalRef === source.id);
+      if (!dryRun && !existing) newStaticSlip({ vault, kind: 'fact', domain: 'interop', actor: 'human',
+        title: source.label, text: 'Demo import from ' + source.path, tags: [source.format] },
+        { sourceActor: 'import', sourceHarness: source.tool, externalRef: source.id });
+      sourceReport = { mode: 'static-demo', source: source.label, dryRun, eligible: existing ? 0 : 1, imported: !dryRun && !existing ? 1 : 0 };
+    }
+    if (!dryRun) await refreshMemory();
+    renderHygiene();
+    notify(dryRun ? localText('Import preview ready.', 'Aktarım önizlemesi hazır.') : localText('Import complete.', 'Aktarım tamamlandı.'));
+  }
+
+  function migrationPanel() {
+    const items = all(state.discoveredSources);
+    return panel(t('hygiene.migrateTitle'), [
+      mode === 'live' && action(t('hygiene.scanLocalTools'), () => discoverSources(true)),
+      discoveryError && text(discoveryError, 'form-error'),
+      sourceReport && preview(JSON.stringify(sourceReport, null, 2), t('hygiene.migrateTitle')),
+      ...(items.length ? items.map(source => el('article', { className: 'source-card' }, [
+        el('strong', { text: source.label }), mono(source.path), source.detail && text(source.detail, 'technical'),
+        source.format === 'legacy-db' ? mono('slipdex migrate-v1 --source <path>') : el('div', { className: 'actions' }, [
+          action(t('hygiene.preview'), () => migrateSource(source, true)),
+          action(source.format === 'harvest' ? t('hygiene.harvest30d') : localText('1-Click Import', 'Tek tıkla içe aktar'), () => migrateSource(source, false)),
+        ]),
+      ])) : [empty(mode === 'live' && !state.discoveredSources && !discoveryError ? t('masthead.openingWorkspace') : t('hygiene.noExternalFiles'))]),
+    ], 'fork');
+  }
+
+  function auditFindings(audit) {
+    if (Array.isArray(audit.findings)) return audit.findings;
+    return [...all(audit.errors), ...all(audit.warnings)].map(f => typeof f === 'string' ? { message: f } : f);
+  }
+
+  function fixPayload(finding) {
+    const ref = parseFindingSource(finding.source);
+    if (finding.ruleId === 'BRAIN-008' && finding.source?.endsWith(':current_fts')) return { action: 'rebuild-fts', vault: finding.source.slice(0, -':current_fts'.length) };
+    if (!ref) return null;
+    const base = { vault: ref.vault, slipId: ref.id };
+    if (finding.ruleId === 'BRAIN-006') return { ...base, action: 'prune-broken-files' };
+    if (finding.ruleId === 'BRAIN-002') return { ...base, action: 'archive-low-signal' };
+    if (finding.ruleId === 'BRAIN-005') {
+      const related = parseFindingSource(/with ([^ ]+#\d+)/.exec(finding.message)?.[1]);
+      if (related?.vault === ref.vault) return { ...base, action: 'supersede-duplicate', duplicateId: related.id };
+    }
+    return null;
+  }
+
+  async function fixIssues(finding) {
+    requireWrite();
+    const payload = finding ? fixPayload(finding) : { action: 'fix-all-safe' };
+    if (!payload) return;
+    if (mode === 'live') doctorReport = await api('/hygiene/fix', 'POST', payload);
+    else {
+      const audit = state.hygiene.audit;
+      const previous = auditFindings(audit);
+      const fixed = previous.filter(f => finding ? f === finding : ['BRAIN-008','BRAIN-006','BRAIN-002'].includes(f.ruleId));
+      for (const item of fixed) {
+        const fix = fixPayload(item);
+        if (!fix?.slipId) continue;
+        const ref = { id: fix.duplicateId || fix.slipId, vault: fix.vault };
+        const slip = staticDetail(ref).slip;
+        if (fix.action === 'supersede-duplicate') {
+          staticChange(slip, 'edit', { state: 'superseded', supersededBy: fix.slipId, ifRev: revOf(slip) });
+          if (!graphData().edges.some(e => e.vault === ref.vault && Number(e.fromId) === fix.slipId &&
+              Number(e.toId) === ref.id && e.edgeKind === 'supersedes')) {
+            await saveEdge({ vault: ref.vault, fromId: fix.slipId, toId: ref.id, edgeKind: 'supersedes' });
+          }
+        } else if (fix.action === 'archive-low-signal') {
+          staticChange(slip, 'archive', { ifRev: revOf(slip) });
+          state.graph.nodes = state.graph.nodes.filter(n => keyOf(n) !== keyOf(slip));
+        } else if (fix.action === 'prune-broken-files') {
+          staticChange(slip, 'edit', { files: all(slip.files).filter(path => path !== item.snippet), ifRev: revOf(slip) });
+        }
+      }
+      audit.findings = previous.filter(f => !fixed.includes(f));
+      audit.errors = audit.findings.filter(f => f.severity === 'error').length;
+      audit.warnings = audit.findings.filter(f => f.severity === 'warning').length;
+      delete audit.score;
+      delete audit.summary;
+      doctorReport = { mode: 'static-demo', action: payload.action, fixedCount: fixed.length };
+    }
+    await refreshMemory();
+    renderHygiene();
+  }
+
+  function findingPrompt(items) {
+    if (!items.length) return localText('No findings require review.', 'İncelenecek bulgu yok.');
+    return [localText('Inspect the current slip and its revision before proposing a correction for each finding.', 'Her bulgu için düzeltme önermeden önce güncel kaydı ve sürümünü inceleyin.'),
+      ...items.map(f => [f.ruleId, f.source, f.message, f.fix || f.suggestion].filter(Boolean).join(' / '))].join('\n');
   }
 
   function auditScoreOf(audit) {
     if (!audit) return 100;
     if (typeof audit.score === 'number') return clamp(Math.round(audit.score), 0, 100);
-    const errs = all(audit.errors || audit.findings?.filter((f) => f.severity === 'error')).length;
-    const warns = all(audit.warnings || audit.findings?.filter((f) => f.severity === 'warning')).length;
+    const errs = auditFindings(audit).filter(f => f.severity === 'error').length;
+    const warns = auditFindings(audit).filter(f => f.severity === 'warning').length;
     return clamp(100 - errs * 20 - warns * 5, 0, 100);
   }
 
   function parseFindingSource(source) {
     const raw = String(source || '').trim();
-    const match = raw.match(/^([a-z0-9:_-]+)#(\d+)$/i);
+    const match = raw.match(/^([a-z0-9._:-]+)#(\d+)$/i);
     if (!match) return null;
     return { vault: match[1], id: Number(match[2]) };
   }
@@ -2884,46 +3086,47 @@
     const score = auditScoreOf(audit);
     const scoreTone = score >= 85 ? 'score-good' : score >= 60 ? 'score-warn' : 'score-bad';
     const meterTone = score >= 85 ? 'meter-decisions' : score >= 60 ? 'meter-lease' : 'meter-gotchas';
-    const findings = [
-      ...all(audit.findings),
-      ...all(audit.errors).map((item) => (typeof item === 'string' ? { ruleId: 'BRAIN-ERR', severity: 'error', message: item } : { severity: 'error', ...item })),
-      ...all(audit.warnings).map((item) => (typeof item === 'string' ? { ruleId: 'BRAIN-WARN', severity: 'warning', message: item } : { severity: 'warning', ...item })),
-    ];
+    const findings = auditFindings(audit);
     const contradictions = all(stale.contradictionCandidates);
     const codeGates = all(stale.codeGateCandidates);
-    const visibleFindings = findings.slice(0, 12);
-    const hiddenFindingCount = Math.max(0, findings.length - visibleFindings.length);
 
     $('hygiene').replaceChildren(
-      heading('hygiene', 'INTEGRITY & INTEROP', 'Hygiene & Bridge', 'Audit BRAIN-001..008 invariants, resolve contradictions, and sync across 8 agent ecosystems.',
-        mode === 'live' ? action('Re-run audit', async () => {
+      heading('hygiene', t('hygiene.eyebrow'), t('hygiene.title'), t('hygiene.subtitle'),
+        mode === 'live' ? action(t('hygiene.rerunAudit'), async () => {
           state.hygiene = await api('/hygiene');
           renderHygiene();
-          notify('Hygiene audit refreshed.');
+          notify(t('hygiene.refreshed'));
         }) : null),
       el('div', { className: 'split' }, [
         el('div', { className: 'stack' }, [
-          panel('BRAIN-001..008 health & doctor', [
+          panel(t('hygiene.healthDoctor'), [
+            el('div', { className: 'actions' }, [
+              action(t('hygiene.autoFixSafe'), () => fixIssues(), { disabled: !state.hygiene }),
+              action(t('hygiene.copyBatchPrompt'), async () => copy(mode === 'live' ? (await api('/hygiene/prompt')).prompt : findingPrompt(findings))),
+            ]),
+            doctorReport && preview(JSON.stringify(doctorReport, null, 2), t('hygiene.healthDoctor')),
             el('div', { className: 'score-line' }, [
               el('strong', { className: scoreTone, text: score + '/100' }),
-              mono((doctor.sqliteVersion ? 'SQLite ' + doctor.sqliteVersion + ' · ' : '') + (doctor.ok === false ? 'Advisory active' : 'Catalog & FTS5 rank=1 verified')),
+              mono((doctor.sqliteVersion ? 'SQLite ' + doctor.sqliteVersion + ' · ' : '') + (doctor.ok === false ? t('hygiene.advisoryActive') : t('hygiene.ftsVerified'))),
             ]),
-            audit.summary ? text(audit.summary, 'technical') : null,
-            meter([[score / 100, meterTone]], 'Hygiene score ' + score + ' of 100'),
-            findings.length ? el('ul', { className: 'report-list stack' }, visibleFindings.map((item) => {
+            audit.summary ? text(localText(audit.summary, (audit.errors || 0) + ' hata, ' + (audit.warnings || 0) + ' uyarı'), 'technical') : null,
+            meter([[score / 100, meterTone]], localText('Hygiene score ', 'Sağlık puanı ') + score + '/100'),
+            findings.length ? el('ul', { className: 'report-list stack' }, findings.map((item) => {
               const code = item.ruleId || item.rule || item.code || item.severity || 'finding';
               const ref = parseFindingSource(item.source);
               const detailText = [item.message || item.detail || '', item.snippet ? '"' + item.snippet + '"' : ''].filter(Boolean).join(': ');
+              const fixBtn = fixPayload(item) ? action(t('hygiene.fix'), () => fixIssues(item)) :
+                ['BRAIN-003','BRAIN-004','BRAIN-007'].includes(code) ? action(t('hygiene.copyAgentPrompt'), () => copy(findingPrompt([item]))) : null;
+              const openBtn = ref ? button(t('hygiene.openId', { id: ref.id }), () => showSlip(ref).catch((error) => notify(error.message))) : null;
               return el('li', { className: 'report-row' }, [
                 badge(code, item.severity === 'error' ? 'accent' : ''),
                 item.source ? mono(item.source) : null,
                 el('span', { className: 'report-text', text: detailText || JSON.stringify(item) }),
-                ref ? button('Open #' + ref.id, () => showSlip(ref).catch((error) => notify(error.message))) : null,
+                (fixBtn || openBtn) ? el('span', { className: 'button-row' }, [fixBtn, openBtn]) : null,
               ]);
-            })) : text('Zero BRAIN-001..008 errors or hygiene warnings detected.'),
-            hiddenFindingCount > 0 ? text('+' + hiddenFindingCount + ' more warning(s) via `slipdex audit`.', 'technical') : null,
+            })) : text(t('hygiene.zeroIssues')),
           ], 'health'),
-          panel('Contradiction resolver', contradictions.length ? contradictions.map((pair) => {
+          panel(t('hygiene.contradictions'), contradictions.length ? contradictions.map((pair) => {
             const left = pair.a || pair.left || pair.first || {};
             const right = pair.b || pair.right || pair.second || {};
             return el('article', { className: 'stack' }, [
@@ -2933,32 +3136,33 @@
                   badge((left.vault || 'engineering') + '#' + left.id, 'accent'),
                   el('strong', { text: titleOf(left) }),
                   text(left.text || ''),
-                  left.id && button('Inspect #' + left.id, () => showSlip({ vault: left.vault || 'engineering', id: left.id })),
+                  left.id && button(localText('Inspect #', '#') + left.id, () => showSlip({ vault: left.vault || 'engineering', id: left.id })),
                 ]),
                 el('div', { className: 'stack' }, [
                   badge((right.vault || 'engineering') + '#' + right.id, 'accent'),
                   el('strong', { text: titleOf(right) }),
                   text(right.text || ''),
-                  right.id && button('Inspect #' + right.id, () => showSlip({ vault: right.vault || 'engineering', id: right.id })),
+                  right.id && button(localText('Inspect #', '#') + right.id, () => showSlip({ vault: right.vault || 'engineering', id: right.id })),
                 ]),
               ]),
             ]);
-          }) : [empty('No unresolved contradiction pairs detected across active slips.')], 'health'),
-          panel('Code-Gate candidates (repeat >= 2)', codeGates.length ? codeGates.map((item) => el('div', { className: 'row' }, [
+          }) : [empty(t('hygiene.noContradictions'))], 'health'),
+          panel(t('hygiene.codeGates'), codeGates.length ? codeGates.map((item) => el('div', { className: 'row' }, [
             badge('repeat ' + (item.repeatCount ?? item.repeat_count ?? 2) + 'x', 'accent'),
             el('strong', { text: titleOf(item) }),
-            item.id && button('Open slip', () => showSlip({ vault: item.vault || 'engineering', id: item.id })),
-          ])) : [empty('No recurring gotchas awaiting Code-Gate promotion.')], 'slips'),
+            item.id && button(t('graph.openSlip'), () => showSlip({ vault: item.vault || 'engineering', id: item.id })),
+          ])) : [empty(t('hygiene.noCodeGates'))], 'slips'),
         ]),
         el('div', { className: 'stack' }, [
-          panel('8-Ecosystem Import / Export Bridge', [
+          migrationPanel(),
+          panel(t('hygiene.bridgeTitle'), [
             form([
-              field('Direction', select('direction', [['export', 'Export from Slipdex'], ['import', 'Import into Slipdex']], 'export')),
-              field('Adapter format', select('format', adapters, 'obsidian')),
-              field('Vault', select('vault', vaultNames(), 'engineering')),
-              field('Local filesystem path', input('targetPath', './slipdex-obsidian-export', { required: true, maxlength: 260 }), true),
-              check('dryRun', 'Dry-run preview (validate without writing)', true),
-              check('includeSharedProfile', 'Include consented Shared Profile on export', false),
+              field(t('hygiene.direction'), select('direction', [['export', t('hygiene.exportFrom')], ['import', t('hygiene.importInto')]], 'export')),
+              field(t('hygiene.adapterFormat'), select('format', adapters, 'obsidian')),
+              field(t('slips.filterVault'), select('vault', vaultNames(), 'engineering')),
+              field(t('hygiene.localPath'), input('targetPath', './slipdex-obsidian-export', { required: true, maxlength: 260 }), true),
+              check('dryRun', t('hygiene.dryRun'), true),
+              check('includeSharedProfile', t('hygiene.includeProfile'), false),
             ], async (data) => {
               const direction = data.get('direction');
               const format = data.get('format');
@@ -2983,9 +3187,9 @@
                 };
               }
               renderHygiene();
-              notify((dryRun ? 'Dry-run ' : '') + direction + ' completed (' + format + ').');
-            }, 'Run bridge operation'),
-            ...(bridgeReport ? [preview(JSON.stringify(bridgeReport, null, 2), 'Bridge execution report')] : []),
+              notify(localText((dryRun ? 'Dry-run ' : '') + direction + ' completed', (dryRun ? 'Önizleme' : 'Aktarım') + ' tamamlandı') + ' (' + format + ').');
+            }, t('hygiene.runBridge')),
+            ...(bridgeReport ? [preview(JSON.stringify(bridgeReport, null, 2), localText("Bridge execution report", "Aktarım raporu"))] : []),
           ], 'atlas'),
         ]),
       ]),
@@ -2995,21 +3199,21 @@
   function openCommandPalette() {
     const queryInput = input('palette', '', {
       type: 'search',
-      placeholder: 'Jump to workbench, slip title, session, or action…',
+      placeholder: t('masthead.palettePlaceholder'),
       autofocus: true,
-      'aria-label': 'Command palette search',
+      'aria-label': localText("Command palette search", "Komut paletinde ara"),
     });
-    const resultsBox = el('div', { className: 'stack', role: 'group', 'aria-label': 'Matching commands and slips' });
+    const resultsBox = el('div', { className: 'stack', role: 'group', 'aria-label': localText("Matching commands and slips", "Eşleşen komutlar ve kayıtlar") });
 
     const baseCommands = [
-      ...workbenches.map(([id, label]) => ({
-        title: 'Go to ' + label,
-        meta: 'Workbench',
+      ...workbenches.map(([id]) => ({
+        title: t('masthead.goTo', { label: t('nav.' + id) }),
+        meta: localText("Workbench", "Çalışma alanı"),
         run: () => { closeModal(); navigate(id, true); },
       })),
-      { title: 'Create new slip', meta: 'Action', run: () => slipDialog() },
-      { title: 'Switch light / dark theme', meta: 'Appearance', run: () => { closeModal(); toggleTheme(); } },
-      { title: 'Export Obsidian .canvas lineage map', meta: 'Export', run: () => { closeModal(); canvasExport(); } },
+      { title: localText("Create new slip", "Yeni kayıt oluştur"), meta: localText("Action", "İşlem"), run: () => slipDialog() },
+      { title: localText("Switch light / dark theme", "Açık / koyu temayı değiştir"), meta: localText("Appearance", "Görünüm"), run: () => { closeModal(); toggleTheme(); } },
+      { title: localText("Export Obsidian .canvas lineage map", "Obsidian .canvas haritasını dışa aktar"), meta: localText("Export", "Dışa aktar"), run: () => { closeModal(); canvasExport(); } },
     ];
 
     function updateResults() {
@@ -3028,7 +3232,7 @@
         type: 'button',
         className: 'result-button',
         onclick: item.run,
-      }, [el('span', { text: item.title }), mono(item.meta)])) : [empty('No matching commands or slips.')]));
+      }, [el('span', { text: item.title }), mono(item.meta)])) : [empty(t('masthead.paletteEmpty'))]));
     }
 
     queryInput.addEventListener('input', updateResults);
@@ -3057,12 +3261,25 @@
       else buttons[(idx + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
     });
     updateResults();
-    modal('Command palette', el('div', { className: 'stack', 'data-palette': 'true' }, [queryInput, resultsBox]));
+    modal(t('masthead.paletteTitle'), el('div', { className: 'stack', 'data-palette': 'true' }, [queryInput, resultsBox]));
     queryInput.focus();
   }
 
   function init() {
+    $('boot-loader').firstElementChild.textContent = t('masthead.loading');
+    applyAppearance();
     buildNav();
+    for (const pill of document.querySelectorAll('[data-language]')) {
+      pill.addEventListener('click', () => setLanguage(pill.dataset.language));
+    }
+    $('rail-toggle').addEventListener('click', () => setCompact(!preferences.compactSidebar));
+    $('graph-settings-toggle').replaceChildren(icon('settings', 17));
+    $('graph-settings-toggle').addEventListener('click', () => toggleGraphSettings($('graph-settings').hidden));
+    document.addEventListener('pointerdown', event => {
+      if (!event.target.closest('#graph-settings, #graph-settings-toggle')) toggleGraphSettings(false);
+    });
+    $('graph-search').addEventListener('input', event => { graphQuery = fold(event.target.value.trim()); focusGraph(); });
+    reduced.addEventListener('change', applyAppearance);
     $('menu-button').addEventListener('click', () => drawer($('rail').dataset.open !== 'true'));
     $('drawer-shade').addEventListener('click', () => drawer(false, true));
     $('home-button').addEventListener('click', () => navigate('constellation', true));
@@ -3092,6 +3309,17 @@
       }
     });
     document.addEventListener('keydown', (event) => {
+      if (event.key === '[' && !event.ctrlKey && !event.metaKey && !event.altKey && window.innerWidth >= 900 &&
+          !$('dialog').open && !event.target.closest('input, select, textarea, [contenteditable="true"]')) {
+        event.preventDefault();
+        setCompact(!preferences.compactSidebar);
+        return;
+      }
+      if (event.key === 'Escape' && !$('graph-settings').hidden) {
+        toggleGraphSettings(false);
+        $('graph-settings-toggle').focus();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         const dialogEl = $('dialog');
         if (dialogEl.open) {
@@ -3107,6 +3335,7 @@
         drawer(false, true);
       }
     });
+    window.addEventListener('pagehide', () => { clearTimeout(settingsTimer); void flushSettings(true); });
     window.addEventListener('resize', () => {
       if (window.innerWidth > 899 && $('rail').dataset.open === 'true') drawer(false);
     });
@@ -3114,19 +3343,14 @@
       if (mode !== 'live' || !sessionToken || document.visibilityState !== 'visible') return;
       void api('/api/ping', { method: 'POST', body: '{}' }).catch(() => null);
     }
-    setInterval(sendHeartbeat, 45000);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') sendHeartbeat();
     });
-    setInterval(tickLeases, 1000);
     bindGraph();
     navigate('constellation', false);
     void bootstrap().then(() => {
-      if (state.graph) state.graph = normalizeGraph(state.graph);
-      renderAtlas();
-      rebuildGraph();
-      renderActive();
-    });
+      if (mode === 'live') setInterval(sendHeartbeat, 45000);
+    }).finally(() => $('boot-loader').classList.add('hidden'));
   }
 
   init();
