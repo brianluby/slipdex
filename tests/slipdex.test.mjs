@@ -4211,6 +4211,14 @@ test('19. v0.4.2 Presentation-Ready: 1-click source discovery, Doctor auto-fix +
     });
     assert.equal(exchange.status, 200, exchange.text);
     const { token } = parseJsonSafe(exchange.text);
+    const setCookieHeader = String(exchange.headers['set-cookie']?.[0] || '');
+    assert.ok(setCookieHeader.includes('slipdex_sid=') && setCookieHeader.includes('HttpOnly') && setCookieHeader.includes('SameSite=Strict'),
+      'Session exchange must set HttpOnly SameSite=Strict cookie for omnibox revisit');
+    const sidCookie = setCookieHeader.split(';')[0];
+    const cookieRevisit = await apiReq('/api/v1/bootstrap', { headers: { cookie: sidCookie } });
+    assert.equal(cookieRevisit.status, 200, 'Same-origin browser revisit with HttpOnly cookie must resume session');
+    const crossSiteBlocked = await apiReq('/api/v1/bootstrap', { headers: { cookie: sidCookie, 'sec-fetch-site': 'cross-site' } });
+    assert.equal(crossSiteBlocked.status, 401, 'Cross-site cookie fetch must be rejected');
     const readHeaders = { authorization: `Bearer ${token}` };
     const authHeaders = { origin: baseUrl, authorization: `Bearer ${token}`, 'content-type': 'application/json' };
 

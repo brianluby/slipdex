@@ -200,7 +200,7 @@ const CSP_HEADER = [
   "form-action 'self'",
 ].join('; ');
 
-const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="6" fill="#1d2228"/><rect x="6" y="7" width="20" height="18" rx="2" fill="none" stroke="#e2a03f" stroke-width="2"/><line x1="10" y1="13" x2="22" y2="13" stroke="#e2a03f" stroke-width="2"/><line x1="10" y1="18" x2="18" y2="18" stroke="#45c496" stroke-width="2"/></svg>`;
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="7" fill="#141619"/><path d="M7 12V7h5m8 0h5v5m0 8v5h-5m-8 0H7v-5" fill="none" stroke="#ea9e2c" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/><line x1="11" y1="12.5" x2="21" y2="12.5" stroke="#f5efe4" stroke-width="2.2" stroke-linecap="round"/><line x1="11" y1="16.5" x2="21" y2="16.5" stroke="#f5efe4" stroke-width="2.2" stroke-linecap="round"/><line x1="11" y1="20.5" x2="17.5" y2="20.5" stroke="#38c495" stroke-width="2.2" stroke-linecap="round"/></svg>`;
 
 function applySecurityHeaders(res) {
   res.setHeader('Content-Security-Policy', CSP_HEADER);
@@ -762,23 +762,43 @@ export async function startStudioServer({
     idleTimer.unref();
   }
 
+  function extractCookieToken(req) {
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site') return null;
+    const rawCookie = String(req.headers.cookie || '');
+    if (!rawCookie) return null;
+    for (const part of rawCookie.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      if (part.slice(0, idx).trim() === 'slipdex_sid') {
+        return part.slice(idx + 1).trim();
+      }
+    }
+    return null;
+  }
+
+  function isTokenActive(candidate) {
+    if (!candidate) return false;
+    const now = Date.now();
+    for (const [tok, exp] of activeTokens.entries()) {
+      if (now > exp) {
+        activeTokens.delete(tok);
+        continue;
+      }
+      if (safeTokenEquals(candidate, tok)) {
+        return true;
+      }
+    }
+    if (explicitQaToken && safeTokenEquals(candidate, explicitQaToken)) {
+      return true;
+    }
+    return false;
+  }
+
   function isBearerAuthorized(req) {
     const authHeader = String(req.headers.authorization || '');
     if (authHeader.startsWith('Bearer ')) {
-      const candidate = authHeader.slice('Bearer '.length).trim();
-      const now = Date.now();
-      for (const [tok, exp] of activeTokens.entries()) {
-        if (now > exp) {
-          activeTokens.delete(tok);
-          continue;
-        }
-        if (safeTokenEquals(candidate, tok)) {
-          return true;
-        }
-      }
-      if (explicitQaToken && safeTokenEquals(candidate, explicitQaToken)) {
-        return true;
-      }
+      return isTokenActive(authHeader.slice('Bearer '.length).trim());
     }
     if (explicitQaToken) {
       const headerToken = String(req.headers['x-slipdex-token'] || '').trim();
@@ -786,7 +806,8 @@ export async function startStudioServer({
         return true;
       }
     }
-    return false;
+    const cookieToken = extractCookieToken(req);
+    return cookieToken ? isTokenActive(cookieToken) : false;
   }
 
   function makeCtx(actorOverride) {
@@ -985,6 +1006,7 @@ export async function startStudioServer({
         const sessionToken = crypto.randomBytes(32).toString('base64url');
         const expiresAtMs = Date.now() + SESSION_TTL_MS;
         activeTokens.set(sessionToken, expiresAtMs);
+        res.setHeader('Set-Cookie', `slipdex_sid=${sessionToken}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
         sendJson(res, 200, {
           token: sessionToken,
           expiresAt: new Date(expiresAtMs).toISOString(),

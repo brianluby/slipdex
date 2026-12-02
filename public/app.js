@@ -196,6 +196,10 @@
   }
 
   function translateShell() {
+    document.title = localText(
+      'Slipdex Studio | Local Agent Memory & Lineage Atlas',
+      'Slipdex Stüdyo | Yerel Ajan Belleği ve Soy Ağacı Atlası'
+    );
     for (const item of document.querySelectorAll('[data-i18n]')) item.textContent = t(item.dataset.i18n);
     for (const item of document.querySelectorAll('[data-i18n-aria]')) item.setAttribute('aria-label', t(item.dataset.i18nAria));
     for (const item of document.querySelectorAll('[data-i18n-placeholder]')) item.placeholder = t(item.dataset.i18nPlaceholder);
@@ -390,7 +394,7 @@
     if (rawBody !== undefined || body !== undefined) headers['Content-Type'] = 'application/json';
     const targetPath = path.startsWith('/api/') ? path : '/api/v1' + path;
     const response = await fetch(targetPath, {
-      method, headers, signal, keepalive: methodOrOpts?.keepalive === true, cache: 'no-store', credentials: 'omit', redirect: 'error',
+      method, headers, signal, keepalive: methodOrOpts?.keepalive === true, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
       body: rawBody !== undefined ? rawBody : (body === undefined ? undefined : JSON.stringify(body)),
     });
     const data = await response.json();
@@ -489,6 +493,9 @@
     }
     if (id !== 'constellation') toggleGraphSettings(false);
     active = id;
+    if (location.protocol.startsWith('http') && location.hash !== '#' + id) {
+      history.replaceState(null, '', location.pathname + location.search + '#' + id);
+    }
     for (const [key] of workbenches) {
       $(key).hidden = key !== id;
       const nav = $('navigation').querySelector('[data-bench="' + key + '"]');
@@ -569,6 +576,17 @@
         const exported = window.__SLIPDEX_STATIC_DATA__;
         const fallback = new URLSearchParams(location.search).get('demo') === '1' && window.__SLIPDEX_DEMO_FALLBACK__;
         const source = isDataset(exported) ? exported : fallback;
+        let resumedLive = false;
+        if (!isDataset(source) && location.protocol.startsWith('http')) {
+          try {
+            mode = 'live';
+            await hydrate();
+            resumedLive = true;
+          } catch {
+            mode = 'opening';
+          }
+        }
+        if (!resumedLive) {
         if (!isDataset(source)) throw new Error(localText("Open Studio from a fresh Slipdex launch link or load a static export.", "Studio’yu yeni bir Slipdex başlatma bağlantısıyla açın veya statik dışa aktarımı yükleyin."));
         state = structuredClone(source);
         if (state.demo && all(state.discoveredSources).some(item => item.id === 'obsidian-demo')) {
@@ -596,6 +614,7 @@
           staticJournal = all(state.sealedEntries).length ? state.sealedEntries : [await demoJournalEntry()];
           delete state.sealedEntries;
         }
+        }
       }
     } catch (error) {
       mode = 'unavailable';
@@ -609,6 +628,8 @@
     graphPrefs = normalizedGraphPrefs(effective.graphPrefs);
     preferences.memoryLanguage = effective.memoryLanguage || 'en';
     preferences.packAutoSync = effective.packAutoSync !== false;
+    const initialBench = location.hash.replace(/^#/, '').split('&')[0];
+    if (workbenches.some(([bench]) => bench === initialBench)) active = initialBench;
     if (state.graph) state.graph = normalizeGraph(state.graph);
     translateShell();
     rebuildGraph();
@@ -3600,14 +3621,21 @@
       if (window.innerWidth > 899 && $('rail').dataset.open === 'true') drawer(false);
     });
     function sendHeartbeat() {
-      if (mode !== 'live' || !sessionToken || document.visibilityState !== 'visible') return;
+      if (mode !== 'live' || document.visibilityState !== 'visible') return;
       void api('/api/ping', { method: 'POST', body: '{}' }).catch(() => null);
     }
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') sendHeartbeat();
     });
+    window.addEventListener('hashchange', () => {
+      const targetBench = location.hash.replace(/^#/, '').split('&')[0];
+      if (targetBench && targetBench !== active && workbenches.some(([b]) => b === targetBench)) {
+        navigate(targetBench, false);
+      }
+    });
     bindGraph();
-    navigate('constellation', false);
+    const initialBench = location.hash.replace(/^#/, '').split('&')[0];
+    navigate(workbenches.some(([b]) => b === initialBench) ? initialBench : 'constellation', false);
     void bootstrap().then(() => {
       if (mode === 'live') setInterval(sendHeartbeat, 45000);
     }).finally(() => $('boot-loader').classList.add('hidden'));
