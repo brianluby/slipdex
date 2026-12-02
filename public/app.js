@@ -493,7 +493,8 @@
     }
     if (id !== 'constellation') toggleGraphSettings(false);
     active = id;
-    if (location.protocol.startsWith('http') && location.hash !== '#' + id) {
+    const hasPendingLaunchCode = new URLSearchParams(location.hash.slice(1)).has('code');
+    if (location.protocol.startsWith('http') && !hasPendingLaunchCode && location.hash !== '#' + id) {
       history.replaceState(null, '', location.pathname + location.search + '#' + id);
     }
     for (const [key] of workbenches) {
@@ -630,6 +631,9 @@
     preferences.packAutoSync = effective.packAutoSync !== false;
     const initialBench = location.hash.replace(/^#/, '').split('&')[0];
     if (workbenches.some(([bench]) => bench === initialBench)) active = initialBench;
+    if (location.protocol.startsWith('http') && location.hash !== '#' + active) {
+      history.replaceState(null, '', location.pathname + location.search + '#' + active);
+    }
     if (state.graph) state.graph = normalizeGraph(state.graph);
     translateShell();
     rebuildGraph();
