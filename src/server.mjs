@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -715,6 +715,93 @@ export async function startStudioServer({
   const mintSecret = crypto.randomBytes(32).toString('hex');
   const pendingLaunchCodes = new Map([[bootstrapCode, Date.now() + 15 * 60 * 1000]]);
   const activeTokens = new Map();
+  const persistedSessions = new Map();
+  const canPersistSessions = () => writeRuntimeFile && !demo && !isServerOffTheRecord();
+  let sessionDataRoot = null;
+  let sessionWrite = Promise.resolve();
+
+  function confinedSessionsPath() {
+    const runtimeDir = realpathSync(path.join(sessionDataRoot, 'runtime'));
+    if (!runtimeDir.startsWith(sessionDataRoot + path.sep)) {
+      throw new SlipdexError('INVALID_SESSION_PATH', 'Session runtime directory must stay inside the data directory', { status: 500 });
+    }
+    const target = path.join(runtimeDir, 'studio-sessions.json');
+    if (existsSync(target) && !realpathSync(target).startsWith(runtimeDir + path.sep)) {
+      throw new SlipdexError('INVALID_SESSION_PATH', 'Session file must stay inside the runtime directory', { status: 500 });
+    }
+    return target;
+  }
+
+  function pruneSessions() {
+    const now = Date.now();
+    for (const [hash, expiresAtMs] of persistedSessions) {
+      if (expiresAtMs <= now) persistedSessions.delete(hash);
+    }
+    while (persistedSessions.size > 8) {
+      persistedSessions.delete(persistedSessions.keys().next().value);
+    }
+  }
+
+  if (canPersistSessions()) {
+    sessionDataRoot = realpathSync(store.paths.dataRoot);
+    await fs.mkdir(path.join(sessionDataRoot, 'runtime'), { recursive: true, mode: 0o700 });
+    const target = confinedSessionsPath();
+    let saved = null;
+    try {
+      saved = JSON.parse(await fs.readFile(target, 'utf8'));
+    } catch (err) {
+      // A missing or corrupt cache requires a fresh launch; filesystem failures must remain visible.
+      if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+    }
+    if (saved?.version === 1 && Array.isArray(saved.sessions)) {
+      for (const entry of saved.sessions) {
+        if (/^[a-f0-9]{64}$/.test(entry?.hash) && Number.isFinite(entry?.expiresAtMs) && entry.expiresAtMs > Date.now()) {
+          persistedSessions.set(entry.hash, entry.expiresAtMs);
+        }
+      }
+      pruneSessions();
+    }
+  }
+
+  async function mintSession(req, res) {
+    const sessionToken = crypto.randomBytes(32).toString('base64url');
+    const expiresAtMs = Date.now() + SESSION_TTL_MS;
+    if (sessionDataRoot && canPersistSessions()) {
+      const hash = crypto.createHash('sha256').update(sessionToken).digest('hex');
+      const write = sessionWrite.then(async () => {
+        if (!canPersistSessions()) return;
+        persistedSessions.set(hash, expiresAtMs);
+        pruneSessions();
+        const target = confinedSessionsPath();
+        const tmp = path.join(path.dirname(target), `.studio-sessions-${crypto.randomUUID()}.tmp`);
+        try {
+          const sessions = Array.from(persistedSessions, ([hash, expiresAtMs]) => ({ hash, expiresAtMs }));
+          await fs.writeFile(tmp, `${JSON.stringify({ version: 1, sessions })}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          await fs.rename(tmp, target);
+        } finally {
+          await fs.rm(tmp, { force: true });
+        }
+      });
+      // The caller receives write errors; reset the queue so later launches can retry.
+      sessionWrite = write.then(() => undefined, () => undefined);
+      await write;
+    }
+    activeTokens.set(sessionToken, expiresAtMs);
+    const secureCookie = Boolean(req.socket?.encrypted) ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `slipdex_sid=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureCookie}`);
+    return { sessionToken, expiresAtMs };
+  }
+
+  function mintLaunchCode(ttlMs) {
+    const now = Date.now();
+    for (const [code, expiresAtMs] of pendingLaunchCodes) {
+      if (expiresAtMs <= now) pendingLaunchCodes.delete(code);
+    }
+    if (pendingLaunchCodes.size >= 64) pendingLaunchCodes.delete(pendingLaunchCodes.keys().next().value);
+    const code = crypto.randomBytes(24).toString('base64url');
+    pendingLaunchCodes.set(code, now + ttlMs);
+    return code;
+  }
   const effectiveIdleTimeoutMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
     ? Math.trunc(Number(idleTimeoutMs))
     : 0;
@@ -792,14 +879,19 @@ export async function startStudioServer({
   function isTokenActive(candidate) {
     if (!candidate) return false;
     const now = Date.now();
+    pruneSessions();
     for (const [tok, exp] of activeTokens.entries()) {
-      if (now > exp) {
+      if (now >= exp) {
         activeTokens.delete(tok);
         continue;
       }
       if (safeTokenEquals(candidate, tok)) {
         return true;
       }
+    }
+    const candidateHash = crypto.createHash('sha256').update(candidate).digest('hex');
+    for (const hash of persistedSessions.keys()) {
+      if (safeTokenEquals(candidateHash, hash)) return true;
     }
     if (explicitQaToken && safeTokenEquals(candidate, explicitQaToken)) {
       return true;
@@ -864,6 +956,58 @@ export async function startStudioServer({
       return;
     }
     const pathname = parsedUrl.pathname;
+
+    if (pathname.startsWith('/launch/')) {
+      applySecurityHeaders(res);
+      if (method === 'HEAD') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (method !== 'GET') {
+        sendProblem(res, 405, 'METHOD_NOT_ALLOWED', 'Launch links require GET or HEAD', '/launch');
+        return;
+      }
+      if (/prefetch|prerender/i.test(`${req.headers['sec-purpose'] || ''} ${req.headers.purpose || ''}`)) {
+        sendProblem(res, 425, 'TOO_EARLY', 'Launch links cannot be prefetched or prerendered', '/launch');
+        return;
+      }
+      const fetchSite = req.headers['sec-fetch-site'];
+      const fetchMode = req.headers['sec-fetch-mode'];
+      if ((fetchSite !== undefined && fetchSite !== 'none' && fetchSite !== 'same-origin') ||
+          (fetchMode !== undefined && fetchMode !== 'navigate')) {
+        sendProblem(res, 403, 'FORBIDDEN_LAUNCH_CONTEXT', 'Launch links require a direct or same-origin navigation', '/launch');
+        return;
+      }
+      if (!checkExchangeRate('exchange')) {
+        sendProblem(res, 429, 'RATE_LIMITED', 'Session exchange rate limit exceeded', '/launch');
+        return;
+      }
+      const candidateCode = pathname.slice('/launch/'.length);
+      if (!/^[A-Za-z0-9_-]{16,128}$/.test(candidateCode)) {
+        sendProblem(res, 401, 'INVALID_BOOTSTRAP_CODE', 'Invalid launch code format', '/launch');
+        return;
+      }
+      if (!consumeOneTimeCode(candidateCode)) {
+        if (isBearerAuthorized(req)) {
+          res.writeHead(303, { Location: '/' });
+          res.end();
+        } else {
+          sendProblem(res, 401, 'INVALID_BOOTSTRAP_CODE', 'Bootstrap launch code is invalid or already consumed', '/launch');
+        }
+        return;
+      }
+      touchActivity();
+      try {
+        await mintSession(req, res);
+        const handoffCode = mintLaunchCode(60 * 1000);
+        res.writeHead(303, { Location: `/#code=${handoffCode}` });
+        res.end();
+      } catch {
+        sendProblem(res, 500, 'SESSION_PERSIST_FAILED', 'Unable to establish a persistent Studio session', '/launch');
+      }
+      return;
+    }
 
     // Serve allowlisted static Studio UI assets
     if (!pathname.startsWith('/api/')) {
@@ -962,17 +1106,8 @@ export async function startStudioServer({
         const baseUrl = `http://127.0.0.1:${actualPort}/`;
         let openedBrowser = false;
         if (!mintBody.noOpen) {
-          const now = Date.now();
-          for (const [k, exp] of pendingLaunchCodes.entries()) {
-            if (now > exp) pendingLaunchCodes.delete(k);
-          }
-          if (pendingLaunchCodes.size >= 64) {
-            const oldest = pendingLaunchCodes.keys().next().value;
-            if (oldest) pendingLaunchCodes.delete(oldest);
-          }
-          const mintedCode = crypto.randomBytes(24).toString('base64url');
-          pendingLaunchCodes.set(mintedCode, now + 5 * 60 * 1000);
-          openedBrowser = Boolean(browserLauncher(`${baseUrl}#code=${mintedCode}`));
+          const mintedCode = mintLaunchCode(5 * 60 * 1000);
+          openedBrowser = Boolean(browserLauncher(`${baseUrl}launch/${mintedCode}`));
         }
         sendJson(res, 200, {
           ok: true,
@@ -997,7 +1132,7 @@ export async function startStudioServer({
         return;
       }
 
-      // Single-use launch code -> in-memory Bearer token exchange
+      // Preserve the legacy exchange contract for direct clients and browser handoffs.
       if (method === 'POST' && pathname === '/api/v1/session/exchange') {
         if (!checkExchangeRate('exchange')) {
           sendProblem(res, 429, 'RATE_LIMITED', 'Session exchange rate limit exceeded', pathname);
@@ -1015,11 +1150,7 @@ export async function startStudioServer({
           return;
         }
         touchActivity();
-        const sessionToken = crypto.randomBytes(32).toString('base64url');
-        const expiresAtMs = Date.now() + SESSION_TTL_MS;
-        activeTokens.set(sessionToken, expiresAtMs);
-        const secureCookie = Boolean(req.socket?.encrypted) ? '; Secure' : '';
-        res.setHeader('Set-Cookie', `slipdex_sid=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureCookie}`);
+        const { sessionToken, expiresAtMs } = await mintSession(req, res);
         sendJson(res, 200, {
           token: sessionToken,
           expiresAt: new Date(expiresAtMs).toISOString(),
@@ -2151,7 +2282,7 @@ export async function startStudioServer({
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
 
-  const launchUrl = `http://127.0.0.1:${actualPort}/#code=${bootstrapCode}`;
+  const launchUrl = `http://127.0.0.1:${actualPort}/launch/${bootstrapCode}`;
   return {
     server,
     host: '127.0.0.1',

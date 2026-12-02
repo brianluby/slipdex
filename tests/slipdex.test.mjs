@@ -1865,7 +1865,7 @@ test('127.0.0.1 Studio server enforces Host, Origin, single-use code exchange, T
     });
     assert.equal(studio.host, '127.0.0.1');
     assert.ok(studio.port > 0);
-    assert.ok(studio.launchUrl.includes(`#code=${studio.bootstrapCode}`));
+    assert.equal(studio.launchUrl, `http://127.0.0.1:${studio.port}/launch/${studio.bootstrapCode}`);
     assert.equal(studio.runtimePath, null, 'Non-singleton Studio run must not write studio-runtime.json');
     assert.equal(fs.existsSync(path.join(seeded.dataDir, 'studio-runtime.json')), false);
 
@@ -2239,7 +2239,7 @@ test('Singleton Studio reuses running instance in <150ms (<100MB RSS), never lea
     assert.equal(portRefused.reused, false);
     assert.equal(portRefused.reason, 'port-mismatch');
 
-    // Valid mint secret must succeed in <150ms, never return launch code over HTTP JSON, and open #code= via server browserLauncher
+    // Valid mint secret must succeed in <150ms and open a shell-safe path without exposing credentials in HTTP JSON.
     const t0 = performance.now();
     const reused = await tryReuseStudioSingleton({ dataDir, noOpen: false, timeoutMs: 800 });
     const elapsedMs = performance.now() - t0;
@@ -2253,8 +2253,10 @@ test('Singleton Studio reuses running instance in <150ms (<100MB RSS), never lea
 
     assert.equal(launchedBrowserUrls.length, 1);
     const launchedParsed = new URL(launchedBrowserUrls[0]);
-    assert.ok(launchedParsed.hash.startsWith('#code='));
-    const mintedCode = launchedParsed.hash.slice('#code='.length);
+    assert.match(launchedParsed.pathname, /^\/launch\/[A-Za-z0-9_-]{16,128}$/);
+    assert.equal(launchedParsed.hash, '');
+    assert.equal(launchedParsed.search, '');
+    const mintedCode = launchedParsed.pathname.slice('/launch/'.length);
     assert.ok(mintedCode && mintedCode.length >= 16);
 
     // Readiness check with noOpen: true must NOT mint or launch another browser tab

@@ -567,11 +567,18 @@
     }
     try {
       if (hasCode) {
-        const exchange = await api('/session/exchange', 'POST', { code });
-        if (typeof exchange.token !== 'string' || !exchange.token) throw new Error(localText("The launch code did not establish a session.", "Başlatma koduyla oturum açılamadı."));
-        sessionToken = exchange.token;
-        mode = 'live';
-        await hydrate();
+        try {
+          const exchange = await api('/session/exchange', 'POST', { code });
+          if (typeof exchange.token !== 'string' || !exchange.token) throw new Error(localText("The launch code did not establish a session.", "Başlatma koduyla oturum açılamadı."));
+          sessionToken = exchange.token;
+          mode = 'live';
+          await hydrate();
+        } catch (error) {
+          if (location.protocol !== 'http:' && location.protocol !== 'https:') throw error;
+          sessionToken = null;
+          mode = 'live';
+          await hydrate();
+        }
       } else {
         const isDataset = (data) => data && typeof data === 'object' && !Array.isArray(data);
         const exported = window.__SLIPDEX_STATIC_DATA__;
