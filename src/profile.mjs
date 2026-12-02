@@ -13,6 +13,7 @@ import {
   encryptAead,
   zeroBuffer,
 } from './crypto.mjs';
+import { refreshHooklessIdentityLine } from './packs.mjs';
 
 const IS_BUN = Boolean(globalThis.Bun);
 const sqliteMod = IS_BUN ? await import('bun:sqlite') : await import('node:sqlite');
@@ -720,6 +721,20 @@ export function createProfileStore(opts = {}) {
     return `## Shared profile\n${JSON.stringify(proj)}`;
   }
 
+  function syncHooklessIdentityQuietly(options = {}) {
+    try {
+      refreshHooklessIdentityLine({
+        dataDir: paths.dataRoot,
+        env: baseEnv,
+        offTheRecord: Boolean(options?.offTheRecord),
+        sessionId: options?.sessionId,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function setCardEnabled(enabled, options = {}) {
     const { actor = 'human' } = options || {};
     assertHumanActor(actor, 'toggle the personal identity card');
@@ -732,6 +747,7 @@ export function createProfileStore(opts = {}) {
         'INSERT INTO profile_settings (id, card_enabled, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET card_enabled = excluded.card_enabled, updated_at = excluded.updated_at'
       ).run(flag, now);
     });
+    syncHooklessIdentityQuietly(options);
     return { cardEnabled: flag === 1 };
   }
 
@@ -804,9 +820,11 @@ export function createProfileStore(opts = {}) {
     assertProfileWritable(options);
     const validated = validateProfileFieldValue(field, value);
     const db = ensureWritableDb();
-    return withImmediateTx(db, () =>
+    const out = withImmediateTx(db, () =>
       applyFieldWriteInTx(db, field, validated, { shareWithAgents, confirmShare, passphrase, actor })
     );
+    syncHooklessIdentityQuietly(options);
+    return out;
   }
 
   function setFieldShare(field, shareWithAgents, options = {}) {
@@ -821,7 +839,7 @@ export function createProfileStore(opts = {}) {
     }
 
     const db = ensureWritableDb();
-    return withImmediateTx(db, () => {
+    const out = withImmediateTx(db, () => {
       const existing = db
         .prepare('SELECT field, value_ciphertext, shared_json, share_with_agents, version FROM profile_fields WHERE field = ?')
         .get(field);
@@ -868,6 +886,8 @@ export function createProfileStore(opts = {}) {
         zeroBuffer(resolved.key);
       }
     });
+    syncHooklessIdentityQuietly(options);
+    return out;
   }
 
   function setProfilePassphrase(passphrase, options = {}) {
@@ -981,7 +1001,7 @@ export function createProfileStore(opts = {}) {
     }
 
     const db = ensureWritableDb();
-    return withImmediateTx(db, () => {
+    const out = withImmediateTx(db, () => {
       const row = db
         .prepare('SELECT candidate_id, field, proposed_json, proposed_ciphertext, status FROM profile_candidates WHERE candidate_id = ?')
         .get(candidateId);
@@ -1033,6 +1053,8 @@ export function createProfileStore(opts = {}) {
         fieldState,
       };
     });
+    syncHooklessIdentityQuietly(options);
+    return out;
   }
 
   function getHumanView({ passphrase, offTheRecord, sessionId } = {}) {

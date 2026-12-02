@@ -86,6 +86,9 @@ const BOOLEAN_FLAGS = new Set([
   'no-open',
   'demo',
   'strict',
+  'prompt',
+  'confirm-reset',
+  'no-backup',
   'spawn-antigravity',
   'all',
   'singleton',
@@ -169,6 +172,7 @@ const COMMAND_ALLOWED_FLAGS = {
   ],
   fork: ['at-turn', 'up-to-turn', 'goal', 'vault', 'budget', 'out', 'spawn-antigravity', 'session-dir'],
   import: ['from', 'format', 'vault', 'dry-run', 'allow-secret'],
+  interop: [],
   export: ['out', 'format', 'vault', 'project', 'include-shared-profile', 'dry-run'],
   'export-md': ['vault', 'project', 'dry-run'],
   'export-static': [],
@@ -179,13 +183,14 @@ const COMMAND_ALLOWED_FLAGS = {
     'clients', 'client', 'workspace', 'desktop', 'no-desktop', 'no-mcp', 'no-hooks',
     'no-global-rules', 'memory-lang', 'idle-timeout', 'port', 'shortcut-dir', 'platform', 'dry-run',
   ],
-  config: ['memory-lang', 'dry-run'],
+  config: ['memory-lang', 'ui-lang', 'pack-auto-sync', 'dry-run'],
   packs: ['dry-run', 'limit'],
   taxonomy: ['vault', 'project', 'limit'],
   radar: ['cwd', 'project'],
   hook: ['harness'],
-  audit: ['vault', 'workspace-root', 'strict'],
+  audit: ['vault', 'workspace-root', 'strict', 'fix', 'prompt', 'dry-run'],
   'audit-stale': ['vault', 'project', 'domain'],
+  clean: ['scope', 'vault', 'confirm-reset', 'no-backup', 'dry-run'],
   handoff: ['project', 'goal', 'summary', 'done', 'next', 'files', 'file', 'branch', 'out', 'stdin', 'input-json'],
   stats: ['vault'],
   doctor: [],
@@ -268,6 +273,10 @@ async function readStdinUtf8() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function isBooleanFlag(name, command) {
+  return BOOLEAN_FLAGS.has(name) || (command === 'audit' && name === 'fix');
+}
+
 function parseArgv(rawArgs) {
   // Step 1: Hard Password Flag Ban (`REQ-002`) BEFORE anything else
   for (let i = 0; i < rawArgs.length; i += 1) {
@@ -320,7 +329,7 @@ function parseArgv(rawArgs) {
         val = token.slice(eqIdx + 1);
       } else {
         name = token.slice(2);
-        if (BOOLEAN_FLAGS.has(name)) {
+        if (isBooleanFlag(name, positionals[0])) {
           val = true;
         } else if (i + 1 < rawArgs.length && !String(rawArgs[i + 1]).startsWith('-')) {
           i += 1;
@@ -384,7 +393,7 @@ function parseArgv(rawArgs) {
       err.code = 'UNKNOWN_FLAG';
       throw err;
     }
-    if (!BOOLEAN_FLAGS.has(usedFlag) && flags[usedFlag] === true) {
+    if (!isBooleanFlag(usedFlag, command) && flags[usedFlag] === true) {
       const err = new Error(`Flag "--${usedFlag}" requires a value.`);
       err.exitCode = 2;
       err.code = 'MISSING_FLAG_VALUE';
@@ -402,6 +411,15 @@ function parseJsonStrict(raw, label) {
     const err = new Error(`Malformed JSON in ${label}`);
     err.exitCode = 2;
     err.code = 'INVALID_JSON';
+    throw err;
+  }
+}
+
+function parseOptionalJson(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err instanceof SyntaxError) return null;
     throw err;
   }
 }
@@ -462,7 +480,7 @@ function printHelp(VERSION) {
     '',
     'SESSIONS, HARVESTING, ONBOARDING, HOOKS, DESKTOP & STUDIO UI:',
     '  init                      Configure rules, hooks, MCP & Desktop icon (--no-mcp, --no-desktop, --memory-lang)',
-    '  config                    View or update Slipdex preferences (--memory-lang en|native|tr|...)',
+    '  config                    View or update preferences (--memory-lang, --ui-lang en|tr, --pack-auto-sync true|false)',
     '  hook <session-start|pre-invocation> [--harness antigravity|claude-code]',
     '  harvest                   Idempotently harvest past chat sessions (--since, --agent-pack, --apply-pack)',
     '  desktop <install|uninstall|open|status> [--idle-timeout 30m] [--shortcut-dir <dir>]',
@@ -471,7 +489,9 @@ function printHelp(VERSION) {
     '  import <path> --from <obsidian|opencode|antigravity|claude-memory|codex|cursor|mcp-memory|native-jsonl>',
     '  export [path] --format <adapter> | export-md <dir> | export-static <outDir>',
     '  ui | studio [--port 4377] [--singleton] [--idle-timeout 30m|0] [--demo] [--no-open]',
-    '  audit [--strict] | audit-stale | handoff <save|show|clear> | stats | doctor | migrate-v1 | setup | --mcp',
+    '  audit [--strict|--fix|--prompt] | audit-stale | interop discover',
+    '  clean [--scope cache|stale|vault|all] [--vault <name>] [--confirm-reset] [--no-backup] [--dry-run]',
+    '  handoff <save|show|clear> | stats | doctor | migrate-v1 | setup | --mcp',
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
 }
@@ -527,6 +547,13 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         { status: 403, exitCode: 1 }
       );
     }
+  }
+
+  function booleanFlag(name) {
+    const value = flags[name];
+    if (value === undefined || value === 'false') return false;
+    if (value === true || value === 'true') return true;
+    throw new SlipdexError('INVALID_FLAG_VALUE', `--${name} expects true or false.`, { status: 422, exitCode: 2 });
   }
 
   if (flags.version) {
@@ -661,8 +688,14 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       ? String(cmdArgs[1])
       : (cmdArgs[0] === 'set' && cmdArgs[1] === 'memory-lang' && cmdArgs[2] ? String(cmdArgs[2]) : undefined);
     const nextLang = flags['memory-lang'] !== undefined ? String(flags['memory-lang']) : positionalLang;
+    const formatConfig = (c) =>
+      `Slipdex config (${c.configPath}): memoryLanguage = ${c.memoryLanguage}, uiLanguage = ${c.uiLanguage}, packAutoSync = ${c.packAutoSync}${c.dryRun ? ' (dry-run)' : ''}`;
     try {
-      if (nextLang !== undefined) {
+      const patch = {};
+      if (nextLang !== undefined) patch.memoryLanguage = nextLang;
+      if (flags['ui-lang'] !== undefined) patch.uiLanguage = String(flags['ui-lang']);
+      if (flags['pack-auto-sync'] !== undefined) patch.packAutoSync = booleanFlag('pack-auto-sync');
+      if (Object.keys(patch).length > 0) {
         const { createLeaseManager: createLm } = await import('../src/leases.mjs');
         const lm = createLm({ dataDir: cfgDataDir, dbPath: cfgDbPath, env: process.env });
         const isOtr =
@@ -670,13 +703,13 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
           String(process.env.SLIPDEX_OFF_THE_RECORD || '') === '1' ||
           Boolean(lm.isOffTheRecord(undefined, { sessionId: flags['session-id'] ? String(flags['session-id']) : undefined, env: process.env }));
         const saved = writeSlipdexConfig(
-          { memoryLanguage: nextLang },
-          { dataDir: cfgDataDir, dbPath: cfgDbPath, env: process.env, dryRun: Boolean(flags['dry-run']), offTheRecord: isOtr }
+          patch,
+          { dataDir: cfgDataDir, dbPath: cfgDbPath, env: process.env, dryRun: booleanFlag('dry-run'), offTheRecord: isOtr }
         );
         writeOut(
           saved,
           asJson,
-          (c) => `Slipdex memoryLanguage = ${c.memoryLanguage} (${c.configPath})${c.dryRun ? ' (dry-run)' : ''}`
+          formatConfig
         );
         return 0;
       }
@@ -684,7 +717,7 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       writeOut(
         current,
         asJson,
-        (c) => `Slipdex config (${c.configPath}): memoryLanguage = ${c.memoryLanguage}`
+        formatConfig
       );
       return 0;
     } catch (err) {
@@ -956,7 +989,9 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       return err.exitCode || 1;
     }
   }
-  const actor = flags.human || flags.actor === 'human' ? 'human' : 'agent';
+  const interactiveMaintenance = (command === 'clean' || (command === 'audit' && (flags.fix === true || flags.fix === 'true'))) &&
+    isInteractiveHumanTerminal();
+  const actor = flags.human || flags.actor === 'human' || interactiveMaintenance ? 'human' : 'agent';
   if (flags['human-verified'] && actor !== 'human') {
     store.close();
     profileStore.close();
@@ -993,14 +1028,10 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       stdinText = await readStdinUtf8();
       const trimmedStdin = stdinText.trim();
       if (!flags['input-json'] && trimmedStdin.startsWith('{') && trimmedStdin.endsWith('}')) {
-        try {
-          const maybeObj = JSON.parse(trimmedStdin);
-          if (maybeObj && typeof maybeObj === 'object' && !Array.isArray(maybeObj) && (maybeObj.text || maybeObj.title || maybeObj.goal)) {
-            payload = { ...maybeObj, ...payload };
-            stdinText = '';
-          }
-        } catch (parseErr) {
-          if (!(parseErr instanceof SyntaxError)) throw parseErr;
+        const maybeObj = parseOptionalJson(trimmedStdin);
+        if (maybeObj && typeof maybeObj === 'object' && !Array.isArray(maybeObj) && (maybeObj.text || maybeObj.title || maybeObj.goal)) {
+          payload = { ...maybeObj, ...payload };
+          stdinText = '';
         }
       }
     }
@@ -1881,6 +1912,18 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
     }
 
     // Interop Import / Export
+    if (command === 'interop') {
+      if (cmdArgs.length !== 1 || cmdArgs[0] !== 'discover') {
+        throw new SlipdexError('INVALID_SUBCOMMAND', 'Expected slipdex interop discover.', { status: 422, exitCode: 2 });
+      }
+      const { discoverExternalMemorySources } = await import('../src/interop.mjs');
+      const report = discoverExternalMemorySources({ store });
+      writeOut(report, asJson, (result) => result.sources.length
+        ? result.sources.map((source) => `${source.label}: ${source.path} (${source.detail})`).join('\n')
+        : 'No external memory sources found.');
+      return 0;
+    }
+
     if (command === 'import') {
       if (offTheRecord && !flags['dry-run']) {
         throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Writes are blocked while off-the-record is active', {
@@ -1942,10 +1985,32 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
     if (command === 'audit') {
       const target = cmdArgs[0] || undefined;
       const strict = Boolean(flags.strict);
+      const vault = flags.vault ? normalizeVaultName(String(flags.vault)) : undefined;
+      const workspaceRoot = flags['workspace-root'] ? String(flags['workspace-root']) : process.cwd();
+      const fix = booleanFlag('fix');
+      const prompt = booleanFlag('prompt');
+      if ((fix && prompt) || ((fix || prompt) && target)) {
+        throw new SlipdexError('INVALID_AUDIT_OPTIONS', 'Use either --fix or --prompt without a positional audit target.', {
+          status: 422, exitCode: 2,
+        });
+      }
+      if (fix) {
+        assertInteractiveHumanCli('apply hygiene fixes');
+        const fixWorkspaceRoot = flags['workspace-root'] ? String(flags['workspace-root']) : undefined;
+        const report = store.applyHygieneFix({
+          action: 'fix-all-safe', vault, dryRun: booleanFlag('dry-run'), ctx: { ...ctx, workspaceRoot: fixWorkspaceRoot },
+        });
+        writeOut(report, asJson);
+        return 0;
+      }
+      if (prompt) {
+        writeOut(store.buildHygieneAgentPrompt({ vault, ctx }), asJson, (result) => result.prompt);
+        return 0;
+      }
       const report = store.runAudit({
         target,
-        vault: flags.vault ? normalizeVaultName(String(flags.vault)) : undefined,
-        workspaceRoot: flags['workspace-root'] ? String(flags['workspace-root']) : process.cwd(),
+        vault,
+        workspaceRoot,
         strict,
         ctx,
       });
@@ -1953,6 +2018,22 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       const hasErrors = (report.errors && report.errors.length > 0) || report.ok === false;
       const hasStrictWarnings = strict && report.warnings && report.warnings.length > 0;
       return hasErrors || hasStrictWarnings ? 1 : 0;
+    }
+
+    if (command === 'clean') {
+      if (cmdArgs.length > 0) {
+        throw new SlipdexError('INVALID_CLEANUP_SCOPE', 'Pass the cleanup scope using --scope.', { status: 422, exitCode: 2 });
+      }
+      const report = store.cleanWorkspace({
+        scope: flags.scope,
+        vault: flags.vault,
+        confirmReset: booleanFlag('confirm-reset'),
+        createBackup: !booleanFlag('no-backup'),
+        dryRun: booleanFlag('dry-run'),
+        ctx,
+      });
+      writeOut(report, asJson);
+      return 0;
     }
 
     if (command === 'audit-stale') {

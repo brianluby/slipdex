@@ -730,9 +730,13 @@ export function runOnboardInit({
         skillSkippedSymlink = true;
       } else if (client === 'cursor') {
         const existingCursor = fs.existsSync(skillPath) ? fs.readFileSync(skillPath, 'utf8') : null;
+        const startIdx = existingCursor !== null ? existingCursor.indexOf(PROTOCOL_START_MARKER) : -1;
+        const hasDuplicateLegacyAbove =
+          startIdx > 0 && /##\s+Slipdex\s+Dynamic\s+Memory\s+Protocol/i.test(existingCursor.slice(0, startIdx));
         if (
           existingCursor !== null &&
-          existingCursor.includes(PROTOCOL_START_MARKER) &&
+          !hasDuplicateLegacyAbove &&
+          startIdx >= 0 &&
           existingCursor.includes(PROTOCOL_END_MARKER)
         ) {
           const cursorRes = upsertFencedProtocolInMarkdownFile(skillPath, {

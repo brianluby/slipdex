@@ -568,11 +568,55 @@ export function syncMemoryPacks({
   });
 }
 
-function renderHooklessPacksBlock(packs, packsDir) {
+function closeReadOnlyDbSafe(db) {
+  if (!db) return false;
+  try {
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readConsentedIdentityReadOnly(profileDbPath) {
+  if (!profileDbPath || !fs.existsSync(profileDbPath)) return null;
+  let db = null;
+  try {
+    db = openSqlite(profileDbPath, { readOnly: true });
+    const rows = db
+      .prepare(
+        `SELECT f.field, f.shared_json
+         FROM profile_fields f
+         JOIN profile_settings s ON s.id = 1
+         WHERE s.card_enabled = 1 AND f.share_with_agents = 1 AND f.shared_json IS NOT NULL
+         ORDER BY f.field ASC`
+      )
+      .all();
+    if (!rows || rows.length === 0) return null;
+    const out = {};
+    for (const row of rows) {
+      try {
+        out[String(row.field)] = JSON.parse(String(row.shared_json));
+      } catch {
+        return null;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  } finally {
+    closeReadOnlyDbSafe(db);
+  }
+}
+
+function renderHooklessPacksBlock(packs, packsDir, sharedIdentity = null) {
   const lines = [
     PACKS_START_MARKER,
     '### Compiled Memory Packs (`read_file` directly when relevant)',
   ];
+  if (sharedIdentity && typeof sharedIdentity === 'object' && Object.keys(sharedIdentity).length > 0) {
+    lines.push(`- Consented user identity: ${stripDashesAndCollapse(JSON.stringify(redactValueDeep(sharedIdentity)), 420)}`);
+  }
   const list = Array.isArray(packs) ? packs.slice(0, 12) : [];
   if (list.length === 0) {
     lines.push(`- None yet (\`${toForwardSlash(packsDir)}\`). Packs compile automatically as open-vault slips are saved.`);
@@ -658,7 +702,8 @@ export function updateHooklessClientPackIndexes({
       filteredPacks = filteredPacks.filter((p) => !p?.vaultName || latestOpenSet.has(p.vaultName));
     }
 
-    const rawBlock = renderHooklessPacksBlock(filteredPacks, effectivePaths.packsDir);
+    const sharedIdentity = readConsentedIdentityReadOnly(path.join(effectivePaths.profileDir, 'personal-profile.db'));
+    const rawBlock = renderHooklessPacksBlock(filteredPacks, effectivePaths.packsDir, sharedIdentity);
     const updatedFiles = [];
 
     for (const target of targets) {
@@ -743,4 +788,78 @@ export function updateHooklessClientPackIndexes({
   } finally {
     lockDb.close();
   }
+}
+
+/**
+ * Refresh ONLY the consented user identity line inside existing `<!-- slipdex:packs:start -->`
+ * blocks of hookless client files (`cursor`, `codex`, `opencode`) when profile sharing or card_enabled changes.
+ */
+export function refreshHooklessIdentityLine({
+  dataDir,
+  dbPath,
+  env = process.env,
+  homeOverride,
+  offTheRecord = false,
+  sessionId,
+} = {}) {
+  const effectivePaths = resolveDataPaths({ dataDir, dbPath, env });
+  if (isEffectiveOffTheRecord(effectivePaths, { env, offTheRecord, sessionId })) {
+    return { updated: false, skippedOffTheRecord: true };
+  }
+  const rawHomeOverride = homeOverride || env?.SLIPDEX_HOME_OVERRIDE || '';
+  const isolated = Boolean(rawHomeOverride);
+  const osDefaultDataRoot = resolveDataPaths({ env: { ...env, SLIPDEX_HOME: '' } }).dataRoot;
+  if (!isolated && path.resolve(effectivePaths.dataRoot) !== path.resolve(osDefaultDataRoot)) {
+    return { updated: false, skippedNonDefaultDataDir: true };
+  }
+  let home = os.homedir();
+  if (isolated) {
+    if (/^[\\/]{2}/.test(String(rawHomeOverride).trim())) return { updated: false };
+    const resolvedHome = path.resolve(rawHomeOverride);
+    if (!fs.existsSync(resolvedHome)) return { updated: false };
+    home = fs.realpathSync(resolvedHome);
+  }
+
+  const codexRoot = isolated ? path.join(home, '.codex') : (env?.CODEX_HOME || path.join(home, '.codex'));
+  const configHome = isolated ? path.join(home, '.config') : (env?.XDG_CONFIG_HOME || path.join(home, '.config'));
+  const targets = [
+    path.join(home, '.cursor', 'rules', 'slipdex.mdc'),
+    path.join(codexRoot, 'AGENTS.md'),
+    path.join(configHome, 'opencode', 'AGENTS.md'),
+  ];
+
+  const sharedIdentity = readConsentedIdentityReadOnly(path.join(effectivePaths.profileDir, 'personal-profile.db'));
+  const identityLine =
+    sharedIdentity && Object.keys(sharedIdentity).length > 0
+      ? `- Consented user identity: ${stripDashesAndCollapse(JSON.stringify(redactValueDeep(sharedIdentity)), 420)}`
+      : null;
+
+  let anyChanged = false;
+  for (const filePath of targets) {
+    if (/^[\\/]{2}/.test(filePath) || !fs.existsSync(filePath)) continue;
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) continue;
+    const realParent = fs.realpathSync(path.dirname(filePath));
+    const realFile = fs.realpathSync(filePath);
+    if (!realFile.startsWith(realParent + path.sep)) continue;
+
+    const existing = fs.readFileSync(realFile, 'utf8');
+    const pStart = existing.indexOf(PACKS_START_MARKER);
+    const pEnd = existing.indexOf(PACKS_END_MARKER);
+    if (pStart < 0 || pEnd <= pStart) continue;
+
+    const nl = existing.includes('\r\n') ? '\r\n' : '\n';
+    const blockLines = existing.slice(pStart, pEnd + PACKS_END_MARKER.length).split(/\r?\n/);
+    const filtered = blockLines.filter((line) => !line.startsWith('- Consented user identity:'));
+    if (identityLine && filtered.length >= 2) {
+      filtered.splice(2, 0, identityLine);
+    }
+    const nextBlock = redactValueDeep(filtered.join(nl));
+    const nextContent = existing.slice(0, pStart) + nextBlock + existing.slice(pEnd + PACKS_END_MARKER.length);
+    if (nextContent !== existing) {
+      atomicWriteConfinedFile(realParent, path.basename(realFile), nextContent, st.mode ?? 0o644);
+      anyChanged = true;
+    }
+  }
+  return { updated: anyChanged };
 }

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-export const VERSION = '0.4.1';
+export const VERSION = '0.4.2';
 export const STORE_FORMAT = '2.0';
 export const DEFAULT_UI_PORT = 4377;
 export const DEFAULT_MEMORY_LANGUAGE = 'en';
@@ -320,35 +320,101 @@ export function normalizeMemoryLanguage(raw) {
   );
 }
 
-/**
- * Read persisted Slipdex configuration without creating directories on disk.
- * @param {{ dataDir?: string, dbPath?: string, env?: NodeJS.ProcessEnv }} [opts]
- * @returns {{ memoryLanguage: string, configPath: string }}
- */
-export function readSlipdexConfig(opts = {}) {
-  const paths = resolveDataPaths(opts);
+const CONFIG_DEFAULTS = Object.freeze({
+  memoryLanguage: DEFAULT_MEMORY_LANGUAGE,
+  uiLanguage: 'en',
+  packAutoSync: true,
+});
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const GRAPH_PREF_RULES = Object.freeze({
+  orbStyle: (value) => ['glass', 'minimal', 'rings'].includes(value),
+  nodeScale: (value) => Number.isFinite(value) && value >= 0.6 && value <= 1.8,
+  repulsion: (value) => Number.isFinite(value) && value >= 40 && value <= 260,
+  linkForce: (value) => Number.isFinite(value) && value >= 0.2 && value <= 2,
+  labelDensity: (value) => Number.isFinite(value) && value >= 0 && value <= 2,
+  showHalos: (value) => typeof value === 'boolean',
+  showArrows: (value) => typeof value === 'boolean',
+});
+
+function configObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function configError(pointer, detail) {
+  return new SlipdexError('VALIDATION_ERROR', 'Invalid Slipdex configuration.', {
+    status: 422,
+    exitCode: 2,
+    errors: [{ pointer, detail }],
+  });
+}
+
+function graphPreferences(value, strict = false) {
+  if (!configObject(value)) {
+    if (strict) throw configError('/graphPrefs', 'Expected a graph preferences object.');
+    return undefined;
+  }
+  const sanitized = {};
+  for (const [key, field] of Object.entries(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      if (strict) throw configError('/graphPrefs', 'Forbidden prototype property.');
+      continue;
+    }
+    if (Object.hasOwn(GRAPH_PREF_RULES, key) && GRAPH_PREF_RULES[key](field)) sanitized[key] = field;
+    else if (strict) throw configError(`/graphPrefs/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, 'Invalid graph preference.');
+  }
+  return sanitized;
+}
+
+function readConfigFile(file, { strictPath = false } = {}) {
   try {
-    if (!fs.existsSync(paths.configPath)) {
-      return { memoryLanguage: DEFAULT_MEMORY_LANGUAGE, configPath: paths.configPath };
-    }
-    const stat = fs.lstatSync(paths.configPath);
+    const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) {
-      return { memoryLanguage: DEFAULT_MEMORY_LANGUAGE, configPath: paths.configPath };
+      if (strictPath) {
+        throw new SlipdexError('INVALID_PATH', 'Refusing to overwrite non-regular config.json.', {
+          status: 422,
+          exitCode: 2,
+        });
+      }
+      return { raw: null, values: {} };
     }
-    const parsed = JSON.parse(fs.readFileSync(paths.configPath, 'utf8'));
-    const memoryLanguage = normalizeMemoryLanguage(parsed?.memoryLanguage);
-    return { memoryLanguage, configPath: paths.configPath };
-  } catch {
-    return { memoryLanguage: DEFAULT_MEMORY_LANGUAGE, configPath: paths.configPath };
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''), (key, value) => PROTOTYPE_KEYS.has(key) ? undefined : value);
+    return { raw, values: configObject(parsed) ? parsed : {} };
+  } catch (err) {
+    if (strictPath && err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+    return { raw: null, values: {} };
   }
 }
 
-/**
- * Persist Slipdex configuration atomically inside the confined dataRoot.
- * @param {{ memoryLanguage?: string }} patch
- * @param {{ dataDir?: string, dbPath?: string, env?: NodeJS.ProcessEnv, dryRun?: boolean, offTheRecord?: boolean }} [opts]
- * @returns {{ memoryLanguage: string, configPath: string, changed: boolean, dryRun: boolean }}
- */
+function storedMemoryLanguage(value) {
+  try {
+    return typeof value === 'string' ? normalizeMemoryLanguage(value) : CONFIG_DEFAULTS.memoryLanguage;
+  } catch {
+    return CONFIG_DEFAULTS.memoryLanguage;
+  }
+}
+
+function configSettings(values) {
+  const settings = {
+    memoryLanguage: storedMemoryLanguage(values.memoryLanguage),
+    uiLanguage: ['en', 'tr'].includes(values.uiLanguage) ? values.uiLanguage : CONFIG_DEFAULTS.uiLanguage,
+    packAutoSync: typeof values.packAutoSync === 'boolean' ? values.packAutoSync : CONFIG_DEFAULTS.packAutoSync,
+  };
+  const graphPrefs = graphPreferences(values.graphPrefs);
+  if (graphPrefs && Object.keys(graphPrefs).length > 0) settings.graphPrefs = graphPrefs;
+  return settings;
+}
+
+/** Read persisted settings without creating directories on disk. */
+export function readSlipdexConfig(opts = {}) {
+  const { configPath } = resolveDataPaths(opts);
+  const { values } = /^[\\/]{2}/.test(configPath) ? { values: {} } : readConfigFile(configPath);
+  return { ...configSettings(values), configPath };
+}
+
+/** Merge and atomically persist settings inside the local data root. */
 export function writeSlipdexConfig(patch = {}, opts = {}) {
   if (opts.offTheRecord) {
     throw new SlipdexError('OFF_THE_RECORD_ACTIVE', 'Configuration writes are blocked while off-the-record is active.', {
@@ -363,48 +429,37 @@ export function writeSlipdexConfig(patch = {}, opts = {}) {
       exitCode: 2,
     });
   }
-  const current = readSlipdexConfig(opts);
-  const nextMemoryLanguage = patch.memoryLanguage !== undefined
-    ? normalizeMemoryLanguage(patch.memoryLanguage)
-    : current.memoryLanguage;
-  const payloadObj = {
-    memoryLanguage: nextMemoryLanguage,
-  };
-  const nextRaw = `${JSON.stringify(payloadObj, null, 2)}\n`;
-
-  if (opts.dryRun) {
-    const existingRaw = fs.existsSync(paths.configPath) ? fs.readFileSync(paths.configPath, 'utf8') : null;
-    return {
-      memoryLanguage: nextMemoryLanguage,
-      configPath: paths.configPath,
-      changed: existingRaw !== nextRaw,
-      dryRun: true,
-    };
+  if (!configObject(patch)) throw configError('', 'Expected a configuration object.');
+  const updates = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'graphPrefs') updates.graphPrefs = graphPreferences(value, true);
+    else if (key === 'memoryLanguage' && typeof value === 'string') updates.memoryLanguage = normalizeMemoryLanguage(value);
+    else if (key === 'uiLanguage' && ['en', 'tr'].includes(value)) updates.uiLanguage = value;
+    else if (key === 'packAutoSync' && typeof value === 'boolean') updates.packAutoSync = value;
+    else throw configError('', `Invalid configuration property or value: ${key}.`);
   }
 
-  fs.mkdirSync(paths.dataRoot, { recursive: true, mode: 0o700 });
-  const realRoot = fs.realpathSync(paths.dataRoot);
-  const target = path.resolve(realRoot, 'config.json');
-  const tmp = path.resolve(realRoot, `.slipdex-config-${process.pid}-${crypto.randomUUID()}.tmp`);
-  if (!target.startsWith(realRoot + path.sep) || !tmp.startsWith(realRoot + path.sep)) {
-    throw new SlipdexError('INVALID_PATH', 'Config path escaped dataRoot confinement.', {
+  if (!opts.dryRun) fs.mkdirSync(paths.dataRoot, { recursive: true, mode: 0o700 });
+  const realRoot = fs.existsSync(paths.dataRoot) ? fs.realpathSync(paths.dataRoot) : paths.dataRoot;
+  if (/^[\\/]{2}/.test(realRoot)) {
+    throw new SlipdexError('INVALID_PATH', 'Refusing to access config on a network UNC path.', {
       status: 422,
       exitCode: 2,
     });
   }
-  if (fs.existsSync(target)) {
-    const st = fs.lstatSync(target);
-    if (!st.isFile() || st.isSymbolicLink()) {
-      throw new SlipdexError('INVALID_PATH', 'Refusing to overwrite non-regular config.json.', {
-        status: 422,
-        exitCode: 2,
-      });
-    }
-    const existingRaw = fs.readFileSync(target, 'utf8');
-    if (existingRaw === nextRaw) {
-      return { memoryLanguage: nextMemoryLanguage, configPath: target, changed: false, dryRun: false };
-    }
-  }
+  const target = path.join(realRoot, 'config.json');
+  const { raw, values } = readConfigFile(target, { strictPath: true });
+  const current = configSettings(values);
+  const settings = { ...current, ...updates };
+  if (updates.graphPrefs) settings.graphPrefs = { ...current.graphPrefs, ...updates.graphPrefs };
+  if (settings.graphPrefs && Object.keys(settings.graphPrefs).length === 0) delete settings.graphPrefs;
+  const merged = { ...values, ...settings };
+  if (!settings.graphPrefs) delete merged.graphPrefs;
+  const nextRaw = `${JSON.stringify(merged, null, 2)}\n`;
+  const result = { ...settings, configPath: target, changed: raw !== nextRaw, dryRun: Boolean(opts.dryRun) };
+  if (result.dryRun || !result.changed) return result;
+
+  const tmp = path.join(realRoot, `.slipdex-config-${process.pid}-${crypto.randomUUID()}.tmp`);
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
     try {
@@ -416,7 +471,7 @@ export function writeSlipdexConfig(patch = {}, opts = {}) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
-  return { memoryLanguage: nextMemoryLanguage, configPath: target, changed: true, dryRun: false };
+  return result;
 }
 
 /**

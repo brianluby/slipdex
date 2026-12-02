@@ -7,6 +7,7 @@ import {
   SlipdexError, computeSlipHash, findSecretFingerprints, foldTurkish, normalizeFiles, normalizeTags,
   normalizeVaultName, redactSecrets, resolveConfinedWorkspaceFile, slugifyProject,
 } from './contracts.mjs';
+import { discoverSessions } from './sessions.mjs';
 
 const startFence = '<!-- slipdex:start -->';
 const endFence = '<!-- slipdex:end -->';
@@ -70,6 +71,198 @@ function jsonRecords(text, warnings) {
   });
 }
 
+function discoveryEntry(candidate) {
+  if (typeof candidate !== 'string' || network(candidate) || !path.isAbsolute(candidate)) return null;
+  try {
+    const resolved = path.resolve(candidate);
+    const { root } = path.parse(resolved);
+    let current = root;
+    let entry = fs.lstatSync(root);
+    for (const segment of resolved.slice(root.length).split(path.sep).filter(Boolean)) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) return null;
+      current = path.join(current, segment);
+      entry = fs.lstatSync(current);
+    }
+    if (entry.isSymbolicLink()) return null;
+    const real = fs.realpathSync(resolved);
+    if (network(real) || path.relative(resolved, real) !== '') return null;
+    return { path: real, stat: entry };
+  } catch {
+    return null;
+  }
+}
+
+function discoveryChildren(directory) {
+  try {
+    return fs.readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+function readDiscoveryJson(entry, lines = false) {
+  if (!entry?.stat.isFile()) return undefined;
+  try {
+    const raw = read(entry.path);
+    if (!lines) return parseJson(raw);
+    const records = raw.split(/\r?\n/).filter((line) => line.trim());
+    return records.length > 0 && records.every((line) => parseJson(line) !== undefined);
+  } catch {
+    return undefined;
+  }
+}
+
+function discoverHistoricalSessions(store, { includeHostDirs = true, customDirs = [] } = {}) {
+  try {
+    return discoverSessions({ includeHostDirs, customDirs, limit: 40, store });
+  } catch {
+    return [];
+  }
+}
+
+/** Locate local migration sources without importing or exposing their contents. */
+export function discoverExternalMemorySources({
+  homeDir,
+  cwd = process.cwd(),
+  env = process.env,
+  store,
+  includeHostDirs,
+  customDirs = [],
+} = {}) {
+  const effectiveIncludeHostDirs =
+    typeof includeHostDirs === 'boolean'
+      ? includeHostDirs
+      : !(homeDir || env.SLIPDEX_HOME_OVERRIDE);
+  const localRoot = (dir) => discoveryEntry(dir)?.path;
+  const home = localRoot(homeDir ?? (env.SLIPDEX_HOME_OVERRIDE || os.homedir()));
+  const workspace = localRoot(cwd);
+  const configHome = env.XDG_CONFIG_HOME ? localRoot(env.XDG_CONFIG_HOME) : home && path.join(home, '.config');
+  const codexHome = env.CODEX_HOME ? localRoot(env.CODEX_HOME) : home && path.join(home, '.codex');
+  const at = (root, ...parts) => root ? path.join(root, ...parts) : null;
+  const sources = [];
+  const seen = new Set();
+  const add = (entry, { id, tool, label, format, kind = 'file', detail }) => {
+    if (!entry || (kind === 'dir' ? !entry.stat.isDirectory() : !entry.stat.isFile())) return;
+    const key = `${format}:${entry.path}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push({
+      id, tool, label, format, path: entry.path, kind,
+      exists: true, sizeBytes: entry.stat.size, detail, recommendedVault: 'engineering',
+    });
+  };
+  const file = (root, relative, info) => add(discoveryEntry(at(root, relative)), info);
+  const claude = { tool: 'claude-code', format: 'claude-memory' };
+  file(home, '.claude/CLAUDE.md', { ...claude, id: 'claude-global', label: 'Claude Code global rules', detail: 'Global CLAUDE.md' });
+  file(workspace, 'CLAUDE.md', { ...claude, id: 'claude-workspace', label: 'Claude Code workspace rules', detail: 'Workspace CLAUDE.md' });
+  const projects = discoveryEntry(at(home, '.claude/projects'));
+  if (projects?.stat.isDirectory()) {
+    const memories = discoveryChildren(projects.path)
+      .filter((item) => item.isDirectory())
+      .map(({ name }) => {
+        const memDir = discoveryEntry(at(projects.path, name, 'memory'));
+        const indexFile = discoveryEntry(at(projects.path, name, 'memory', 'MEMORY.md'));
+        if (!memDir?.stat.isDirectory() || !indexFile?.stat.isFile()) return null;
+        return { memDir, indexFile, project: name };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.indexFile.stat.mtimeMs - a.indexFile.stat.mtimeMs || a.memDir.path.localeCompare(b.memDir.path))
+      .slice(0, 6);
+    for (const { memDir, project } of memories) {
+      const hash = createHash('sha256').update(memDir.path).digest('hex').slice(0, 12);
+      const noteCount = discoveryChildren(memDir.path).filter((item) => item.isFile() && /\.md$/i.test(item.name)).length;
+      add(memDir, {
+        ...claude,
+        id: `claude-project-${hash}`,
+        label: 'Claude Code project memory',
+        kind: 'dir',
+        detail: `${project} (${noteCount} note file(s))`,
+      });
+    }
+  }
+
+  file(codexHome, 'AGENTS.md', {
+    id: 'codex-global', tool: 'codex', label: 'Codex global rules', format: 'codex', detail: 'Global AGENTS.md',
+  });
+  for (const [id, root, scope] of [['cursor-global', home, 'Global'], ['cursor-workspace', workspace, 'Workspace']]) {
+    const entry = discoveryEntry(at(root, '.cursor', 'rules'));
+    if (!entry?.stat.isDirectory()) continue;
+    const count = discoveryChildren(entry.path).filter((item) =>
+      item.isFile() && /\.mdc$/i.test(item.name) && item.name.toLowerCase() !== 'slipdex.mdc'
+    ).length;
+    if (count > 0) add(entry, {
+      id, tool: 'cursor', label: `Cursor ${scope.toLowerCase()} rules`, format: 'cursor', kind: 'dir',
+      detail: `${count} ${scope.toLowerCase()} rule file(s)`,
+    });
+  }
+  file(configHome, 'opencode/AGENTS.md', {
+    id: 'opencode-global', tool: 'opencode', label: 'OpenCode global rules', format: 'opencode', detail: 'Global AGENTS.md',
+  });
+  file(home, '.gemini/GEMINI.md', {
+    id: 'antigravity-global', tool: 'antigravity', label: 'Antigravity global rules', format: 'antigravity', detail: 'Global GEMINI.md',
+  });
+  for (const [id, relative] of [
+    ['antigravity-brain', '.gemini/antigravity/memory/brain.db'],
+    ['legacy-brain', '.brain/brain.db'],
+  ]) {
+    file(home, relative, {
+      id, tool: 'antigravity', label: 'Legacy brain.db', format: 'legacy-db', kind: 'legacy-db',
+      detail: 'Migrate with slipdex migrate-v1 --source <path>',
+    });
+  }
+
+  const obsidian = [
+    at(home, '.config', 'obsidian', 'obsidian.json'),
+    at(localRoot(env.APPDATA), 'obsidian', 'obsidian.json'),
+  ].flatMap((filePath) => {
+    const config = readDiscoveryJson(discoveryEntry(filePath));
+    return object(config?.vaults) ? Object.values(config.vaults).filter(object) : [];
+  });
+  let obsidianCount = 0;
+  const lastOpened = (vault) => Number.isFinite(vault.ts) ? vault.ts : 0;
+  for (const vault of obsidian.sort((a, b) => lastOpened(b) - lastOpened(a))) {
+    const entry = discoveryEntry(vault.path);
+    if (!entry?.stat.isDirectory() || seen.has(`obsidian:${entry.path}`)) continue;
+    const hash = createHash('sha256').update(entry.path).digest('hex').slice(0, 12);
+    add(entry, {
+      id: `obsidian-${hash}`, tool: 'obsidian', label: path.basename(entry.path) || 'Obsidian vault',
+      format: 'obsidian', kind: 'dir', detail: 'Obsidian vault',
+    });
+    obsidianCount += 1;
+    if (obsidianCount >= 5) break;
+  }
+
+  for (const [id, root, relative] of [
+    ['mcp-home', home, '.mcp/memory.json'],
+    ['mcp-config', home, '.config/mcp/memory.json'],
+    ['mcp-workspace-json', workspace, 'memory.json'],
+    ['mcp-workspace-jsonl', workspace, 'memory.jsonl'],
+  ]) {
+    const entry = discoveryEntry(at(root, relative));
+    const lines = relative.endsWith('.jsonl');
+    const parsed = readDiscoveryJson(entry, lines);
+    if (lines ? !parsed : parsed === undefined) continue;
+    add(entry, {
+      id, tool: 'mcp-memory', label: 'MCP Memory Server', format: 'mcp-memory',
+      detail: lines ? 'Local JSONL memory' : 'Local JSON memory',
+    });
+  }
+
+  const sessions = discoverHistoricalSessions(store, {
+    includeHostDirs: effectiveIncludeHostDirs,
+    customDirs,
+  });
+  if (sessions.length > 0) {
+    const harnesses = [...new Set(sessions.map((item) => item.harness))].sort().join(', ');
+    sources.push({
+      id: 'harvest-sessions', tool: 'sessions', label: 'Past Agent Sessions (30d Harvester)',
+      format: 'harvest', path: 'local-transcripts', kind: 'sessions', sessionCount: sessions.length,
+      exists: true, sizeBytes: 0, detail: `${sessions.length} local sessions across ${harnesses}`, recommendedVault: 'engineering',
+    });
+  }
+  return { sources, scannedAt: new Date().toISOString() };
+}
+
 function yamlValue(raw) {
   const value = raw.trim();
   const json = parseJson(value);
@@ -124,11 +317,20 @@ function markdownSlip(body, meta = {}) {
   return { ...meta, title, text: sections[0].trim(), ...values, links: typedLinks };
 }
 
+function stripManagedSlipdexBlocks(raw) {
+  return String(raw || '')
+    .replace(/<!--\s*slipdex:protocol:start\s*-->[\s\S]*?<!--\s*slipdex:protocol:end\s*-->/gi, '')
+    .replace(/<!--\s*slipdex:packs:start\s*-->[\s\S]*?<!--\s*slipdex:packs:end\s*-->/gi, '')
+    .trim();
+}
+
 function markdownEntries(raw, format) {
-  const { meta, body: fullBody } = markdownParts(raw);
+  const { meta, body: rawBody } = markdownParts(raw);
+  const fullBody = stripManagedSlipdexBlocks(rawBody);
   const begin = fullBody.indexOf(startFence);
   const end = fullBody.indexOf(endFence, begin + startFence.length);
   const body = begin >= 0 && end >= 0 ? fullBody.slice(begin + startFence.length, end).trim() : fullBody;
+  if (!body) return [];
   const rules = format === 'antigravity';
   const split = ['opencode', 'claude-memory', 'codex', 'legacy-cursor'].includes(format);
   if (!rules && (!split || ['id', 'kind', 'name', 'description', 'title'].some((key) => key in meta))) return [markdownSlip(body, meta)];
@@ -301,9 +503,11 @@ function sourceFiles(source, format) {
       const isMemory = (file) => /^(?:MEMORY|memory_summary)\.md$/i.test(path.basename(file));
       return [literal('AGENTS.md'), ...scan(memories ?? source, isMemory, 0)].filter(Boolean);
     }
-    case 'cursor':
-      return [literal('.cursorrules'), ...scan(path.join(source, '.cursor', 'rules'), (file) => /\.mdc$/i.test(file)),
-        ...scan(source, (file) => /\.mdc$/i.test(file), 0)].filter(Boolean);
+    case 'cursor': {
+      const isCursorRule = (file) => /\.mdc$/i.test(file) && path.basename(file).toLowerCase() !== 'slipdex.mdc';
+      return [literal('.cursorrules'), ...scan(path.join(source, '.cursor', 'rules'), isCursorRule),
+        ...scan(source, isCursorRule, 0)].filter(Boolean);
+    }
     case 'mcp-memory':
       return [literal('memory.jsonl') ?? literal('memory.json')].filter(Boolean);
     default:

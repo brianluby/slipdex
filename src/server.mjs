@@ -20,15 +20,18 @@ import {
   normalizeFiles,
   normalizeTags,
   normalizeVaultName,
+  readSlipdexConfig,
   resolveDataPaths,
+  writeSlipdexConfig,
 } from './contracts.mjs';
-import { createSlipdexStore } from './store.mjs';
+import { CLEANUP_SCOPES, HYGIENE_FIX_ACTIONS, createSlipdexStore } from './store.mjs';
 import { createProfileStore } from './profile.mjs';
 import { createSealedStore } from './sealed.mjs';
 import { createLeaseManager } from './leases.mjs';
 import { derivePassphraseKey, zeroBuffer } from './crypto.mjs';
 import { seedDemoWorkspace } from './demo-seed.mjs';
-import { exportExternal, importExternal } from './interop.mjs';
+import { discoverExternalMemorySources, exportExternal, importExternal } from './interop.mjs';
+import { harvestSessions } from './harvest.mjs';
 import {
   compileForkCapsule,
   discoverSessions,
@@ -89,7 +92,7 @@ function postMintCodeLoopback({ port, mintSecret, noOpen = false, timeoutMs = 80
             const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             finish(parsed && parsed.ok && typeof parsed.url === 'string' ? parsed : null);
           } catch {
-            finish(null);
+            return finish(null);
           }
         });
       }
@@ -267,16 +270,14 @@ function safeTokenEquals(candidate, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function hasForbiddenProtoKeys(val, depth = 0) {
-  if (depth > 12 || val === null || typeof val !== 'object') return false;
-  if (Array.isArray(val)) {
-    return val.some((item) => hasForbiddenProtoKeys(item, depth + 1));
-  }
-  for (const key of Object.keys(val)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      return true;
+function hasForbiddenProtoKeys(value) {
+  const objects = [value];
+  while (objects.length) {
+    const object = objects.pop();
+    for (const [key, item] of Object.entries(object)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') return true;
+      if (item !== null && typeof item === 'object') objects.push(item);
     }
-    if (hasForbiddenProtoKeys(val[key], depth + 1)) return true;
   }
   return false;
 }
@@ -320,14 +321,14 @@ async function readJsonBody(req, instance) {
 /**
  * Lightweight strict schema validator (`SEC-007` / `BE-BUG-002`).
  * @param {Record<string, any>} body
- * @param {{ allowed: string[], required?: string[], rules?: Record<string, (v: any) => string | null> }} spec
+ * @param {{ allowed: string[], required?: string[], rejectNull?: boolean, rules?: Record<string, (v: any) => string | null> }} spec
  */
 function validateSchema(body, spec) {
   const errors = [];
   const allowedSet = new Set(spec.allowed);
   for (const key of Object.keys(body)) {
     if (!allowedSet.has(key)) {
-      errors.push({ pointer: `/${key}`, detail: `Unexpected property "${key}"` });
+      errors.push({ pointer: `/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, detail: `Unexpected property "${key}"` });
     }
   }
   for (const reqKey of spec.required || []) {
@@ -337,7 +338,7 @@ function validateSchema(body, spec) {
   }
   if (spec.rules) {
     for (const [field, checkFn] of Object.entries(spec.rules)) {
-      if (body[field] !== undefined && body[field] !== null) {
+      if (body[field] !== undefined && (spec.rejectNull || body[field] !== null)) {
         const msg = checkFn(body[field]);
         if (msg) errors.push({ pointer: `/${field}`, detail: msg });
       }
@@ -350,6 +351,28 @@ function validateSchema(body, spec) {
     });
   }
   return body;
+}
+
+function validateQuery(params, spec) {
+  const query = Object.create(null);
+  for (const [key, value] of params) {
+    if (Object.hasOwn(query, key)) {
+      throw new SlipdexError('VALIDATION_ERROR', 'Query parameters must be unique.', { status: 422 });
+    }
+    query[key] = value;
+  }
+  return validateSchema(query, spec);
+}
+
+const booleanField = (value) => typeof value === 'boolean' ? null : 'Expected a boolean.';
+const nonEmptyString = (value) => typeof value === 'string' && value.trim() ? null : 'Expected a non-empty string.';
+const slipIdField = (value) => Number.isSafeInteger(value) && value > 0 ? null : 'Expected a positive integer slip ID.';
+
+function readI18nScript() {
+  return fs.readFile(path.join(PUBLIC_DIR, 'i18n.js')).catch((err) => {
+    if (err.code !== 'ENOENT') throw err;
+    return Buffer.from('// empty\n');
+  });
 }
 
 function createWindowLimiter(limitPerMinute) {
@@ -441,6 +464,28 @@ function sanitizeStaticDoctor(doc) {
   };
 }
 
+function buildSyntheticDiscoveredSources(sessionCount = 4) {
+  return [
+    {
+      id: 'claude-global', tool: 'claude-code', label: 'Claude Code global rules', format: 'claude-memory',
+      path: '~/.claude/CLAUDE.md', kind: 'file', sizeBytes: 1800, detail: 'Sample CLAUDE.md',
+    },
+    {
+      id: 'codex-global', tool: 'codex', label: 'Codex global rules', format: 'codex',
+      path: '~/.codex/AGENTS.md', kind: 'file', sizeBytes: 2400, detail: 'Sample AGENTS.md',
+    },
+    {
+      id: 'obsidian-demo', tool: 'obsidian', label: 'Engineering Notes', format: 'obsidian',
+      path: '~/Notes/Engineering', kind: 'dir', sizeBytes: 0, detail: 'Sample Obsidian vault',
+    },
+    {
+      id: 'harvest-sessions', tool: 'sessions', label: 'Past Agent Sessions (30d Harvester)', format: 'harvest',
+      path: 'local-transcripts', kind: 'sessions', sizeBytes: 0, sessionCount,
+      detail: `${sessionCount} sample sessions`,
+    },
+  ].map((item) => ({ ...item, exists: true, recommendedVault: 'engineering' }));
+}
+
 function buildStaticDatasetSnapshot({ store, profileStore, sealedStore, customSessionDirs = [], isSyntheticDemo = true }) {
   const publicCtx = { actor: 'agent', sessionId: 'static-export', harness: 'web-ui', offTheRecord: true };
   const rawVaults = store.listVaults({ includeSealed: false, sessionContext: publicCtx });
@@ -454,45 +499,41 @@ function buildStaticDatasetSnapshot({ store, profileStore, sealedStore, customSe
     .filter((v) => v.storeKind === 'text' && v.encryptionTier === 'open' && v.mode === 'read-write')
     .map((v) => v.name);
 
-  const slipsByVault = {};
   const detailsByKey = {};
 
-  for (const vName of openVaultNames) {
+  const slipsByVault = Object.fromEntries(openVaultNames.map((vName) => {
     try {
       const listed = store.listSlips({ vault: vName, state: 'active', limit: 100, ctx: publicCtx });
       const sup = store.listSlips({ vault: vName, state: 'superseded', limit: 50, ctx: publicCtx });
       const arch = store.listSlips({ vault: vName, state: 'archived', limit: 50, ctx: publicCtx });
       const allItems = [...(listed.items || []), ...(sup.items || []), ...(arch.items || [])];
-      slipsByVault[vName] = allItems;
       for (const item of allItems) {
         const detail = store.getSlip(vName, item.id, publicCtx);
         detailsByKey[`${vName}:${item.id}`] = detail;
       }
+      return [vName, allItems];
     } catch {
-      slipsByVault[vName] = [];
+      return [vName, []];
     }
-  }
+  }));
 
   const sessions = isSyntheticDemo
     ? discoverSessions({ customDirs: customSessionDirs, limit: 20, store, includeHostDirs: false, ctx: publicCtx })
     : [];
-  const sessionTimelines = {};
-  for (const s of sessions) {
+  const sessionTimelines = Object.fromEntries(sessions.map(({ sessionId }) => {
     try {
-      sessionTimelines[s.sessionId] = readSessionTimeline(s.sessionId, {
+      const timeline = readSessionTimeline(sessionId, {
         customDirs: customSessionDirs,
         store,
         includeHostDirs: false,
         ctx: publicCtx,
       });
+      return [sessionId, timeline];
     } catch (err) {
-      if (err instanceof SlipdexError) {
-        sessionTimelines[s.sessionId] = null;
-      } else {
-        throw err;
-      }
+      if (err instanceof SlipdexError) return [sessionId, null];
+      throw err;
     }
-  }
+  }));
 
   const graph = openVaultNames.length > 0
     ? store.getGraph({ vaults: openVaultNames, ctx: publicCtx })
@@ -529,12 +570,16 @@ function buildStaticDatasetSnapshot({ store, profileStore, sealedStore, customSe
   });
   const safeDoctor = sanitizeStaticDoctor(store.doctor());
   const publicStats = store.getStats({ ctx: publicCtx });
+  const { configPath: _localConfigPath, ...settings } = readSlipdexConfig({ dataDir: store.paths.dataRoot });
+  const discoveredSources = isSyntheticDemo ? buildSyntheticDiscoveredSources(sessions.length) : [];
 
   return {
     version: VERSION,
     storeFormat: STORE_FORMAT,
     demo: true,
     offTheRecord: false,
+    settings,
+    discoveredSources,
     vaults,
     sealedStatus: {
       initialized: sealedStore.hasHumanPassphrase(),
@@ -619,6 +664,7 @@ export async function startStudioServer({
   port = DEFAULT_UI_PORT,
   demo = false,
   offTheRecord: launchOffTheRecord = false,
+  env,
   customSessionDirs = [],
   writeSessionTokenPath = null,
   idleTimeoutMs = 0,
@@ -635,7 +681,7 @@ export async function startStudioServer({
   function isServerOffTheRecord(sessionId) {
     return (
       Boolean(launchOffTheRecord) ||
-      Boolean(leaseManager.isOffTheRecord(undefined, sessionId ? { sessionId } : undefined))
+      Boolean(leaseManager.isOffTheRecord(env, sessionId ? { sessionId } : undefined))
     );
   }
 
@@ -644,10 +690,11 @@ export async function startStudioServer({
     store.ensureVault('engineering', { mode: 'read-write', encryptionTier: 'open' });
   }
 
-  const [indexHtmlBuf, stylesCssBuf, appJsBuf] = await Promise.all([
+  const [indexHtmlBuf, stylesCssBuf, appJsBuf, i18nJsBuf] = await Promise.all([
     fs.readFile(path.join(PUBLIC_DIR, 'index.html')),
     fs.readFile(path.join(PUBLIC_DIR, 'styles.css')),
     fs.readFile(path.join(PUBLIC_DIR, 'app.js')),
+    readI18nScript(),
   ]);
   const faviconBuf = Buffer.from(FAVICON_SVG, 'utf8');
   const demoFallbackScriptBuf = Buffer.from('window.__SLIPDEX_STATIC_DATA__ = null;\n', 'utf8');
@@ -749,6 +796,7 @@ export async function startStudioServer({
       actor,
       sessionId,
       harness: 'web-ui',
+      env,
       offTheRecord: isServerOffTheRecord(sessionId),
     };
   }
@@ -801,6 +849,10 @@ export async function startStudioServer({
       }
       if (pathname === '/app.js') {
         sendBytes(res, 200, 'application/javascript; charset=utf-8', appJsBuf);
+        return;
+      }
+      if (pathname === '/i18n.js') {
+        sendBytes(res, 200, 'application/javascript; charset=utf-8', i18nJsBuf);
         return;
       }
       if (pathname === '/demo-data.js') {
@@ -966,6 +1018,7 @@ export async function startStudioServer({
       }
 
       const humanCtx = makeCtx('human');
+      const configOpts = { dataDir: store.paths.dataRoot, env };
 
       // GET /api/v1/bootstrap
       if (method === 'GET' && pathname === '/api/v1/bootstrap') {
@@ -974,6 +1027,7 @@ export async function startStudioServer({
           storeFormat: STORE_FORMAT,
           demo: Boolean(demo),
           offTheRecord: humanCtx.offTheRecord,
+          settings: readSlipdexConfig(configOpts),
           vaults: store.listVaults({ includeSealed: false, sessionContext: humanCtx }),
           sealedStatus: {
             initialized: sealedStore.hasHumanPassphrase(),
@@ -984,6 +1038,44 @@ export async function startStudioServer({
           leases: leaseManager.listActiveLeases(),
           doctor: store.doctor(),
         });
+        return;
+      }
+
+      if (pathname === '/api/v1/settings' && method === 'GET') {
+        validateQuery(parsedUrl.searchParams, { allowed: [] });
+        sendJson(res, 200, readSlipdexConfig(configOpts));
+        return;
+      }
+
+      if (pathname === '/api/v1/settings' && method === 'PATCH') {
+        const body = validateSchema(await readJsonBody(req, pathname), {
+          allowed: ['memoryLanguage', 'uiLanguage', 'packAutoSync', 'graphPrefs'],
+          rejectNull: true,
+          rules: {
+            memoryLanguage: nonEmptyString,
+            uiLanguage: (value) => ['en', 'tr'].includes(value) ? null : 'Expected en or tr.',
+            packAutoSync: booleanField,
+            graphPrefs: (value) => value && typeof value === 'object' && !Array.isArray(value) ? null : 'Expected an object.',
+          },
+        });
+        const settings = writeSlipdexConfig(body, { ...configOpts, offTheRecord: humanCtx.offTheRecord });
+        sendJson(res, 200, settings);
+        return;
+      }
+
+      if (pathname === '/api/v1/maintenance/clean' && method === 'POST') {
+        const body = validateSchema(await readJsonBody(req, pathname), {
+          allowed: ['scope', 'vault', 'createBackup', 'confirmReset', 'dryRun'],
+          rejectNull: true,
+          rules: {
+            scope: (value) => CLEANUP_SCOPES.includes(value) ? null : `Expected one of ${CLEANUP_SCOPES.join(', ')}.`,
+            vault: nonEmptyString,
+            createBackup: booleanField,
+            confirmReset: booleanField,
+            dryRun: booleanField,
+          },
+        });
+        sendJson(res, 200, store.cleanWorkspace({ ...body, ctx: humanCtx }));
         return;
       }
 
@@ -1761,6 +1853,70 @@ export async function startStudioServer({
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/v1/hygiene/fix') {
+        const body = validateSchema(await readJsonBody(req, pathname), {
+          allowed: ['action', 'vault', 'slipId', 'duplicateId', 'dryRun'],
+          required: ['action'],
+          rejectNull: true,
+          rules: {
+            action: (value) => HYGIENE_FIX_ACTIONS.includes(value) ? null : `Expected one of ${HYGIENE_FIX_ACTIONS.join(', ')}.`,
+            vault: nonEmptyString,
+            slipId: slipIdField,
+            duplicateId: slipIdField,
+            dryRun: booleanField,
+          },
+        });
+        sendJson(res, 200, store.applyHygieneFix({ ...body, ctx: humanCtx }));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/hygiene/prompt') {
+        const { vault } = validateQuery(parsedUrl.searchParams, { allowed: ['vault'], rules: { vault: nonEmptyString } });
+        sendJson(res, 200, store.buildHygieneAgentPrompt({ vault, ctx: humanCtx }));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/interop/discover') {
+        validateQuery(parsedUrl.searchParams, { allowed: [] });
+        if (demo) {
+          const demoSessions = discoverSessions({
+            customDirs: customSessionDirs,
+            store,
+            includeHostDirs: false,
+            limit: 40,
+          });
+          sendJson(res, 200, {
+            sources: buildSyntheticDiscoveredSources(demoSessions.length),
+            scannedAt: new Date().toISOString(),
+          });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          discoverExternalMemorySources({
+            env,
+            store,
+            includeHostDirs: allowHostSessions && !env?.SLIPDEX_HOME_OVERRIDE,
+            customDirs: customSessionDirs,
+          })
+        );
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/harvest') {
+        const body = validateSchema(await readJsonBody(req, pathname), {
+          allowed: ['since', 'dryRun'],
+          rejectNull: true,
+          rules: { since: nonEmptyString, dryRun: booleanField },
+        });
+        sendJson(res, 200, harvestSessions({
+          store, since: body.since || '30d', dryRun: Boolean(body.dryRun), ctx: humanCtx, customDirs: customSessionDirs,
+          includeHostDirs: allowHostSessions,
+        }));
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/v1/interop/import') {
         const body = validateSchema(await readJsonBody(req, pathname), {
           allowed: ['sourcePath', 'format', 'vault', 'dryRun', 'allowSecret'],
@@ -1830,7 +1986,7 @@ export async function startStudioServer({
         });
         return;
       }
-      sendProblem(
+      return sendProblem(
         res,
         500,
         'INTERNAL_SERVER_ERROR',
@@ -1885,7 +2041,7 @@ export async function startStudioServer({
   touchActivity();
 
   async function cleanupRuntimeFile() {
-    if (!runtimeFilePath) return;
+    if (!runtimeFilePath) return false;
     const target = runtimeFilePath;
     runtimeFilePath = null;
     try {
@@ -1893,9 +2049,11 @@ export async function startStudioServer({
       const existing = JSON.parse(existingRaw);
       if (existing && existing.pid === process.pid && existing.port === actualPort) {
         await fs.unlink(target);
+        return true;
       }
+      return false;
     } catch {
-      // ignore: runtime file already removed or replaced
+      return false;
     }
   }
 
@@ -2012,10 +2170,11 @@ export async function exportStaticStudio({ outDir, sourceDataDir } = {}) {
       sealedStore.close();
     }
 
-    const [indexHtml, stylesCss, appJs] = await Promise.all([
+    const [indexHtml, stylesCss, appJs, i18nJs] = await Promise.all([
       fs.readFile(path.join(PUBLIC_DIR, 'index.html'), 'utf8'),
       fs.readFile(path.join(PUBLIC_DIR, 'styles.css'), 'utf8'),
       fs.readFile(path.join(PUBLIC_DIR, 'app.js'), 'utf8'),
+      readI18nScript(),
     ]);
 
     const safeJson = JSON.stringify(snapshot).replace(/</g, '\\u003c');
@@ -2025,6 +2184,7 @@ export async function exportStaticStudio({ outDir, sourceDataDir } = {}) {
       { file: 'index.html', content: indexHtml },
       { file: 'styles.css', content: stylesCss },
       { file: 'app.js', content: appJs },
+      { file: 'i18n.js', content: i18nJs },
       { file: 'demo-data.js', content: demoDataJs },
       { file: 'favicon.svg', content: FAVICON_SVG },
       { file: '.nojekyll', content: '' },
