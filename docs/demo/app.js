@@ -82,7 +82,7 @@
   let bridgeReport = null;
 
   const graphDefaults = Object.freeze({ orbStyle: 'glass', nodeScale: 1, repulsion: 185, linkForce: 0.78,
-    labelDensity: 1, showHalos: true, showArrows: true });
+    labelDensity: 1, haloScale: 1, showHalos: true, showArrows: true });
   const prefKey = 'slipdex.studio.preferences';
   function readPrefs() {
     try {
@@ -96,7 +96,7 @@
   function normalizedGraphPrefs(value = {}) {
     const prefs = { ...graphDefaults };
     if (['glass', 'minimal', 'rings'].includes(value?.orbStyle)) prefs.orbStyle = value.orbStyle;
-    for (const [key, min, max] of [['nodeScale', .6, 1.8], ['repulsion', 40, 260], ['linkForce', .2, 2], ['labelDensity', 0, 2]]) {
+    for (const [key, min, max] of [['nodeScale', .6, 1.8], ['repulsion', 40, 260], ['linkForce', .2, 2], ['labelDensity', 0, 2], ['haloScale', .4, 2.2]]) {
       if (Number.isFinite(value?.[key])) prefs[key] = Math.max(min, Math.min(max, value[key]));
     }
     for (const key of ['showHalos', 'showArrows']) if (typeof value?.[key] === 'boolean') prefs[key] = value[key];
@@ -725,6 +725,7 @@
       slider('repulsion', 'graph.repulsion', 40, 260, 5),
       slider('linkForce', 'graph.linkPull', .2, 2, .1),
       slider('labelDensity', 'graph.labelDensity', 0, 2, 1),
+      slider('haloScale', 'graph.haloSize', .4, 2.2, .1),
       ...[['showHalos','graph.domainHalos'], ['showArrows','graph.edgeArrows']].map(([key,label]) =>
         check(key, t(label), graphPrefs[key], { change: event => setGraphPref(key, event.target.checked) })),
       el('div', { className: 'actions' }, [
@@ -934,16 +935,18 @@
       const distance = index === 0 ? 0 : 0.46 + 0.54 * Math.sqrt(index / Math.max(1, entries.length - 1));
       const x = view.width * (0.49 + Math.cos(angle) * distance * 0.4);
       const y = view.height * (0.51 + Math.sin(angle) * distance * 0.39);
-      return { domain, members, index, x, y };
+      return { domain, members, index, x, y, nodes: [], halo: null };
     });
     graphNodes = graphGroups.flatMap(group => group.members.slice().sort((a, b) => keyOf(a).localeCompare(keyOf(b))).map((slip, i) => {
       const key = keyOf(slip);
       const angle = goldenAngle * i + group.index + layoutSeed;
-      const distance = Math.min(Math.sqrt(i + 0.5) * 26, view.width * 0.22, view.height * 0.28);
-      return { key, slip, group, x: group.x + Math.cos(angle) * distance, y: group.y + Math.sin(angle) * distance,
+      const distance = Math.min(Math.sqrt(i + 0.5) * 24, view.width * 0.18, view.height * 0.24);
+      const node = { key, slip, group, x: group.x + Math.cos(angle) * distance, y: group.y + Math.sin(angle) * distance,
         vx: 0, vy: 0, neighbors: new Set(), light: 1, fixed: false,
         verified: flag(slip, 'humanVerified', 'human_verified') || flag(slip, 'legacyLocked', 'legacy_locked'),
         search: fold([titleOf(slip), slip.text, group.domain, slip.kind, ...tagsOf(slip.tags), key].join(' ')) };
+      group.nodes.push(node);
+      return node;
     }));
     const byKey = new Map(graphNodes.map(node => [node.key, node]));
     graphLinks = edges.map(edge => {
@@ -979,8 +982,8 @@
         if (n.x - toolLeft < toolBottom - n.y) n.vx -= (n.x - toolLeft) * .25;
         else n.vy += (toolBottom - n.y) * .25;
       }
-      n.vx += (n.group.x - n.x) * 0.024;
-      n.vy += (n.group.y - n.y) * 0.024;
+      n.vx += (n.group.x - n.x) * 0.044;
+      n.vy += (n.group.y - n.y) * 0.044;
       const gx = Math.floor(n.x / cell);
       const gy = Math.floor(n.y / cell);
       for (let x = gx - 1; x <= gx + 1; x++) {
@@ -992,8 +995,11 @@
             const dy = n.y - other.y || 0.01;
             const d = Math.max(1, Math.hypot(dx, dy));
             if (d >= cell) continue;
-            const overlap = Math.max(0, n.r + other.r + 14 - d);
-            const push = (graphPrefs.repulsion * 9 / (d*d + 20) * (1 - d/cell) + overlap * 0.24) / d;
+            const sameGroup = n.group === other.group;
+            const cushion = sameGroup ? 13 : 22;
+            const overlap = Math.max(0, n.r + other.r + cushion - d);
+            const repFactor = sameGroup ? 7.5 : 11;
+            const push = (graphPrefs.repulsion * repFactor / (d*d + 20) * (1 - d/cell) + overlap * 0.24) / d;
             n.vx += dx * push;
             n.vy += dy * push;
             other.vx -= dx * push;
@@ -1009,8 +1015,10 @@
       const dx = to.x - from.x;
       const dy = to.y - from.y;
       const d = Math.max(1, Math.hypot(dx, dy));
-      const rest = from.group === to.group ? 62 : 96;
-      const pull = (d - rest) * graphPrefs.linkForce * 0.009 / (d * Math.sqrt(Math.max(from.neighbors.size, to.neighbors.size)));
+      const sameGroup = from.group === to.group;
+      const rest = sameGroup ? 48 : 118;
+      const strength = sameGroup ? 0.011 : 0.0045;
+      const pull = (d - rest) * graphPrefs.linkForce * strength / (d * Math.sqrt(Math.max(from.neighbors.size, to.neighbors.size)));
       from.vx += dx * pull;
       from.vy += dy * pull;
       to.vx -= dx * pull;
@@ -1177,15 +1185,37 @@
     ctx.translate(camera.x, camera.y);
     ctx.scale(camera.scale, camera.scale);
     const isDark = document.documentElement.dataset.theme === 'dark';
-    if (graphPrefs.showHalos) {
-      for (const g of graphGroups) {
-        const r = 54 + Math.sqrt(g.members.length) * 18;
-        const halo = ctx.createRadialGradient(g.x, g.y, 0, g.x, g.y, r);
-        halo.addColorStop(0, groupColor(g.index));
-        halo.addColorStop(0.55, groupColor(g.index));
+    const hScale = graphPrefs.haloScale ?? 1;
+    for (const g of graphGroups) {
+      const items = g.nodes;
+      if (!items || !items.length) { g.halo = null; continue; }
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of items) {
+        const extent = n.r + (n.verified ? 4.5 : 0);
+        if (n.x - extent < minX) minX = n.x - extent;
+        if (n.x + extent > maxX) maxX = n.x + extent;
+        if (n.y - extent < minY) minY = n.y - extent;
+        if (n.y + extent > maxY) maxY = n.y + extent;
+      }
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      let maxDist = 0;
+      for (const n of items) {
+        const edgeDist = Math.hypot(n.x - cx, n.y - cy) + n.r + (n.verified ? 4.5 : 0);
+        if (edgeDist > maxDist) maxDist = edgeDist;
+      }
+      const innerR = Math.max(18 * hScale, maxDist + 10 * hScale);
+      const outerR = innerR + 24 * hScale;
+      g.halo = { cx, cy, innerR, outerR };
+      if (graphPrefs.showHalos) {
+        const color = groupColor(g.index);
+        const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, outerR);
+        halo.addColorStop(0, color);
+        halo.addColorStop(clamp(innerR / outerR, 0.28, 0.84), color);
         halo.addColorStop(1, 'transparent');
-        const mist = isDark ? (focused ? 0.032 : 0.068) : (focused ? 0.022 : 0.044);
-        ellipse(g.x, g.y, r, r, halo, null, mist);
+        const mist = isDark ? (focused ? 0.042 : 0.11) : (focused ? 0.028 : 0.072);
+        ellipse(cx, cy, outerR, outerR, halo, null, mist);
+        ellipse(cx, cy, innerR, innerR, null, color, isDark ? (focused ? 0.055 : 0.15) : (focused ? 0.045 : 0.12), 0.75);
       }
     }
     for (const link of graphLinks) {
@@ -1257,8 +1287,12 @@
     for (const [group, top] of domainLabels) {
       const label = group.domain;
       const w = ctx.measureText(label).width;
-      const x = clamp(top.x-w/2, (5-camera.x)/camera.scale, (view.width-camera.x-5)/camera.scale-w);
-      const y = top.y - top.r - 12/camera.scale;
+      const anchorX = group.halo && graphPrefs.showHalos ? group.halo.cx : top.x;
+      const anchorY = group.halo && graphPrefs.showHalos
+        ? Math.min(top.y - top.r - 11 / camera.scale, group.halo.cy - group.halo.innerR - 7 / camera.scale)
+        : top.y - top.r - 12 / camera.scale;
+      const x = clamp(anchorX - w / 2, (5 - camera.x) / camera.scale, (view.width - camera.x - 5) / camera.scale - w);
+      const y = clamp(anchorY, (10 - camera.y) / camera.scale, (view.height - camera.y - 10) / camera.scale);
       if (behindTools(x,y,w) || occupied.some(box => Math.abs(box.y-y)<15/camera.scale && x < box.x+box.w+4 && x+w+4 > box.x)) continue;
       occupied.push({ x, y, w });
       ctx.fillStyle = groupColor(group.index);

@@ -4217,7 +4217,7 @@ test('19. v0.4.2 Presentation-Ready: 1-click source discovery, Doctor auto-fix +
     const patchSettings = await apiReq('/api/v1/settings', {
       method: 'PATCH',
       headers: authHeaders,
-      body: JSON.stringify({ uiLanguage: 'tr', packAutoSync: false, graphPrefs: { orbStyle: 'glass', nodeScale: 1.25 } }),
+      body: JSON.stringify({ uiLanguage: 'tr', packAutoSync: false, graphPrefs: { orbStyle: 'glass', nodeScale: 1.25, haloScale: 1.4 } }),
     });
     assert.equal(patchSettings.status, 200, patchSettings.text);
     const savedSettings = parseJsonSafe(patchSettings.text);
@@ -4225,6 +4225,7 @@ test('19. v0.4.2 Presentation-Ready: 1-click source discovery, Doctor auto-fix +
     assert.equal(savedSettings.packAutoSync, false);
     assert.equal(savedSettings.memoryLanguage, 'en', 'PATCH settings must preserve untouched memoryLanguage');
     assert.equal(savedSettings.graphPrefs.orbStyle, 'glass');
+    assert.equal(savedSettings.graphPrefs.haloScale, 1.4);
 
     // OTR must block PATCH /api/v1/settings
     const otrOn = await apiReq('/api/v1/session/off-the-record', {

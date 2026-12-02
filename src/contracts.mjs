@@ -332,6 +332,7 @@ const GRAPH_PREF_RULES = Object.freeze({
   repulsion: (value) => Number.isFinite(value) && value >= 40 && value <= 260,
   linkForce: (value) => Number.isFinite(value) && value >= 0.2 && value <= 2,
   labelDensity: (value) => Number.isFinite(value) && value >= 0 && value <= 2,
+  haloScale: (value) => Number.isFinite(value) && value >= 0.4 && value <= 2.2,
   showHalos: (value) => typeof value === 'boolean',
   showArrows: (value) => typeof value === 'boolean',
 });
