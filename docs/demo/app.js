@@ -137,6 +137,43 @@
     }
   }
 
+  function renderLanguageSwitcher() {
+    const langBox = $('lang-switcher');
+    if (!langBox) return;
+    const supported = Array.isArray(window.__SLIPDEX_I18N__?.supported) && window.__SLIPDEX_I18N__.supported.length
+      ? window.__SLIPDEX_I18N__.supported
+      : ['en', 'tr'];
+    const activeCode = supported.includes(uiLang) ? uiLang : supported[0];
+    const others = supported.filter((code) => code !== activeCode);
+    const makeBtn = (code, isCurrent) => el('button', {
+      type: 'button',
+      className: isCurrent ? 'lang-current' : '',
+      lang: code,
+      text: code.toUpperCase(),
+      'data-language': code,
+      'aria-pressed': String(isCurrent),
+      onclick: (event) => {
+        event.stopPropagation();
+        const isOpen = langBox.dataset.open === 'true';
+        if (isCurrent && !isOpen) {
+          delete langBox.dataset.picked;
+          langBox.dataset.open = 'true';
+          return;
+        }
+        if (!isCurrent) setLanguage(code);
+        langBox.dataset.open = 'false';
+        langBox.dataset.picked = 'true';
+        event.currentTarget.blur();
+      },
+    });
+    langBox.replaceChildren(
+      makeBtn(activeCode, true),
+      el('span', { className: 'lang-tray' }, [
+        el('span', { className: 'lang-tray-inner' }, others.map((code) => makeBtn(code, false))),
+      ]),
+    );
+  }
+
   function applyAppearance() {
     const root = document.documentElement;
     root.lang = uiLang;
@@ -149,9 +186,7 @@
     $('rail-toggle').title = label + ' [';
     $('rail-toggle').setAttribute('aria-label', label);
     $('rail-toggle').setAttribute('aria-expanded', String(!collapsed));
-    for (const pill of document.querySelectorAll('[data-language]')) {
-      pill.setAttribute('aria-pressed', String(pill.dataset.language === uiLang));
-    }
+    renderLanguageSwitcher();
     const dark = root.dataset.theme === 'dark';
     $('theme-button').setAttribute('aria-label', t(dark ? 'masthead.switchLight' : 'masthead.switchDark'));
     $('theme-button').setAttribute('aria-pressed', String(dark));
@@ -701,7 +736,7 @@
   function setGraphPref(key, value) {
     graphPrefs = { ...graphPrefs, [key]: value };
     rememberPrefs({ graphPrefs }, true);
-    if (['nodeScale', 'repulsion', 'linkForce'].includes(key)) {
+    if (['nodeScale', 'repulsion', 'linkForce', 'haloScale'].includes(key)) {
       for (const n of graphNodes) n.r = radius(n);
       heatGraph();
     }
@@ -874,6 +909,7 @@
   let packedNodes = new Set();
   let mini = null;
   let hover = null;
+  let hoverGroup = null;
   let graphSelection = null;
   let dragging = null;
   let graphFrame = 0;
@@ -919,6 +955,53 @@
     rebuildGraph();
   }
 
+  function computeGroupHalos() {
+    const hScale = graphPrefs.haloScale ?? 1;
+    for (const g of graphGroups) {
+      const items = g.nodes;
+      if (!items || !items.length) { g.halo = null; continue; }
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const n of items) {
+        const extent = n.r + (n.verified ? 4.5 : 0);
+        if (n.x - extent < minX) minX = n.x - extent;
+        if (n.x + extent > maxX) maxX = n.x + extent;
+        if (n.y - extent < minY) minY = n.y - extent;
+        if (n.y + extent > maxY) maxY = n.y + extent;
+      }
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      let maxDist = 0;
+      for (const n of items) {
+        const edgeDist = Math.hypot(n.x - cx, n.y - cy) + n.r + (n.verified ? 4.5 : 0);
+        if (edgeDist > maxDist) maxDist = edgeDist;
+      }
+      const innerR = Math.max(18 * hScale, maxDist + 10 * hScale);
+      const outerR = innerR + 22 * hScale;
+      g.halo = { cx, cy, innerR, outerR };
+    }
+  }
+
+  function graphWorldBounds() {
+    if (!graphNodes.length) return { minX: 0, maxX: view.width || 1, minY: 0, maxY: view.height || 1 };
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const g of graphGroups) {
+      if (!g.halo) continue;
+      const pad = graphPrefs.showHalos ? g.halo.outerR : g.halo.innerR;
+      minX = Math.min(minX, g.halo.cx - pad);
+      maxX = Math.max(maxX, g.halo.cx + pad);
+      minY = Math.min(minY, g.halo.cy - pad - 18);
+      maxY = Math.max(maxY, g.halo.cy + pad);
+    }
+    for (const n of graphNodes) {
+      minX = Math.min(minX, n.x - n.r - 12);
+      maxX = Math.max(maxX, n.x + n.r + 12);
+      minY = Math.min(minY, n.y - n.r - 16);
+      maxY = Math.max(maxY, n.y + n.r + 12);
+    }
+    if (!Number.isFinite(minX)) return { minX: 0, maxX: view.width || 1, minY: 0, maxY: view.height || 1 };
+    return { minX, maxX, minY, maxY };
+  }
+
   function rebuildGraph() {
     if (!view.width) return;
     const { nodes, edges } = graphSlice();
@@ -930,17 +1013,47 @@
     }
     const goldenAngle = Math.PI * (3 - Math.sqrt(5));
     const entries = [...domains].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+    const centerX = view.width * 0.5;
+    const centerY = view.height * 0.5;
+    const hScale = graphPrefs.haloScale ?? 1;
+    const baseSpread = Math.max(Math.min(view.width, view.height) * 0.34, Math.sqrt(entries.length) * 66);
     graphGroups = entries.map(([domain, members], index) => {
       const angle = index * goldenAngle + 0.32 + layoutSeed;
-      const distance = index === 0 ? 0 : 0.46 + 0.54 * Math.sqrt(index / Math.max(1, entries.length - 1));
-      const x = view.width * (0.49 + Math.cos(angle) * distance * 0.4);
-      const y = view.height * (0.51 + Math.sin(angle) * distance * 0.39);
-      return { domain, members, index, x, y, nodes: [], halo: null };
+      const estR = Math.max(24 * hScale, Math.sqrt(members.length) * 20 + 18 * hScale);
+      const distance = index === 0 ? 0 : (0.45 + 0.65 * Math.sqrt(index / Math.max(1, entries.length - 1))) * baseSpread;
+      const x = centerX + Math.cos(angle) * distance * 1.15;
+      const y = centerY + Math.sin(angle) * distance * 0.88;
+      return { domain, members, index, x, y, estR, nodes: [], halo: null };
     });
+    // Pre-relax domain centers so multi-domain graphs begin with zero nebula overlap
+    for (let iter = 0; iter < 36; iter++) {
+      let moved = false;
+      for (let i = 0; i < graphGroups.length; i++) {
+        const a = graphGroups[i];
+        for (let j = i + 1; j < graphGroups.length; j++) {
+          const b = graphGroups[j];
+          const dx = b.x - a.x || 0.01;
+          const dy = b.y - a.y || 0.01;
+          const d = Math.hypot(dx, dy);
+          const minDist = a.estR + b.estR + 34;
+          if (d < minDist) {
+            const push = (minDist - d) * 0.52;
+            const nx = dx / d;
+            const ny = dy / d;
+            a.x -= nx * push;
+            a.y -= ny * push;
+            b.x += nx * push;
+            b.y += ny * push;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
     graphNodes = graphGroups.flatMap(group => group.members.slice().sort((a, b) => keyOf(a).localeCompare(keyOf(b))).map((slip, i) => {
       const key = keyOf(slip);
       const angle = goldenAngle * i + group.index + layoutSeed;
-      const distance = Math.min(Math.sqrt(i + 0.5) * 24, view.width * 0.18, view.height * 0.24);
+      const distance = Math.sqrt(i + 0.45) * 18;
       const node = { key, slip, group, x: group.x + Math.cos(angle) * distance, y: group.y + Math.sin(angle) * distance,
         vx: 0, vy: 0, neighbors: new Set(), light: 1, fixed: false,
         verified: flag(slip, 'humanVerified', 'human_verified') || flag(slip, 'legacyLocked', 'legacy_locked'),
@@ -958,9 +1071,16 @@
     });
     for (const node of graphNodes) node.r = radius(node);
     hover = null;
+    hoverGroup = null;
     dragging = null;
     graphSelection = byKey.get(graphSelection?.key) || null;
     updatePackedNodes();
+    computeGroupHalos();
+    // Run brief settle ticks up front so initial camera framing matches settled non-overlapping nebulas
+    cooling = 1;
+    for (let step = 0; step < 24; step++) integrateGraph(1 / 60);
+    computeGroupHalos();
+    fitGraph(true);
     renderReadout();
     heatGraph();
   }
@@ -976,14 +1096,8 @@
     const grid = new Map();
     const cell = Math.max(64, Math.sqrt(graphPrefs.repulsion) * 6);
     for (const n of graphNodes) {
-      const toolLeft = view.width - 52 - n.r;
-      const toolBottom = 172 + n.r;
-      if (n.x > toolLeft && n.y < toolBottom) {
-        if (n.x - toolLeft < toolBottom - n.y) n.vx -= (n.x - toolLeft) * .25;
-        else n.vy += (toolBottom - n.y) * .25;
-      }
-      n.vx += (n.group.x - n.x) * 0.044;
-      n.vy += (n.group.y - n.y) * 0.044;
+      n.vx += (n.group.x - n.x) * 0.048;
+      n.vy += (n.group.y - n.y) * 0.048;
       const gx = Math.floor(n.x / cell);
       const gy = Math.floor(n.y / cell);
       for (let x = gx - 1; x <= gx + 1; x++) {
@@ -998,7 +1112,7 @@
             const sameGroup = n.group === other.group;
             const cushion = sameGroup ? 13 : 22;
             const overlap = Math.max(0, n.r + other.r + cushion - d);
-            const repFactor = sameGroup ? 7.5 : 11;
+            const repFactor = sameGroup ? 7.2 : 10.5;
             const push = (graphPrefs.repulsion * repFactor / (d*d + 20) * (1 - d/cell) + overlap * 0.24) / d;
             n.vx += dx * push;
             n.vy += dy * push;
@@ -1016,8 +1130,8 @@
       const dy = to.y - from.y;
       const d = Math.max(1, Math.hypot(dx, dy));
       const sameGroup = from.group === to.group;
-      const rest = sameGroup ? 48 : 118;
-      const strength = sameGroup ? 0.011 : 0.0045;
+      const rest = sameGroup ? 44 : 130;
+      const strength = sameGroup ? 0.012 : 0.0032;
       const pull = (d - rest) * graphPrefs.linkForce * strength / (d * Math.sqrt(Math.max(from.neighbors.size, to.neighbors.size)));
       from.vx += dx * pull;
       from.vy += dy * pull;
@@ -1029,12 +1143,46 @@
       if (n.fixed) { n.vx = n.vy = 0; continue; }
       n.vx *= 0.74 * cooling;
       n.vy *= 0.74 * cooling;
-      const pad = n.r + 9;
-      const x = clamp(n.x + n.vx, pad, view.width - pad);
-      const y = clamp(n.y + n.vy, pad, view.height - pad);
-      energy = Math.max(energy, (x-n.x)**2 + (y-n.y)**2);
-      n.x = x;
-      n.y = y;
+      energy = Math.max(energy, n.vx * n.vx + n.vy * n.vy);
+      n.x += n.vx;
+      n.y += n.vy;
+    }
+    // Pairwise nebula-to-nebula collision separation so domain nebulas never overlap
+    computeGroupHalos();
+    const draggedGroup = dragging?.group || null;
+    for (let i = 0; i < graphGroups.length; i++) {
+      const a = graphGroups[i];
+      if (!a.halo) continue;
+      for (let j = i + 1; j < graphGroups.length; j++) {
+        const b = graphGroups[j];
+        if (!b.halo) continue;
+        const dx = b.halo.cx - a.halo.cx || 0.01;
+        const dy = b.halo.cy - a.halo.cy || 0.01;
+        const d = Math.max(1, Math.hypot(dx, dy));
+        const minDist = a.halo.innerR + b.halo.innerR + 28;
+        if (d >= minDist) continue;
+        const overlap = (minDist - d) * 0.45;
+        const nx = dx / d;
+        const ny = dy / d;
+        const aShare = draggedGroup === a ? 0 : (draggedGroup === b ? 1 : 0.5);
+        const bShare = 1 - aShare;
+        if (aShare > 0) {
+          const sx = -nx * overlap * aShare;
+          const sy = -ny * overlap * aShare;
+          a.x += sx;
+          a.y += sy;
+          for (const n of a.nodes) if (!n.fixed) { n.x += sx; n.y += sy; }
+          energy = Math.max(energy, sx * sx + sy * sy);
+        }
+        if (bShare > 0) {
+          const sx = nx * overlap * bShare;
+          const sy = ny * overlap * bShare;
+          b.x += sx;
+          b.y += sy;
+          for (const n of b.nodes) if (!n.fixed) { n.x += sx; n.y += sy; }
+          energy = Math.max(energy, sx * sx + sy * sy);
+        }
+      }
     }
     cooling *= Math.exp(-3.1 * dt);
     simulating = !motionReduced() && energy >= 0.04;
@@ -1185,38 +1333,24 @@
     ctx.translate(camera.x, camera.y);
     ctx.scale(camera.scale, camera.scale);
     const isDark = document.documentElement.dataset.theme === 'dark';
-    const hScale = graphPrefs.haloScale ?? 1;
+    computeGroupHalos();
     for (const g of graphGroups) {
-      const items = g.nodes;
-      if (!items || !items.length) { g.halo = null; continue; }
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (const n of items) {
-        const extent = n.r + (n.verified ? 4.5 : 0);
-        if (n.x - extent < minX) minX = n.x - extent;
-        if (n.x + extent > maxX) maxX = n.x + extent;
-        if (n.y - extent < minY) minY = n.y - extent;
-        if (n.y + extent > maxY) maxY = n.y + extent;
-      }
-      const cx = (minX + maxX) * 0.5;
-      const cy = (minY + maxY) * 0.5;
-      let maxDist = 0;
-      for (const n of items) {
-        const edgeDist = Math.hypot(n.x - cx, n.y - cy) + n.r + (n.verified ? 4.5 : 0);
-        if (edgeDist > maxDist) maxDist = edgeDist;
-      }
-      const innerR = Math.max(18 * hScale, maxDist + 10 * hScale);
-      const outerR = innerR + 24 * hScale;
-      g.halo = { cx, cy, innerR, outerR };
-      if (graphPrefs.showHalos) {
-        const color = groupColor(g.index);
-        const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, outerR);
-        halo.addColorStop(0, color);
-        halo.addColorStop(clamp(innerR / outerR, 0.28, 0.84), color);
-        halo.addColorStop(1, 'transparent');
-        const mist = isDark ? (focused ? 0.042 : 0.11) : (focused ? 0.028 : 0.072);
-        ellipse(cx, cy, outerR, outerR, halo, null, mist);
-        ellipse(cx, cy, innerR, innerR, null, color, isDark ? (focused ? 0.055 : 0.15) : (focused ? 0.045 : 0.12), 0.75);
-      }
+      if (!g.halo || !graphPrefs.showHalos) continue;
+      const { cx, cy, innerR, outerR } = g.halo;
+      const color = groupColor(g.index);
+      const activeNebula = dragging?.group === g || (!hover && hoverGroup === g);
+      const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, outerR);
+      halo.addColorStop(0, color);
+      halo.addColorStop(clamp(innerR / outerR, 0.28, 0.84), color);
+      halo.addColorStop(1, 'transparent');
+      const mist = isDark
+        ? (activeNebula ? 0.16 : focused ? 0.042 : 0.105)
+        : (activeNebula ? 0.11 : focused ? 0.028 : 0.068);
+      ellipse(cx, cy, outerR, outerR, halo, null, mist);
+      const rimAlpha = isDark
+        ? (activeNebula ? 0.36 : focused ? 0.055 : 0.15)
+        : (activeNebula ? 0.28 : focused ? 0.045 : 0.12);
+      ellipse(cx, cy, innerR, innerR, null, color, rimAlpha, activeNebula ? 1.15 : 0.75);
     }
     for (const link of graphLinks) {
       link.light = ease(link.light, focused && ((spotlight.has(link.from) && spotlight.has(link.to)) || matches.has(link.from) || matches.has(link.to)) ? 1 : 0);
@@ -1291,8 +1425,8 @@
       const anchorY = group.halo && graphPrefs.showHalos
         ? Math.min(top.y - top.r - 11 / camera.scale, group.halo.cy - group.halo.innerR - 7 / camera.scale)
         : top.y - top.r - 12 / camera.scale;
-      const x = clamp(anchorX - w / 2, (5 - camera.x) / camera.scale, (view.width - camera.x - 5) / camera.scale - w);
-      const y = clamp(anchorY, (10 - camera.y) / camera.scale, (view.height - camera.y - 10) / camera.scale);
+      const x = anchorX - w / 2;
+      const y = anchorY;
       if (behindTools(x,y,w) || occupied.some(box => Math.abs(box.y-y)<15/camera.scale && x < box.x+box.w+4 && x+w+4 > box.x)) continue;
       occupied.push({ x, y, w });
       ctx.fillStyle = groupColor(group.index);
@@ -1325,9 +1459,12 @@
     const height = width * 0.62;
     const x = view.width - width - 12;
     const y = view.height - height - 12;
-    const fit = Math.min((width - 12) / view.width, (height - 11) / view.height);
-    const ox = x + (width - view.width * fit) / 2;
-    const oy = y + (height - view.height * fit) / 2;
+    const bounds = graphWorldBounds();
+    const bw = Math.max(1, bounds.maxX - bounds.minX);
+    const bh = Math.max(1, bounds.maxY - bounds.minY);
+    const fit = Math.min((width - 12) / bw, (height - 11) / bh);
+    const ox = x + (width - bw * fit) / 2 - bounds.minX * fit;
+    const oy = y + (height - bh * fit) / 2 - bounds.minY * fit;
     mini = { x, y, width, height, fit, ox, oy };
     ctx.fillStyle = graphColors.paper;
     ctx.strokeStyle = graphColors.line;
@@ -1362,6 +1499,18 @@
     return graphNodes.findLast((node) => Math.hypot(node.x - position.x, node.y - position.y) <= node.r + Math.max(3, 9 / camera.scale)) || null;
   }
 
+  function groupAt(p) {
+    if (!graphPrefs.showHalos) return null;
+    const position = world(p);
+    let best = null;
+    for (const g of graphGroups) {
+      if (!g.halo) continue;
+      const dist = Math.hypot(position.x - g.halo.cx, position.y - g.halo.cy);
+      if (dist <= g.halo.innerR + 6 && (!best || g.halo.innerR < best.halo.innerR)) best = g;
+    }
+    return best;
+  }
+
   function renderReadout() {
     const node = hover || graphSelection;
     focusGraph();
@@ -1382,14 +1531,32 @@
   function zoomAt(factor, at = { x: view.width / 2, y: view.height / 2 }) {
     const start = world(at);
     zoomAnchor = { ...at, worldX: start.x, worldY: start.y };
-    zoom.target = clamp(zoom.target * factor, 0.52, 4.5);
+    zoom.target = clamp(zoom.target * factor, 0.28, 4.5);
     requestGraph();
   }
 
-  function fitGraph() {
-    pan.x = pan.y = 0;
-    zoom.target = 1;
+  function fitGraph(instant = false) {
+    computeGroupHalos();
+    const bounds = graphWorldBounds();
+    const bw = Math.max(1, bounds.maxX - bounds.minX);
+    const bh = Math.max(1, bounds.maxY - bounds.minY);
+    const availW = Math.max(120, view.width - 72);
+    const availH = Math.max(120, view.height - 40);
+    const targetScale = clamp(Math.min(availW / bw, availH / bh), 0.3, 1.08);
+    const midX = (bounds.minX + bounds.maxX) * 0.5;
+    const midY = (bounds.minY + bounds.maxY) * 0.5;
+    const targetPanX = (view.width * 0.5 - midX) * targetScale;
+    const targetPanY = (view.height * 0.5 - midY) * targetScale;
+    pan.x = targetPanX;
+    pan.y = targetPanY;
     zoomAnchor = null;
+    if (instant) {
+      zoom.snap(targetScale);
+      panX.snap(targetPanX);
+      panY.snap(targetPanY);
+    } else {
+      zoom.target = targetScale;
+    }
     requestGraph();
   }
 
@@ -1400,7 +1567,7 @@
     document.fonts?.ready.then(requestGraph);
     $('zoom-in').addEventListener('click', () => zoomAt(1.25));
     $('zoom-out').addEventListener('click', () => zoomAt(0.8));
-    $('zoom-reset').addEventListener('click', fitGraph);
+    $('zoom-reset').addEventListener('click', () => fitGraph(false));
     canvas.addEventListener('wheel', (event) => {
       const intentionalZoom = event.ctrlKey || event.metaKey || document.activeElement === canvas || zoom.value !== 1 || hover !== null;
       if (!intentionalZoom && window.innerWidth <= 899) return;
@@ -1419,7 +1586,21 @@
         return;
       }
       canvas.setPointerCapture(event.pointerId);
-      dragging = { id: event.pointerId, p, node: nodeAt(p), x: pan.x, y: pan.y, moved: false };
+      const hitNode = nodeAt(p);
+      const hitGroup = hitNode ? null : groupAt(p);
+      dragging = {
+        id: event.pointerId,
+        p,
+        node: hitNode,
+        group: hitGroup,
+        startWorld: world(p),
+        gx: hitGroup ? hitGroup.x : 0,
+        gy: hitGroup ? hitGroup.y : 0,
+        groupNodes: hitGroup ? hitGroup.nodes.map((n) => ({ node: n, x: n.x, y: n.y })) : null,
+        x: pan.x,
+        y: pan.y,
+        moved: false,
+      };
       zoomAnchor = null;
       zoom.snap(zoom.value);
       canvas.dataset.dragging = 'true';
@@ -1435,6 +1616,18 @@
           const position = world(p);
           Object.assign(dragging.node, position, { fixed: true });
           heatGraph();
+        } else if (dragging.group) {
+          const curWorld = world(p);
+          const wdx = curWorld.x - dragging.startWorld.x;
+          const wdy = curWorld.y - dragging.startWorld.y;
+          dragging.group.x = dragging.gx + wdx;
+          dragging.group.y = dragging.gy + wdy;
+          for (const item of dragging.groupNodes) {
+            item.node.x = item.x + wdx;
+            item.node.y = item.y + wdy;
+            item.node.fixed = true;
+          }
+          heatGraph();
         } else {
           pan.x = dragging.x + dx;
           pan.y = dragging.y + dy;
@@ -1443,8 +1636,10 @@
         return;
       }
       const next = nodeAt(p);
-      if (next === hover) return;
+      const nextGroup = next ? null : groupAt(p);
+      if (next === hover && nextGroup === hoverGroup) return;
       hover = next;
+      hoverGroup = nextGroup;
       canvas.dataset.hover = String(Boolean(hover));
       renderReadout();
       requestGraph();
@@ -1453,6 +1648,10 @@
       if (dragging?.id !== event.pointerId) return;
       if (!dragging.moved && event.type === 'pointerup') graphSelection = dragging.node;
       if (dragging.node && dragging.moved) { dragging.node.fixed = false; heatGraph(); }
+      if (dragging.group && dragging.moved) {
+        for (const item of dragging.groupNodes) item.node.fixed = false;
+        heatGraph();
+      }
       dragging = null;
       delete canvas.dataset.dragging;
       renderReadout();
@@ -1461,6 +1660,7 @@
     for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(name, endPan);
     canvas.addEventListener('pointerleave', () => {
       hover = null;
+      hoverGroup = null;
       delete canvas.dataset.hover;
       renderReadout();
       requestGraph();
@@ -3303,8 +3503,19 @@
     $('boot-loader').firstElementChild.textContent = t('masthead.loading');
     applyAppearance();
     buildNav();
-    for (const pill of document.querySelectorAll('[data-language]')) {
-      pill.addEventListener('click', () => setLanguage(pill.dataset.language));
+    const langBox = $('lang-switcher');
+    if (langBox) {
+      renderLanguageSwitcher();
+      langBox.addEventListener('pointerleave', () => {
+        delete langBox.dataset.picked;
+        langBox.dataset.open = 'false';
+      });
+      document.addEventListener('pointerdown', (event) => {
+        if (!event.target.closest('#lang-switcher')) {
+          langBox.dataset.open = 'false';
+          delete langBox.dataset.picked;
+        }
+      });
     }
     $('rail-toggle').addEventListener('click', () => setCompact(!preferences.compactSidebar));
     $('graph-settings-toggle').replaceChildren(icon('settings', 17));
