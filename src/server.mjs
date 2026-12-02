@@ -623,6 +623,20 @@ export function openBrowserSafe(launchUrl) {
   try {
     if (process.platform === 'win32') {
       const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+      const SAFE_WIN_START_URL_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}(?:\/[A-Za-z0-9._~/-]*)?$/;
+      if (SAFE_WIN_START_URL_RE.test(launchUrl)) {
+        const cmdCandidate = path.join(systemRoot, 'System32', 'cmd.exe');
+        const cmdExecutable = existsSync(cmdCandidate) ? cmdCandidate : 'cmd.exe';
+        const child = spawn(cmdExecutable, ['/d', '/c', 'start', '', launchUrl], {
+          shell: false,
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        child.on?.('error', () => {});
+        child.unref();
+        return true;
+      }
       const psCandidate = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       const psExecutable = existsSync(psCandidate) ? psCandidate : 'powershell.exe';
       const child = spawn(psExecutable, [

@@ -548,15 +548,15 @@ function resolveDefaultShortcutDirs({ platform, shortcutDir, homeOverride, env =
   return [macApps];
 }
 
-function escapeVbsString(val) {
+function validateBatchToken(val) {
   const s = String(val);
-  if (/[\0\r\n]/.test(s)) {
-    throw new SlipdexError('INVALID_LAUNCHER_ARG', 'Control characters are forbidden in launcher arguments.', {
+  if (/[%!"^&|<>\r\n\0]/.test(s)) {
+    throw new SlipdexError('INVALID_LAUNCHER_ARG', 'Batch metacharacters are forbidden in launcher arguments.', {
       status: 422,
       exitCode: 2,
     });
   }
-  return s.replace(/"/g, '""');
+  return s;
 }
 
 function escapePosixSingleQuote(val) {
@@ -581,16 +581,13 @@ function createMinimalShllinkStub(targetPath, iconPath) {
   return Buffer.concat([header, meta]);
 }
 
-function writeWindowsShortcut({ lnkPath, vbsPath, icoPath, workingDir }) {
+function writeWindowsShortcut({ lnkPath, cmdPath, icoPath, workingDir }) {
   if (process.platform === 'win32') {
-    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-    const wscriptCandidate = path.join(systemRoot, 'System32', 'wscript.exe');
-    const wscriptPath = fs.existsSync(wscriptCandidate) ? wscriptCandidate : 'wscript.exe';
     const psScript = [
       '$ws = New-Object -ComObject WScript.Shell',
       '$sc = $ws.CreateShortcut($env:SLIPDEX_LNK_PATH)',
-      '$sc.TargetPath = $env:SLIPDEX_WSH_PATH',
-      '$sc.Arguments = (\'"\' + $env:SLIPDEX_VBS_PATH + \'"\')',
+      '$sc.TargetPath = $env:SLIPDEX_CMD_PATH',
+      '$sc.Arguments = \'\'',
       '$sc.WorkingDirectory = $env:SLIPDEX_WORK_DIR',
       '$sc.IconLocation = ($env:SLIPDEX_ICO_PATH + \',0\')',
       '$sc.WindowStyle = 7',
@@ -605,15 +602,14 @@ function writeWindowsShortcut({ lnkPath, vbsPath, icoPath, workingDir }) {
       env: {
         ...process.env,
         SLIPDEX_LNK_PATH: lnkPath,
-        SLIPDEX_WSH_PATH: wscriptPath,
-        SLIPDEX_VBS_PATH: vbsPath,
+        SLIPDEX_CMD_PATH: cmdPath,
         SLIPDEX_WORK_DIR: workingDir,
         SLIPDEX_ICO_PATH: icoPath,
       },
     });
     return;
   }
-  atomicWriteBuffer(lnkPath, createMinimalShllinkStub(vbsPath, icoPath), 0o644);
+  atomicWriteBuffer(lnkPath, createMinimalShllinkStub(cmdPath, icoPath), 0o644);
 }
 
 /**
@@ -635,6 +631,11 @@ export function installDesktopLauncher({
   env = process.env,
 } = {}) {
   const platform = resolvePlatform(platformOverride);
+  if (platform === 'win32') {
+    for (const token of [nodeExecPath, slipdexBinPath, dataDir, dbPath, idleTimeout, port]) {
+      if (token !== undefined) validateBatchToken(token);
+    }
+  }
   const idleTimeoutMs = parseIdleTimeoutMs(idleTimeout, 1_800_000);
   const idleArg = formatIdleTimeoutArg(idleTimeoutMs);
   const resolvedPort = port !== undefined ? Number(port) : undefined;
@@ -664,8 +665,12 @@ export function installDesktopLauncher({
 
   if (platform === 'win32') {
     const icoPath = path.join(launcherDir, 'slipdex.ico');
-    const vbsPath = path.join(launcherDir, 'slipdex-studio.vbs');
-    launcherFiles.push(icoPath, vbsPath);
+    const cmdPath = path.join(launcherDir, 'slipdex-studio.cmd');
+    const batchArgs = ['desktop', 'open', ...cliArgs.slice(2)];
+    [nodeExecPath, slipdexBinPath, cmdPath, ...batchArgs].forEach(validateBatchToken);
+    const commandParts = [`"${nodeExecPath}"`, `"${slipdexBinPath}"`, ...batchArgs.map((token, index) =>
+      ['--data-dir', '--db'].includes(batchArgs[index - 1]) ? `"${token}"` : token)];
+    launcherFiles.push(icoPath, cmdPath);
     for (const dir of targetDirs) {
       shortcutPaths.push(path.join(dir, 'Slipdex Studio.lnk'));
     }
@@ -674,20 +679,19 @@ export function installDesktopLauncher({
       fs.mkdirSync(launcherDir, { recursive: true, mode: 0o700 });
       atomicWriteBuffer(icoPath, getBrandAssetBuffer('ico'), 0o600);
 
-      const vbsParts = [nodeExecPath, slipdexBinPath, ...cliArgs].map((tok) => `""${escapeVbsString(tok)}""`);
-      const vbsContent = [
-        'Option Explicit',
-        'Dim shell, cmd',
-        'Set shell = CreateObject("WScript.Shell")',
-        `cmd = "${vbsParts.join(' ')}"`,
-        'shell.Run cmd, 0, False',
+      const cmdContent = [
+        '@echo off',
+        'setlocal',
+        commandParts.join(' '),
+        'exit /b %ERRORLEVEL%',
         '',
       ].join('\r\n');
-      atomicWriteBuffer(vbsPath, Buffer.from(vbsContent, 'utf8'), 0o600);
+      atomicWriteBuffer(cmdPath, Buffer.from(cmdContent, 'utf8'), 0o600);
 
       for (const lnkPath of shortcutPaths) {
-        writeWindowsShortcut({ lnkPath, vbsPath, icoPath, workingDir: launcherDir });
+        writeWindowsShortcut({ lnkPath, cmdPath, icoPath, workingDir: launcherDir });
       }
+      fs.rmSync(path.join(launcherDir, 'slipdex-studio.vbs'), { force: true });
     }
   } else if (platform === 'linux') {
     const pngPath = path.join(launcherDir, 'icon-512.png');

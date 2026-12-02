@@ -50,7 +50,7 @@ function loopbackRequest(port, reqPath, { method = 'GET', headers = {}, body = n
   });
 }
 
-test('Windows browser launch validates loopback, attaches error handler, and passes intact URL via env', (t) => {
+test('Windows browser launch validates loopback and safely selects cmd or PowerShell', (t) => {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', { value: 'win32' });
   const calls = [];
@@ -69,10 +69,16 @@ test('Windows browser launch validates loopback, attaches error handler, and pas
       assert.equal(openBrowserSafe(url), false, url);
     }
     assert.equal(calls.length, 0);
+    const cleanUrl = 'http://127.0.0.1:4377/launch/Abc_012-xyz';
+    assert.equal(openBrowserSafe(cleanUrl), true);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0][0], /(?:^|\\)cmd\.exe$/i);
+    assert.deepEqual(calls[0][1], ['/d', '/c', 'start', '', cleanUrl]);
+    assert.deepEqual(calls[0][2], { shell: false, detached: true, windowsHide: true, stdio: 'ignore' });
     const url = 'http://127.0.0.1:4377/#code=launch-code&literal=$();quote=\'value\'';
     assert.equal(openBrowserSafe(url), true);
-    assert.equal(calls.length, 1);
-    const [command, args, options] = calls[0];
+    assert.equal(calls.length, 2);
+    const [command, args, options] = calls[1];
     assert.match(command, /(?:^|\\)powershell\.exe$/i);
     assert.deepEqual(args, ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Start-Process -FilePath $env:SLIPDEX_LAUNCH_URL']);
     assert.equal(options.shell, false);
@@ -80,8 +86,17 @@ test('Windows browser launch validates loopback, attaches error handler, and pas
     assert.equal(options.windowsHide, true);
     assert.equal(options.stdio, 'ignore');
     assert.deepEqual(options.env, { ...process.env, SLIPDEX_LAUNCH_URL: url });
-    assert.equal(errorHandlers, 1, 'must attach async error handler so missing binary never crashes Studio');
-    assert.equal(unrefs, 1);
+    assert.equal(errorHandlers, 2, 'must attach async error handler so missing binary never crashes Studio');
+    assert.equal(unrefs, 2);
+    for (const suffix of ['?q=test', '#code=test', '&', '|', '<', '>', '^', '%PATH%', '"', "'", ';', '$', ' ', '\r', '\n']) {
+      const specialUrl = `http://127.0.0.1:4377/launch/token${suffix}`;
+      assert.equal(openBrowserSafe(specialUrl), true);
+      const [fallback, fallbackArgs, fallbackOptions] = calls.at(-1);
+      assert.match(fallback, /(?:^|\\)powershell\.exe$/i);
+      assert.deepEqual(fallbackArgs, args);
+      assert.equal(fallbackOptions.env.SLIPDEX_LAUNCH_URL, specialUrl);
+      assert.equal(fallbackOptions.shell, false);
+    }
   } finally {
     Object.defineProperty(process, 'platform', platform);
     t.mock.restoreAll();

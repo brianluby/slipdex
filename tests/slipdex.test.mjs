@@ -2043,6 +2043,45 @@ function makeCleanHumanEnv(extra = {}) {
   return { ...clean, ...extra };
 }
 
+test('Windows desktop launcher rejects batch metacharacters before writing files', () => {
+  const tmp = makeTempDir('slipdex-batch-validation-');
+  try {
+    for (const field of ['nodeExecPath', 'slipdexBinPath', 'dataDir', 'dbPath', 'idleTimeout', 'port']) {
+      for (const char of ['%', '!', '"', '^', '&', '|', '<', '>', '\r', '\n', '\0']) {
+        assert.throws(() => installDesktopLauncher({
+          platform: 'win32', dataDir: path.join(tmp, 'data'), shortcutDir: path.join(tmp, 'shortcuts'),
+          [field]: `unsafe${char}token`,
+        }), { code: 'INVALID_LAUNCHER_ARG' }, `${field}: ${JSON.stringify(char)}`);
+      }
+    }
+    assert.deepEqual(fs.readdirSync(tmp), []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Windows generated batch preserves spaced paths, optional port and db, and exit status', { skip: process.platform !== 'win32' }, () => {
+  const tmp = makeTempDir('slipdex-batch execution-');
+  try {
+    const binPath = path.join(tmp, 'fixture cli.mjs');
+    const outputPath = path.join(tmp, 'arguments.json');
+    fs.writeFileSync(binPath, `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(outputPath)}, JSON.stringify(process.argv.slice(2))); process.exitCode = 23;`);
+    const dbPath = path.join(tmp, 'database files', 'memory.db');
+    const report = installDesktopLauncher({ platform: 'win32', dbPath, shortcutDir: path.join(tmp, 'shortcuts'), slipdexBinPath: binPath, port: 4388, idleTimeout: '45m' });
+    const cmdPath = report.launcherFiles.find((file) => file.endsWith('.cmd'));
+    const result = spawnSync('cmd.exe', ['/d', '/c', cmdPath], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 23, result.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(outputPath, 'utf8')), ['desktop', 'open', '--idle-timeout', '45m', '--port', '4388', '--db', dbPath]);
+    const shortcut = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$sc = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SLIPDEX_TEST_LNK); @{target=$sc.TargetPath; arguments=$sc.Arguments; workingDir=$sc.WorkingDirectory; icon=$sc.IconLocation; windowStyle=$sc.WindowStyle} | ConvertTo-Json -Compress'], {
+      shell: false, windowsHide: true, encoding: 'utf8', env: { ...process.env, SLIPDEX_TEST_LNK: report.shortcutPaths[0] }, timeout: 5000,
+    });
+    assert.equal(shortcut.status, 0, shortcut.stderr);
+    assert.deepEqual(JSON.parse(shortcut.stdout), { target: cmdPath, arguments: '', workingDir: report.launcherDir, icon: `${path.join(report.launcherDir, 'slipdex.ico')},0`, windowStyle: 7 });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('Pure-Node brand assets (.svg/.png/.ico) and isolated win32/linux/darwin desktop launchers install, inspect, and uninstall cleanly', () => {
   const assetsDir = path.join(REPO_ROOT, 'assets');
   const svgPath = path.join(assetsDir, 'icon.svg');
@@ -2093,9 +2132,14 @@ test('Pure-Node brand assets (.svg/.png/.ico) and isolated win32/linux/darwin de
 
   const tmp = makeTempDir('slipdex-desktop-');
   try {
-    // 1. Windows (`win32`) isolated `.lnk` + `.vbs` + `.ico`
+    // 1. Windows (`win32`) isolated `.lnk` + `.cmd` + `.ico`
     const winData = path.join(tmp, 'win-data');
     const winShortcuts = path.join(tmp, 'win-shortcuts');
+    const vbsPath = path.join(winData, 'launcher', 'slipdex-studio.vbs');
+    fs.mkdirSync(path.dirname(vbsPath), { recursive: true });
+    fs.writeFileSync(vbsPath, 'legacy launcher');
+    installDesktopLauncher({ dataDir: winData, shortcutDir: winShortcuts, platform: 'win32', dryRun: true });
+    assert.equal(fs.readFileSync(vbsPath, 'utf8'), 'legacy launcher', 'dry run must preserve legacy launcher');
     const winInstallCli = spawnSync(
       process.execPath,
       [
@@ -2117,24 +2161,26 @@ test('Pure-Node brand assets (.svg/.png/.ico) and isolated win32/linux/darwin de
     assert.equal(winInstallCli.status, 0, winInstallCli.stderr);
     const winReport = parseJsonSafe(winInstallCli.stdout);
     const lnkPath = path.join(winShortcuts, 'Slipdex Studio.lnk');
-    const vbsPath = path.join(winData, 'launcher', 'slipdex-studio.vbs');
+    const cmdPath = path.join(winData, 'launcher', 'slipdex-studio.cmd');
     const launcherIco = path.join(winData, 'launcher', 'slipdex.ico');
     assert.equal(winReport.platform, 'win32');
     assert.equal(fs.existsSync(lnkPath), true, 'Slipdex Studio.lnk must be created');
     assert.ok(fs.statSync(lnkPath).size >= 64, 'Windows .lnk file must be non-empty');
     assert.equal(fs.readFileSync(lnkPath).readUInt32LE(0), 0x0000004c, 'Windows .lnk must start with MS-SHLLINK 0x4C header');
-    assert.equal(fs.existsSync(vbsPath), true);
+    assert.equal(fs.existsSync(vbsPath), false, 'install must remove legacy VBS');
+    assert.equal(fs.existsSync(cmdPath), true);
     assert.equal(fs.existsSync(launcherIco), true);
-    const vbsText = fs.readFileSync(vbsPath, 'utf8');
-    assert.ok(vbsText.includes('WScript.Shell'), '.vbs launcher must use WScript.Shell');
-    assert.ok(vbsText.includes('""--singleton"" ""--idle-timeout"" ""45m""'), '.vbs must pass quoted --singleton --idle-timeout 45m');
-    assert.ok(vbsText.includes(', 0, False'), '.vbs must run hidden window style 0 without blocking');
+    const cmdText = fs.readFileSync(cmdPath, 'utf8');
+    assert.equal(cmdText, `@echo off\r\nsetlocal\r\n"${process.execPath}" "${SLIPDEX_BIN}" desktop open --idle-timeout 45m --data-dir "${winData}"\r\nexit /b %ERRORLEVEL%\r\n`);
+    assert.deepEqual(winReport.launcherFiles, [launcherIco, cmdPath]);
 
     const winStatus = getDesktopStatus({ dataDir: winData, shortcutDir: winShortcuts, platform: 'win32' });
     assert.equal(winStatus.installed, true);
+    fs.writeFileSync(vbsPath, 'legacy launcher');
     const winUninst = uninstallDesktopLauncher({ dataDir: winData, shortcutDir: winShortcuts, platform: 'win32' });
     assert.equal(winUninst.uninstalled, true);
     assert.equal(fs.existsSync(lnkPath), false);
+    assert.equal(fs.existsSync(cmdPath), false);
     assert.equal(fs.existsSync(vbsPath), false);
 
     // 2. Linux (`linux`) isolated `.desktop`
@@ -2336,6 +2382,20 @@ test('Singleton Studio reuses running instance in <150ms (<100MB RSS), never lea
     );
     assert.equal(agentBlocked.status, 1);
     assert.match(`${agentBlocked.stdout}\n${agentBlocked.stderr}`, /HUMAN_TTY_REQUIRED/i);
+
+    const desktopReuse = await runAsyncCli(
+      [SLIPDEX_BIN, 'desktop', 'open', '--no-open', '--data-dir', dataDir, '--json'],
+      makeCleanHumanEnv()
+    );
+    assert.equal(desktopReuse.status, 0, desktopReuse.stderr);
+    assert.equal(parseJsonSafe(desktopReuse.stdout).reusedSingleton, true);
+    assert.equal(parseJsonSafe(desktopReuse.stdout).pid, process.pid);
+    const desktopBlocked = await runAsyncCli(
+      [SLIPDEX_BIN, 'desktop', 'open', '--data-dir', dataDir, '--json'],
+      makeCleanHumanEnv({ CODEX_THREAD_ID: 'agent-desktop-launch' })
+    );
+    assert.equal(desktopBlocked.status, 1);
+    assert.match(desktopBlocked.stderr, /HUMAN_TTY_REQUIRED/);
 
     await studio.close();
     studio = null;
