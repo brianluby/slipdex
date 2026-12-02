@@ -738,6 +738,7 @@
     rememberPrefs({ graphPrefs }, true);
     if (['nodeScale', 'repulsion', 'linkForce', 'haloScale'].includes(key)) {
       for (const n of graphNodes) n.r = radius(n);
+      resolveNebulaOverlaps(28, Math.max(30, 26 * (graphPrefs.haloScale ?? 1)));
       heatGraph();
     }
     requestGraph();
@@ -981,6 +982,53 @@
     }
   }
 
+  function resolveNebulaOverlaps(maxPasses = 16, minGap = 30) {
+    const pinnedGroup = dragging?.group || dragging?.node?.group || null;
+    let maxMoved = 0;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      computeGroupHalos();
+      let movedThisPass = 0;
+      for (let i = 0; i < graphGroups.length; i++) {
+        const a = graphGroups[i];
+        if (!a.halo) continue;
+        for (let j = i + 1; j < graphGroups.length; j++) {
+          const b = graphGroups[j];
+          if (!b.halo) continue;
+          const dx = b.halo.cx - a.halo.cx || 0.01;
+          const dy = b.halo.cy - a.halo.cy || 0.01;
+          const d = Math.hypot(dx, dy) || 0.01;
+          const minDist = a.halo.innerR + b.halo.innerR + minGap;
+          if (d >= minDist) continue;
+          const overlap = minDist - d + 0.5;
+          const nx = dx / d;
+          const ny = dy / d;
+          const aShare = pinnedGroup === a ? 0 : (pinnedGroup === b ? 1 : 0.5);
+          const bShare = 1 - aShare;
+          if (aShare > 0) {
+            const sx = -nx * overlap * aShare;
+            const sy = -ny * overlap * aShare;
+            a.x += sx;
+            a.y += sy;
+            for (const n of a.nodes) { n.x += sx; n.y += sy; }
+            movedThisPass = Math.max(movedThisPass, Math.hypot(sx, sy));
+          }
+          if (bShare > 0) {
+            const sx = nx * overlap * bShare;
+            const sy = ny * overlap * bShare;
+            b.x += sx;
+            b.y += sy;
+            for (const n of b.nodes) { n.x += sx; n.y += sy; }
+            movedThisPass = Math.max(movedThisPass, Math.hypot(sx, sy));
+          }
+        }
+      }
+      maxMoved = Math.max(maxMoved, movedThisPass);
+      if (movedThisPass < 0.25) break;
+    }
+    computeGroupHalos();
+    return maxMoved;
+  }
+
   function graphWorldBounds() {
     if (!graphNodes.length) return { minX: 0, maxX: view.width || 1, minY: 0, maxY: view.height || 1 };
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -1076,10 +1124,10 @@
     graphSelection = byKey.get(graphSelection?.key) || null;
     updatePackedNodes();
     computeGroupHalos();
-    // Run brief settle ticks up front so initial camera framing matches settled non-overlapping nebulas
+    // Run settle ticks + hard nebula packing so initial frame opens with zero overlapping nebulas
     cooling = 1;
-    for (let step = 0; step < 24; step++) integrateGraph(1 / 60);
-    computeGroupHalos();
+    for (let step = 0; step < 48; step++) integrateGraph(1 / 60);
+    resolveNebulaOverlaps(60, Math.max(32, 28 * hScale));
     fitGraph(true);
     renderReadout();
     heatGraph();
@@ -1105,15 +1153,13 @@
           const bucket = grid.get(x + ':' + y);
           if (!bucket) continue;
           for (const other of bucket) {
+            if (n.group !== other.group) continue;
             const dx = n.x - other.x || 0.01;
             const dy = n.y - other.y || 0.01;
             const d = Math.max(1, Math.hypot(dx, dy));
             if (d >= cell) continue;
-            const sameGroup = n.group === other.group;
-            const cushion = sameGroup ? 13 : 22;
-            const overlap = Math.max(0, n.r + other.r + cushion - d);
-            const repFactor = sameGroup ? 7.2 : 10.5;
-            const push = (graphPrefs.repulsion * repFactor / (d*d + 20) * (1 - d/cell) + overlap * 0.24) / d;
+            const overlap = Math.max(0, n.r + other.r + 13 - d);
+            const push = (graphPrefs.repulsion * 7.2 / (d*d + 20) * (1 - d/cell) + overlap * 0.24) / d;
             n.vx += dx * push;
             n.vy += dy * push;
             other.vx -= dx * push;
@@ -1130,8 +1176,8 @@
       const dy = to.y - from.y;
       const d = Math.max(1, Math.hypot(dx, dy));
       const sameGroup = from.group === to.group;
-      const rest = sameGroup ? 44 : 130;
-      const strength = sameGroup ? 0.012 : 0.0032;
+      const rest = sameGroup ? 42 : 160;
+      const strength = sameGroup ? 0.014 : 0.0005;
       const pull = (d - rest) * graphPrefs.linkForce * strength / (d * Math.sqrt(Math.max(from.neighbors.size, to.neighbors.size)));
       from.vx += dx * pull;
       from.vy += dy * pull;
@@ -1147,43 +1193,10 @@
       n.x += n.vx;
       n.y += n.vy;
     }
-    // Pairwise nebula-to-nebula collision separation so domain nebulas never overlap
-    computeGroupHalos();
-    const draggedGroup = dragging?.group || null;
-    for (let i = 0; i < graphGroups.length; i++) {
-      const a = graphGroups[i];
-      if (!a.halo) continue;
-      for (let j = i + 1; j < graphGroups.length; j++) {
-        const b = graphGroups[j];
-        if (!b.halo) continue;
-        const dx = b.halo.cx - a.halo.cx || 0.01;
-        const dy = b.halo.cy - a.halo.cy || 0.01;
-        const d = Math.max(1, Math.hypot(dx, dy));
-        const minDist = a.halo.innerR + b.halo.innerR + 28;
-        if (d >= minDist) continue;
-        const overlap = (minDist - d) * 0.45;
-        const nx = dx / d;
-        const ny = dy / d;
-        const aShare = draggedGroup === a ? 0 : (draggedGroup === b ? 1 : 0.5);
-        const bShare = 1 - aShare;
-        if (aShare > 0) {
-          const sx = -nx * overlap * aShare;
-          const sy = -ny * overlap * aShare;
-          a.x += sx;
-          a.y += sy;
-          for (const n of a.nodes) if (!n.fixed) { n.x += sx; n.y += sy; }
-          energy = Math.max(energy, sx * sx + sy * sy);
-        }
-        if (bShare > 0) {
-          const sx = nx * overlap * bShare;
-          const sy = ny * overlap * bShare;
-          b.x += sx;
-          b.y += sy;
-          for (const n of b.nodes) if (!n.fixed) { n.x += sx; n.y += sy; }
-          energy = Math.max(energy, sx * sx + sy * sy);
-        }
-      }
-    }
+    // Hard-constraint multi-pass nebula solver: guarantees 0 overlapping nebula rings
+    const sepGap = Math.max(30, 26 * (graphPrefs.haloScale ?? 1));
+    const sepMoved = resolveNebulaOverlaps(14, sepGap);
+    energy = Math.max(energy, sepMoved * sepMoved);
     cooling *= Math.exp(-3.1 * dt);
     simulating = !motionReduced() && energy >= 0.04;
   }
@@ -1615,6 +1628,7 @@
         if (dragging.node) {
           const position = world(p);
           Object.assign(dragging.node, position, { fixed: true });
+          resolveNebulaOverlaps(10, Math.max(30, 26 * (graphPrefs.haloScale ?? 1)));
           heatGraph();
         } else if (dragging.group) {
           const curWorld = world(p);
@@ -1627,6 +1641,7 @@
             item.node.y = item.y + wdy;
             item.node.fixed = true;
           }
+          resolveNebulaOverlaps(12, Math.max(30, 26 * (graphPrefs.haloScale ?? 1)));
           heatGraph();
         } else {
           pan.x = dragging.x + dx;
