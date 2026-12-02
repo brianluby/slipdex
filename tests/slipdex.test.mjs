@@ -1925,6 +1925,22 @@ test('127.0.0.1 Studio server enforces Host, Origin, single-use code exchange, T
     const { token } = JSON.parse(exchange1.text);
     assert.ok(typeof token === 'string' && token.length >= 32);
 
+    const cookie = exchange1.headers['set-cookie'][0];
+    assert.match(cookie, /; HttpOnly(?:;|$)/);
+    assert.match(cookie, /; SameSite=Strict(?:;|$)/);
+    assert.match(cookie, /; Path=\/(?:;|$)/);
+    assert.match(cookie, /; Max-Age=43200(?:;|$)/);
+    // Plain loopback HTTP must not depend on browser-specific Secure-cookie exceptions.
+    assert.doesNotMatch(cookie, /; Secure(?:;|$)/);
+    const cookieBootstrap = await rawHttpRequest({
+      port: studio.port,
+      method: 'GET',
+      path: '/api/v1/bootstrap',
+      headers: { host: validHost, cookie: cookie.split(';')[0] },
+    });
+    assert.equal(cookieBootstrap.status, 200, 'A revisit must authenticate using only the session cookie');
+    assert.ok(JSON.parse(cookieBootstrap.text).vaults.length > 0);
+
     const exchangeReplay = await rawHttpRequest({
       port: studio.port,
       method: 'POST',

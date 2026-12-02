@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -621,11 +622,20 @@ export function openBrowserSafe(launchUrl) {
   }
   try {
     if (process.platform === 'win32') {
-      const child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', launchUrl], {
+      const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+      const psCandidate = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const psExecutable = existsSync(psCandidate) ? psCandidate : 'powershell.exe';
+      const child = spawn(psExecutable, [
+        '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+        '-Command', 'Start-Process -FilePath $env:SLIPDEX_LAUNCH_URL',
+      ], {
         shell: false,
         detached: true,
+        windowsHide: true,
         stdio: 'ignore',
+        env: { ...process.env, SLIPDEX_LAUNCH_URL: launchUrl },
       });
+      child.on?.('error', () => {});
       child.unref();
       return true;
     }
@@ -635,6 +645,7 @@ export function openBrowserSafe(launchUrl) {
         detached: true,
         stdio: 'ignore',
       });
+      child.on?.('error', () => {});
       child.unref();
       return true;
     }
@@ -644,6 +655,7 @@ export function openBrowserSafe(launchUrl) {
         detached: true,
         stdio: 'ignore',
       });
+      child.on?.('error', () => {});
       child.unref();
       return true;
     }
@@ -1006,7 +1018,8 @@ export async function startStudioServer({
         const sessionToken = crypto.randomBytes(32).toString('base64url');
         const expiresAtMs = Date.now() + SESSION_TTL_MS;
         activeTokens.set(sessionToken, expiresAtMs);
-        res.setHeader('Set-Cookie', `slipdex_sid=${sessionToken}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
+        const secureCookie = Boolean(req.socket?.encrypted) ? '; Secure' : '';
+        res.setHeader('Set-Cookie', `slipdex_sid=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secureCookie}`);
         sendJson(res, 200, {
           token: sessionToken,
           expiresAt: new Date(expiresAtMs).toISOString(),
