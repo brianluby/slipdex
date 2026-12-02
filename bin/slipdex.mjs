@@ -98,6 +98,9 @@ const BOOLEAN_FLAGS = new Set([
   'no-hooks',
   'no-global-rules',
   'merge',
+  'compact',
+  'tentative',
+  'no-tentative',
 ]);
 
 const REPEATABLE_FLAGS = new Set([
@@ -116,26 +119,30 @@ const COMMAND_ALLOWED_FLAGS = {
     'title', 'text', 'kind', 'domain', 'project', 'vault', 'fix', 'rationale',
     'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
     'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+    'tentative', 'no-tentative', 'ttl',
   ],
   gotcha: [
     'title', 'text', 'domain', 'project', 'vault', 'fix', 'rationale',
     'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
     'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+    'tentative', 'no-tentative', 'ttl',
   ],
   decision: [
     'title', 'text', 'domain', 'project', 'vault', 'fix', 'rationale',
     'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
     'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+    'tentative', 'no-tentative', 'ttl',
   ],
   prefer: [
     'title', 'text', 'domain', 'project', 'vault', 'fix', 'rationale',
     'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
     'unpinned', 'human-verified', 'mutable', 'allow-secret', 'stdin', 'input-json',
+    'tentative', 'no-tentative', 'ttl',
   ],
   edit: [
     'vault', 'if-rev', 'title', 'text', 'kind', 'domain', 'fix', 'rationale',
     'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
-    'unpinned', 'human-verified', 'stdin', 'input-json',
+    'unpinned', 'human-verified', 'stdin', 'input-json', 'tentative', 'no-tentative', 'ttl',
   ],
   undo: ['vault', 'to-rev', 'if-rev'],
   forget: ['vault', 'if-rev'],
@@ -143,7 +150,7 @@ const COMMAND_ALLOWED_FLAGS = {
   supersede: [
     'vault', 'title', 'text', 'kind', 'domain', 'fix', 'rationale',
     'alternatives', 'tags', 'tag', 'files', 'file', 'confidence', 'pinned',
-    'allow-secret', 'stdin', 'input-json',
+    'allow-secret', 'stdin', 'input-json', 'tentative', 'no-tentative', 'ttl',
   ],
   link: ['vault', 'kind', 'edge-kind', 'label', 'valid-from', 'valid-until'],
   recall: ['vault', 'project', 'kind', 'domain', 'tags', 'tag', 'limit', 'include-superseded', 'no-touch'],
@@ -186,7 +193,7 @@ const COMMAND_ALLOWED_FLAGS = {
   config: ['memory-lang', 'ui-lang', 'pack-auto-sync', 'dry-run'],
   packs: ['dry-run', 'limit'],
   taxonomy: ['vault', 'project', 'limit'],
-  radar: ['cwd', 'project'],
+  radar: ['cwd', 'project', 'compact'],
   hook: ['harness'],
   audit: ['vault', 'workspace-root', 'strict', 'fix', 'prompt', 'dry-run'],
   'audit-stale': ['vault', 'project', 'domain'],
@@ -1064,6 +1071,13 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       files: combinedFiles.length > 0 ? combinedFiles : normalizeFiles(payload.files),
       confidence: flags.confidence !== undefined ? Number(flags.confidence) : payload.confidence,
       pinned: flags.pinned ? true : (flags.unpinned ? false : payload.pinned),
+      tentative: flags['no-tentative']
+        ? false
+        : flags.tentative !== undefined
+          ? String(flags.tentative).toLowerCase() !== 'false' && String(flags.tentative) !== '0'
+          : payload.tentative,
+      ttl: flags.ttl !== undefined ? String(flags.ttl) : payload.ttl,
+      expiresAt: payload.expiresAt,
       humanVerified: actor === 'human' && Boolean(flags['human-verified'] || payload.humanVerified),
       allowSecret: Boolean(flags['allow-secret'] || payload.allowSecret),
     };
@@ -1168,7 +1182,14 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
           return `Routed personal identity note to profile_candidates (${r.candidate?.field || 'field'}) for human review.`;
         }
         const badge = r.promoteToCodeGate ? ` [repeat=${r.repeatCount} -> PROMOTE TO CODE GATE]` : '';
-        return `[${r.action}] ${r.vault}#${r.slip?.id ?? 'pending'}: ${r.slip?.title || ''}${badge}`;
+        const lines = [`[${r.action}] ${r.vault}#${r.slip?.id ?? 'pending'}: ${r.slip?.title || ''}${badge}`];
+        if (Array.isArray(r.potentialConflicts) && r.potentialConflicts.length > 0) {
+          for (const c of r.potentialConflicts) {
+            const flagsLabel = [c.pinned ? 'pinned' : null, c.kind, c.domain].filter(Boolean).join(', ');
+            lines.push(`  [potential-conflict] #${c.id} (${flagsLabel}, score=${c.score}): "${c.title}" -> consider: ${c.suggestedCommand}`);
+          }
+        }
+        return lines.join('\n');
       });
       return 0;
     }
@@ -1194,6 +1215,9 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       if (flags.files || flags.file) patch.files = input.files;
       if (flags.pinned) patch.pinned = true;
       if (flags.unpinned) patch.pinned = false;
+      if (input.tentative !== undefined) patch.tentative = Boolean(input.tentative);
+      if (input.ttl !== undefined) patch.ttl = input.ttl;
+      if (input.expiresAt !== undefined) patch.expiresAt = input.expiresAt;
       if (actor === 'human' && flags['human-verified']) patch.humanVerified = true;
 
       const res = store.editSlip(vault, id, patch, ctx);
@@ -2177,6 +2201,7 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         profileStore,
         cwd: flags.cwd ? String(flags.cwd) : process.cwd(),
         project: flags.project ? String(flags.project) : undefined,
+        compact: Boolean(flags.compact),
         ctx,
       });
       writeOut(radar, asJson, (r) => r.markdown);

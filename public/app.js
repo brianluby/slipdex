@@ -461,7 +461,7 @@
     $('mode-label').textContent = labels[mode];
     $('mode-signal').parentElement.title = labels[mode];
     $('mode-signal').dataset.mode = mode;
-    $('release').textContent = 'v' + (state.version || '0.4.2');
+    $('release').textContent = 'v' + (state.version || '0.4.3');
     $('rail-format').textContent = state.storeFormat ? 'Store ' + state.storeFormat : 'Studio';
     $('privacy-banner').hidden = !state.offTheRecord;
   }
@@ -3386,7 +3386,7 @@
               const ref = parseFindingSource(item.source);
               const detailText = [item.message || item.detail || '', item.snippet ? '"' + item.snippet + '"' : ''].filter(Boolean).join(': ');
               const fixBtn = fixPayload(item) ? action(t('hygiene.fix'), () => fixIssues(item)) :
-                ['BRAIN-003','BRAIN-004','BRAIN-007'].includes(code) ? action(t('hygiene.copyAgentPrompt'), () => copy(findingPrompt([item]))) : null;
+                ['BRAIN-003','BRAIN-004','BRAIN-007','BRAIN-009'].includes(code) ? action(t('hygiene.copyAgentPrompt'), () => copy(findingPrompt([item]))) : null;
               const openBtn = ref ? button(t('hygiene.openId', { id: ref.id }), () => showSlip(ref).catch((error) => notify(error.message))) : null;
               return el('li', { className: 'report-row' }, [
                 badge(code, item.severity === 'error' ? 'accent' : ''),

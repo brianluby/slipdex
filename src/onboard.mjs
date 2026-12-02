@@ -46,8 +46,8 @@ function buildProtocolBody(memoryLanguage = 'en') {
     '',
     'Use Slipdex for low-token context recall, consented user awareness, and structured cross-session memory.',
     '',
-    '### 1. Zero-Bloat Read, Memory Packs & Ambient Synthesis',
-    '- If `[Slipdex Memory Radar]` is not already injected at session start, run `slipdex radar` (or call MCP `slipdex_vault_status` / `slipdex_context_pack` with `budget: 800`) once to load local time, consented user identity, recent pulse, pinned preferences, and active memory packs.',
+    '### 1. Zero-Bloat Read, Compaction Recovery & Memory Packs',
+    '- If `[Slipdex Memory Radar]` is not already injected at session start (or was dropped after context compaction), run `slipdex radar` (or `slipdex radar --compact` for a ~120-token post-compaction refresh; MCP: `slipdex_vault_status` / `slipdex_context_pack` with `budget: 800`) to load local time, consented user identity, recent pulse, pinned preferences, and active memory packs.',
     '- **Ambient Multi-Hop Synthesis:** Naturally connect `Local time`, consented `Shared identity` (`name`, `role`, `routine`, `focus`, `languages`), `Recent pulse`, and cross-pack `See Also` links like a perceptive teammate (e.g. greeting with awareness of time-of-day and schedule without sounding scripted). When the user shares durable personal schedule, role, or focus facts, capture them via `slipdex remember` (queued as `profile` candidates for user consent).',
     '- **Instant `read_file` Memory Packs:** When a prompt relates to any listed pack in `Memory packs`, call `read_file` directly on its `.md` path (`< 5 ms`, zero shell overhead), follow `See Also` links when relevant, and use `slipdex recall "<keywords>" --domain <domain> --no-touch --json` (or `slipdex context-pack "<task>" --budget 800 --json` / MCP `slipdex_recall`) for older or archived queries.',
     '',
@@ -59,10 +59,10 @@ function buildProtocolBody(memoryLanguage = 'en') {
     '### 3. Concrete Write Triggers (Save Immediately When Verified)',
     '- **`preference`:** Persistent user workflow rule, stack choice, or style constraint -> `slipdex prefer "<rule>" --domain <d> --pinned` (or `slipdex_remember` with `kind: "preference"`, `pinned: true`).',
     '- **`gotcha`:** Reproduced bug root cause, library/OS/SQLite quirk, or config pitfall -> `slipdex gotcha "<cause>" --fix "<verified fix>" --domain <d> --files "<path>"`.',
-    '- **`decision`:** Locked architectural, schema, config, or model/routing trade-off -> `slipdex decision "<choice>" --rationale "<why>" --domain <d>`.',
+    '- **`decision`:** Locked architectural, schema, config, or workflow trade-off -> `slipdex decision "<choice>" --rationale "<why>" --domain <d>` (add `--tentative` and optional `--ttl 14d` for exploratory plans).',
     '- **`fact`:** Empirically measured benchmark, hardware spec, or environment limit -> `slipdex remember "<verified fact>" --kind fact --domain <d>`.',
     '- **`pattern`:** Reusable multi-step setup, launch script, or integration recipe -> `slipdex remember "<recipe>" --kind pattern --fix "<commands/steps>" --domain <d>`.',
-    '- **Lineage & Hygiene:** Update evolved rules via `slipdex supersede <id> "<new rule>"` or `slipdex edit <id> --if-rev <n>` (use `slipdex_propose_edit` on human-verified slips). Never store API keys, tokens, passwords, transient chat filler, or unverified guesses.',
+    '- **Conflict & Lineage Hygiene:** Check `potentialConflicts` returned on write and resolve contradictions via `slipdex supersede <id> "<new rule>"` or `slipdex edit <id> --if-rev <n>` (use `slipdex_propose_edit` on human-verified slips). Never store API keys, tokens, passwords, transient chat filler, or unverified guesses.',
   ].join('\n');
 }
 
@@ -411,12 +411,21 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
       env,
       platform,
     });
+    const preCompactCmd = buildHookShellCommand({
+      subEvent: 'pre-compact',
+      harness: 'antigravity',
+      dataDir,
+      dbPath,
+      env,
+      platform,
+    });
 
     const nextObj = {
       ...currentObj,
       'slipdex-radar': {
         SessionStart: [{ type: 'command', command: sessionCmd, timeout: 5 }],
         PreInvocation: [{ type: 'command', command: preInvCmd, timeout: 5 }],
+        PreCompact: [{ type: 'command', command: preCompactCmd, timeout: 5 }],
       },
     };
     const nextText = `${JSON.stringify(nextObj, null, 2)}\n`;
@@ -459,6 +468,14 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
       env,
       platform,
     });
+    const preCompactCmd = buildHookShellCommand({
+      subEvent: 'pre-compact',
+      harness: 'claude-code',
+      dataDir,
+      dbPath,
+      env,
+      platform,
+    });
 
     const prevHooks = currentObj.hooks && typeof currentObj.hooks === 'object' && !Array.isArray(currentObj.hooks)
       ? currentObj.hooks
@@ -480,6 +497,12 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
       );
     });
 
+    const prevPreCompact = Array.isArray(prevHooks.PreCompact) ? prevHooks.PreCompact : [];
+    const filteredPreCompact = prevPreCompact.filter((group) => {
+      const inner = Array.isArray(group?.hooks) ? group.hooks : [];
+      return !inner.some((h) => typeof h?.command === 'string' && h.command.includes('hook pre-compact --harness claude-code'));
+    });
+
     const nextSessionStart = [
       ...filteredSessionStart,
       {
@@ -492,6 +515,12 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
         hooks: [{ type: 'command', command: promptSubmitCmd, timeout: 5 }],
       },
     ];
+    const nextPreCompact = [
+      ...filteredPreCompact,
+      {
+        hooks: [{ type: 'command', command: preCompactCmd, timeout: 5 }],
+      },
+    ];
 
     const nextObj = {
       ...currentObj,
@@ -499,6 +528,7 @@ function installClientLifecycleHooks(client, { home, dataDir, dbPath, env, platf
         ...prevHooks,
         SessionStart: nextSessionStart,
         UserPromptSubmit: nextUserPromptSubmit,
+        PreCompact: nextPreCompact,
       },
     };
     const nextText = `${JSON.stringify(nextObj, null, 2)}\n`;

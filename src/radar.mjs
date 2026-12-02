@@ -18,6 +18,7 @@ import { createSealedStore } from './sealed.mjs';
 import { createSlipdexStore } from './store.mjs';
 
 const MAX_RADAR_TOKENS = 540;
+const MAX_COMPACT_RADAR_TOKENS = 140;
 const READONLY_SUBAGENT_TYPES = new Set([
   'research',
   'browser',
@@ -254,6 +255,7 @@ export function buildMemoryRadar({
   maxDomains = 12,
   maxTags = 12,
   maxPacks = 10,
+  compact = false,
   ctx = {},
 } = {}) {
   const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
@@ -337,21 +339,118 @@ export function buildMemoryRadar({
     }
   }
 
-  const recentPulse = findRecentOpenPulse({
-    store,
-    taxonomy,
-    handoff,
-    projectSlug,
-    nowMs,
-    ctx,
-  });
+  const recentPulse = compact
+    ? null
+    : findRecentOpenPulse({
+        store,
+        taxonomy,
+        handoff,
+        projectSlug,
+        nowMs,
+        ctx,
+      });
 
   const packs = listMemoryPackIndex({
     store,
     maxPacks,
-    maxTitlesPerPack: 3,
+    maxTitlesPerPack: compact ? 1 : 3,
     ctx,
   });
+
+  if (compact) {
+    const packsDirLabel = String(store?.paths?.packsDir || '').replace(/\\/g, '/');
+    const compactFooter = `Write: \`slipdex prefer|gotcha|decision|remember\` (${projectSlug ? `\`--project ${projectSlug}\`` : 'reuse domain'})`;
+    const compactLines = ['[Slipdex Memory Radar (compact)]', `Local time: ${localTime}`];
+    if (projectSlug) {
+      compactLines.push(`Project: ${projectSlug}`);
+    }
+
+    const tokenCountOf = (lines) => estimateTokens(lines.join('\n'));
+    const reserveForPacksAndFooter = estimateTokens(compactFooter) + 28;
+    const budgetForHeader = Math.max(40, MAX_COMPACT_RADAR_TOKENS - reserveForPacksAndFooter);
+
+    if (sharedProfile) {
+      const compactIdentity = truncateClean(JSON.stringify(sharedProfile), 64);
+      const candidateLine = `Identity: ${compactIdentity}`;
+      if (tokenCountOf([...compactLines, candidateLine]) <= budgetForHeader) {
+        compactLines.push(candidateLine);
+      }
+    }
+    if (pinnedPreferences.length > 0) {
+      const pinItems = [];
+      for (const p of pinnedPreferences.slice(0, 3)) {
+        const part = `[${p.domain}] ${truncateClean(p.text, 34)}`;
+        const candidateLine = `Pinned: ${[...pinItems, part].join(' | ')}`;
+        if (pinItems.length > 0 && tokenCountOf([...compactLines, candidateLine]) > budgetForHeader) break;
+        pinItems.push(part);
+      }
+      if (pinItems.length > 0) {
+        compactLines.push(`Pinned: ${pinItems.join(' | ')}`);
+      }
+    }
+
+    const domainBudget = Math.max(16, MAX_COMPACT_RADAR_TOKENS - estimateTokens(compactFooter) - 22);
+    if (taxonomy.domains.length > 0) {
+      const domParts = [];
+      for (const d of taxonomy.domains.slice(0, 8)) {
+        const part = `${d.domain}(${d.count})`;
+        const candidateLine = `Domains: ${[...domParts, part].join(', ')}`;
+        if (domParts.length > 0 && tokenCountOf([...compactLines, candidateLine]) > domainBudget) break;
+        domParts.push(part);
+      }
+      compactLines.push(`Domains: ${domParts.join(', ')}`);
+    } else {
+      compactLines.push('Domains: none yet');
+    }
+
+    // Factor packsDir once so compact output fits strictly inside MAX_COMPACT_RADAR_TOKENS (140)
+    if (packs.length > 0) {
+      const prefix = `Packs (read_file in ${packsDirLabel}): `;
+      const chosenFiles = [];
+      for (const p of packs) {
+        const packFile = p.fileName || path.basename(String(p.filePath || ''));
+        if (!packFile) continue;
+        const nextFiles = [...chosenFiles, packFile];
+        const remaining = packs.length - nextFiles.length;
+        const suffix = remaining > 0 ? ` (+${remaining})` : '';
+        const candidateLine = `${prefix}${nextFiles.join(', ')}${suffix}`;
+        if (chosenFiles.length > 0 && tokenCountOf([...compactLines, candidateLine, compactFooter]) > MAX_COMPACT_RADAR_TOKENS) {
+          break;
+        }
+        chosenFiles.push(packFile);
+      }
+      const remaining = packs.length - chosenFiles.length;
+      const suffix = remaining > 0 ? ` (+${remaining})` : '';
+      compactLines.push(`${prefix}${chosenFiles.join(', ')}${suffix}`);
+    } else {
+      compactLines.push(`Packs (read_file): none yet (${packsDirLabel})`);
+    }
+    compactLines.push(compactFooter);
+
+    // Hard cap safeguard: if an extremely long filesystem path pushed tokens > MAX_COMPACT_RADAR_TOKENS, trim optional Identity line first
+    if (tokenCountOf(compactLines) > MAX_COMPACT_RADAR_TOKENS) {
+      const idIdx = compactLines.findIndex((l) => l.startsWith('Identity:'));
+      if (idIdx >= 0) compactLines.splice(idIdx, 1);
+    }
+
+    const compactRaw = compactLines.join('\n').replace(/[\u2013\u2014]/g, '-');
+    const compactMarkdown = redactValueDeep(compactRaw);
+    return {
+      compact: true,
+      projectSlug,
+      memoryLanguage,
+      localTime,
+      timeZone: resolvedTimeZone,
+      sharedProfile,
+      recentPulse: null,
+      pinnedPreferences,
+      handoff,
+      packs,
+      taxonomy,
+      estimatedTokens: estimateTokens(compactMarkdown),
+      markdown: compactMarkdown,
+    };
+  }
 
   const headerLines = [
     '[Slipdex Memory Radar]',
@@ -573,10 +672,12 @@ export function runLifecycleHook({
       const hasCatalog = fs.existsSync(paths.catalogPath);
 
       if (normalizedEvent === 'session-start' || normalizedEvent === 'sessionstart') {
+        const isPostCompact = String(payload.source || '').trim().toLowerCase() === 'compact';
         const radar = buildMemoryRadar({
           store,
           profileStore,
           cwd,
+          compact: isPostCompact,
           ctx: hookCtx,
         });
 
@@ -599,6 +700,27 @@ export function runLifecycleHook({
       }
 
       if (
+        normalizedEvent === 'pre-compact' ||
+        normalizedEvent === 'precompact' ||
+        normalizedEvent === 'post-compact' ||
+        normalizedEvent === 'postcompact' ||
+        normalizedEvent === 'compact'
+      ) {
+        if (isReadOnlySubagentHook(payload, env)) {
+          return {};
+        }
+        const compactRadar = buildMemoryRadar({
+          store,
+          profileStore,
+          cwd,
+          compact: true,
+          ctx: hookCtx,
+        });
+        const hookEventName = normalizedEvent.startsWith('post') ? 'PostCompact' : 'PreCompact';
+        return formatHookSystemInjection(compactRadar.markdown, isClaudeCode, hookEventName);
+      }
+
+      if (
         normalizedEvent === 'pre-invocation' ||
         normalizedEvent === 'preinvocation' ||
         normalizedEvent === 'user-prompt-submit' ||
@@ -615,6 +737,38 @@ export function runLifecycleHook({
           userTurnCount: 0,
           lastPromptHash: null,
         };
+
+        // Compaction recovery signal inside PreInvocation / UserPromptSubmit -> re-inject compact radar
+        const compactedSignal =
+          payload.compacted === true ||
+          String(payload.source || '').trim().toLowerCase() === 'compact';
+        if (compactedSignal) {
+          if (isReadOnlySubagentHook(payload, env)) {
+            return {};
+          }
+          const compactRadar = buildMemoryRadar({
+            store,
+            profileStore,
+            cwd,
+            compact: true,
+            ctx: hookCtx,
+          });
+          if (hasCatalog && !prev.radarInjected) {
+            leaseManager.upsertHookSessionState(
+              sessionId,
+              {
+                radarInjected: true,
+                baselineRevisions: compactRadar.taxonomy.totalRevisions,
+                lastNudgedInvocation: prev.lastNudgedInvocation || 0,
+                userTurnCount: prev.userTurnCount || 0,
+                lastPromptHash: promptHash ?? prev.lastPromptHash ?? null,
+                updatedAt: Date.now(),
+              },
+              { sessionId, env, offTheRecord: isOtr }
+            );
+          }
+          return formatHookSystemInjection(compactRadar.markdown, isClaudeCode, 'UserPromptSubmit');
+        }
 
         // Mid-session zero-restart activation: session missed SessionStart -> inject Radar once!
         if (!prev.radarInjected) {

@@ -8,19 +8,20 @@ description: >-
   architectural decisions, benchmark facts, reusable patterns, and repo handoffs.
 ---
 
-# Slipdex Memory Skill (`slipdex` v0.4.2)
+# Slipdex Memory Skill (`slipdex` v0.4.3)
 
 Use Slipdex for low-token cross-session memory, consented user context, and append-only revision lineage across coding agents.
 
 ---
 
-## 1. Turn-0 Read & Instant Memory Packs (`read_file`)
+## 1. Turn-0 Read, Compaction Recovery & Instant Memory Packs (`read_file`)
 
 1. **Check the Session Radar:**
    - If `[Slipdex Memory Radar]` is already present in your context, use its `Local time`, `Shared identity`, `Recent pulse`, `Domains`, and `Memory packs` directly without running an extra startup command.
-   - If `[Slipdex Memory Radar]` is not present yet, run once:
+   - If `[Slipdex Memory Radar]` is missing (or was dropped after context compaction in a long session), run once:
      ```bash
-     slipdex radar
+     slipdex radar              # Full session radar (~250-350 tokens)
+     slipdex radar --compact    # Post-compaction refresh (~120 tokens: pinned rules, domains, packs)
      ```
      *(Or via MCP: call `slipdex_vault_status` or `slipdex_context_pack` with `budget: 800`.)*
 
@@ -29,6 +30,7 @@ Use Slipdex for low-token cross-session memory, consented user context, and appe
 
 3. **Read Relevant Domain Packs in `< 5 ms` via `read_file`:**
    - Whenever the user's request touches a domain listed under `Memory packs`, read that `.md` file directly with your file-reading tool (`read_file` / `Read` / `View`) instead of spawning a shell search.
+   - Active pack-head slips and pinned rules are decay-protected automatically (`hitCount` strictly counts CLI/MCP recall touches, never direct `read_file` pack reads).
    - Follow cross-domain `See Also` links inside the pack when the task spans multiple areas.
    - Use CLI search only when looking up older long-tail entries omitted from a pack or querying across specific filters:
      ```bash
@@ -67,6 +69,8 @@ Never store unverified guesses, transient chat filler, API keys, tokens, or pass
 - **Architectural or Stack Trade-Off (`decision`):**
   ```bash
   slipdex decision "Use keyset cursor pagination on events table" --rationale "Avoids O(N) OFFSET scan degradation above 100k rows" --domain backend --project billing-api --tags sql,pagination
+  # Mark exploratory/provisional plans with --tentative and optional --ttl (e.g. 7d):
+  slipdex decision "Evaluate dual-write migration before cutover" --domain backend --tentative --ttl 14d
   ```
 - **Measured Benchmark, Limit, or Environment Fact (`fact`):**
   ```bash
@@ -81,9 +85,10 @@ Never store unverified guesses, transient chat filler, API keys, tokens, or pass
 
 ---
 
-## 4. Updating Rules & Session Handoffs
+## 4. Conflict Detection, Updating Rules & Session Handoffs
 
-- **Update or Replace an Existing Slip (Never Duplicate Contradicting Rules):**
+- **Resolve Write-Time Conflicts (Never Leave Contradicting Rules Active):**
+  - `prefer`, `decision`, `gotcha`, and `remember` automatically scan active/pinned slips in the same vault and return `potentialConflicts` (and a CLI `[potential-conflict]` hint) when an existing slip overlaps or conflicts. Follow the suggested command to supersede or refine the older slip:
   ```bash
   slipdex supersede <oldId> "Updated rule text" --domain <domain> --rationale "Why the rule changed"
   slipdex edit <id> --if-rev <currentRev> --text "Refined text" --fix "Refined fix"
@@ -96,7 +101,7 @@ Never store unverified guesses, transient chat filler, API keys, tokens, or pass
   ```
 - **Maintenance, Auto-Fix & 1-Click Migration:**
   ```bash
-  slipdex audit --fix                      # Auto-fix safe FTS5/file-ref/low-signal issues
+  slipdex audit --fix                      # Auto-fix safe FTS5/file-ref/low-signal issues; surfaces BRAIN-009 tentative/expired overlaps
   slipdex interop discover                 # Auto-detect Claude, Codex, Cursor, OpenCode, Obsidian sources
   slipdex clean --scope cache --dry-run    # Preview safe cache/pack cleanup (human-only for vault/all)
   ```

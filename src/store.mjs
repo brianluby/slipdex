@@ -20,6 +20,7 @@ import {
   normalizeFiles,
   normalizeTags,
   normalizeVaultName,
+  parseSlipTtlMs,
   readSlipdexConfig,
   redactSecrets,
   resolveConfinedWorkspaceFile,
@@ -28,7 +29,7 @@ import {
 } from './contracts.mjs';
 import { onlineBackup, openSqlite, withImmediateTx } from './driver.mjs';
 import { classifyIngest, enforceSecretGuard, synthesizeTitle } from './classifier.mjs';
-import { syncMemoryPacks, updateHooklessClientPackIndexes } from './packs.mjs';
+import { inspectCompiledPackState, syncMemoryPacks, updateHooklessClientPackIndexes } from './packs.mjs';
 
 const GENERIC_AUTO_LINK_TAGS = new Set(['general', 'note', 'fact']);
 
@@ -71,6 +72,7 @@ const HYGIENE_PROMPT_INSTRUCTIONS = {
   'BRAIN-004': ['Document the evidence and reason for the decision.', '--rationale "<verified rationale>"'],
   'BRAIN-005': ['Reconcile the duplicate or conflicting guidance with evidence.', '--text "<reconciled guidance>"'],
   'BRAIN-007': ['Distill the slip into a focused entry under 2000 characters.', '--text "<concise text>"'],
+  'BRAIN-009': ['Confirm whether this older or tentative entry was superseded by newer guidance; archive, supersede, or verify it.', '--text "<updated verified guidance>"'],
 };
 
 function isLowSignal(text) {
@@ -372,7 +374,32 @@ function buildBodySnapshot(input, existing = null) {
     });
   }
 
-  return {
+  const tentative = input.tentative !== undefined ? Boolean(input.tentative) : Boolean(base.tentative);
+  const promotingTentative = input.tentative === false && Boolean(base.tentative);
+  const rawConfidence =
+    input.confidence !== undefined
+      ? input.confidence
+      : input.tentative === true && base.confidence === 0.9
+        ? 0.6
+        : promotingTentative && base.confidence === 0.6
+          ? 0.9
+          : base.confidence;
+  let expiresAt = base.expiresAt ?? null;
+  if (input.expiresAt !== undefined) {
+    expiresAt = input.expiresAt === null ? null : (Number.isFinite(Number(input.expiresAt)) ? Math.trunc(Number(input.expiresAt)) : null);
+  } else if (input.ttl !== undefined) {
+    const rawTtl = input.ttl === null ? '' : String(input.ttl).trim();
+    const lowerTtl = rawTtl.toLowerCase();
+    if (input.ttl === null || lowerTtl === 'none' || lowerTtl === 'clear') {
+      expiresAt = null;
+    } else if (rawTtl !== '') {
+      expiresAt = Date.now() + parseSlipTtlMs(rawTtl);
+    }
+  } else if (promotingTentative) {
+    expiresAt = null;
+  }
+
+  const snap = {
     kind: input.kind !== undefined ? normalizeKind(input.kind) : normalizeKind(base.kind),
     domain: input.domain !== undefined ? normalizeDomain(input.domain) : normalizeDomain(base.domain),
     text,
@@ -381,9 +408,12 @@ function buildBodySnapshot(input, existing = null) {
     alternatives: input.alternatives !== undefined ? String(input.alternatives ?? '').trim().slice(0, 4000) : String(base.alternatives || ''),
     tags: input.tags !== undefined ? normalizeTags(input.tags) : normalizeTags(base.tags),
     files: input.files !== undefined ? normalizeFiles(input.files) : normalizeFiles(base.files),
-    confidence: input.confidence !== undefined ? normalizeConfidence(input.confidence) : normalizeConfidence(base.confidence),
+    confidence: normalizeConfidence(rawConfidence),
     pinned: input.pinned !== undefined ? Boolean(input.pinned) : Boolean(base.pinned),
   };
+  if (tentative) snap.tentative = true;
+  if (Number.isSafeInteger(expiresAt) && expiresAt > 0) snap.expiresAt = expiresAt;
+  return snap;
 }
 
 function formatOrigin(row) {
@@ -422,6 +452,8 @@ function formatSlipRow(row, vaultName, vaultId) {
     files,
     confidence: normalizeConfidence(body.confidence),
     pinned: Boolean(body.pinned),
+    tentative: Boolean(body.tentative),
+    expiresAt: Number.isSafeInteger(Number(body.expiresAt)) && Number(body.expiresAt) > 0 ? Number(body.expiresAt) : null,
     state: String(row.state),
     humanVerified,
     legacyLocked,
@@ -443,22 +475,10 @@ function formatSlipRow(row, vaultName, vaultId) {
 
 function formatRevisionRow(row) {
   const body = safeJsonParse(row.body_json, {});
-  return {
-    memoryId: Number(row.memory_id),
-    rev: Number(row.rev),
-    title: String(row.title),
-    body: {
-      kind: body.kind || 'fact',
-      domain: body.domain || 'general',
-      text: String(body.text || ''),
-      fix: String(body.fix || ''),
-      rationale: String(body.rationale || ''),
-      alternatives: String(body.alternatives || ''),
-      tags: normalizeTags(body.tags),
-      files: normalizeFiles(body.files),
-      confidence: normalizeConfidence(body.confidence),
-      pinned: Boolean(body.pinned),
-    },
+  const revTentative = Boolean(body.tentative);
+  const revExpiresAt =
+    Number.isSafeInteger(Number(body.expiresAt)) && Number(body.expiresAt) > 0 ? Number(body.expiresAt) : null;
+  const formattedBody = {
     kind: body.kind || 'fact',
     domain: body.domain || 'general',
     text: String(body.text || ''),
@@ -469,6 +489,26 @@ function formatRevisionRow(row) {
     files: normalizeFiles(body.files),
     confidence: normalizeConfidence(body.confidence),
     pinned: Boolean(body.pinned),
+  };
+  if (revTentative) formattedBody.tentative = true;
+  if (revExpiresAt !== null) formattedBody.expiresAt = revExpiresAt;
+  return {
+    memoryId: Number(row.memory_id),
+    rev: Number(row.rev),
+    title: String(row.title),
+    body: formattedBody,
+    kind: formattedBody.kind,
+    domain: formattedBody.domain,
+    text: formattedBody.text,
+    fix: formattedBody.fix,
+    rationale: formattedBody.rationale,
+    alternatives: formattedBody.alternatives,
+    tags: formattedBody.tags,
+    files: formattedBody.files,
+    confidence: formattedBody.confidence,
+    pinned: formattedBody.pinned,
+    tentative: revTentative,
+    expiresAt: revExpiresAt,
     state: String(row.state),
     humanVerified: Number(row.human_verified) === 1,
     legacyLocked: Number(row.legacy_locked) === 1,
@@ -553,6 +593,141 @@ function insertOrigin(db, prov, now) {
     now
   );
   return originId;
+}
+
+function slipMatchesLeaseFilter(slip, vaultMeta) {
+  const allowed = vaultMeta?._filterTags;
+  if (!allowed || allowed.length === 0) return true;
+  return Array.isArray(slip?.tags) && slip.tags.some((t) => allowed.includes(t));
+}
+
+function detectPotentialConflictsOnWrite(db, vaultMeta, selfId, title, body, opts = {}) {
+  const numSelfId = Number(selfId);
+  if (!Number.isInteger(numSelfId) || numSelfId < 1 || !body || typeof body !== 'object') return [];
+  const threshold = Number.isFinite(Number(opts.threshold)) ? Math.max(0.25, Math.min(0.95, Number(opts.threshold))) : 0.48;
+  const selfDomain = normalizeDomain(body.domain || 'general');
+  const selfTags = new Set(normalizeTags(body.tags).filter((t) => !GENERIC_AUTO_LINK_TAGS.has(t)));
+  const selfTokens = nonStopwordTokenSet(`${title} ${body.text}`);
+  const candById = new Map();
+  const ftsScoreById = new Map();
+
+  // 1. Local FTS5 BM25 candidate fetch (fast indexed lookup)
+  const ftsQuery = buildFtsMatchQuery(`${title} ${body.text}`);
+  if (ftsQuery) {
+    try {
+      const ftsRows = db
+        .prepare(
+          `SELECT m.id, m.head_rev, r.title, r.body_json, r.state, r.human_verified, r.legacy_locked,
+                  bm25(current_fts) AS rank_score
+           FROM current_fts
+           JOIN memories m ON m.id = current_fts.rowid
+           JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+           WHERE current_fts MATCH ? AND r.state = 'active' AND m.id <> ?
+           ORDER BY rank_score ASC
+           LIMIT 16`
+        )
+        .all(ftsQuery, numSelfId);
+      for (const row of ftsRows) {
+        const id = Number(row.id);
+        candById.set(id, row);
+        const rawBm25 = Number(row.rank_score);
+        const absScore = Number.isFinite(rawBm25) ? Math.abs(rawBm25) : 0;
+        ftsScoreById.set(id, Math.min(0.32, absScore / (absScore + 4)));
+      }
+    } catch {
+      // intentional: malformed FTS syntax falls back cleanly to active scan below
+      ftsScoreById.clear();
+    }
+  }
+
+  // 2. Explicitly include active pinned slips and recent same-domain active slips so older pinned rules are never missed in >64-slip vaults
+  const pinnedRows = db
+    .prepare(
+      `SELECT m.id, m.head_rev, r.title, r.body_json, r.state, r.human_verified, r.legacy_locked
+       FROM memories m
+       JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+       WHERE r.state = 'active' AND m.id <> ? AND json_extract(r.body_json, '$.pinned') = 1
+       ORDER BY m.updated_at DESC, m.id DESC
+       LIMIT 64`
+    )
+    .all(numSelfId);
+  for (const row of pinnedRows) {
+    const id = Number(row.id);
+    if (!candById.has(id)) candById.set(id, row);
+  }
+
+  const sameDomainRows = db
+    .prepare(
+      `SELECT m.id, m.head_rev, r.title, r.body_json, r.state, r.human_verified, r.legacy_locked
+       FROM memories m
+       JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
+       WHERE r.state = 'active' AND m.id <> ? AND json_extract(r.body_json, '$.domain') = ?
+       ORDER BY m.updated_at DESC, m.id DESC
+       LIMIT 48`
+    )
+    .all(numSelfId, selfDomain);
+  for (const row of sameDomainRows) {
+    const id = Number(row.id);
+    if (!candById.has(id)) candById.set(id, row);
+  }
+
+  const hits = [];
+  for (const row of candById.values()) {
+    const candBody = safeJsonParse(row.body_json, {});
+    if (!slipMatchesLeaseFilter({ tags: normalizeTags(candBody.tags) }, vaultMeta)) continue;
+    const candDomain = normalizeDomain(candBody.domain || 'general');
+    const candKind = candBody.kind || 'fact';
+    const candPinned = Boolean(candBody.pinned);
+    const candTags = normalizeTags(candBody.tags).filter((t) => !GENERIC_AUTO_LINK_TAGS.has(t));
+    let sharedTags = 0;
+    for (const tag of candTags) {
+      if (selfTags.has(tag)) sharedTags += 1;
+    }
+    const candTokens = nonStopwordTokenSet(`${row.title || ''} ${candBody.text || ''}`);
+    const tokenSim = jaccard(selfTokens, candTokens);
+    const directiveConflict = isDirectiveConflict(body.text, candBody.text || '');
+    const sameDomain = candDomain === selfDomain;
+    const ftsBoost = ftsScoreById.get(Number(row.id)) ?? 0;
+
+    // Require genuine topical overlap or opposing directive before considering a conflict
+    const pinnedTopicalOverlap =
+      sameDomain && candPinned && (tokenSim >= 0.18 || (sharedTags >= 1 && tokenSim >= 0.1));
+    if (!directiveConflict && tokenSim < 0.16 && sharedTags < 2 && !pinnedTopicalOverlap) {
+      continue;
+    }
+
+    let score =
+      ftsBoost +
+      tokenSim * 0.65 +
+      (sameDomain ? 0.14 : 0) +
+      Math.min(0.2, sharedTags * 0.1) +
+      (directiveConflict ? 0.36 : 0) +
+      (candPinned ? 0.22 : 0) +
+      (body.kind === 'decision' && (candKind === 'decision' || candKind === 'preference') ? 0.08 : 0);
+    score = Math.min(1, score);
+
+    if (score < threshold) continue;
+    const reason = directiveConflict
+      ? 'directive-conflict'
+      : candPinned
+        ? 'pinned-overlap'
+        : 'high-overlap';
+    hits.push({
+      id: Number(row.id),
+      rev: Number(row.head_rev),
+      kind: candKind,
+      domain: candDomain,
+      pinned: candPinned,
+      title: String(row.title || ''),
+      score: Number(score.toFixed(2)),
+      reason,
+      suggestedCommand: `slipdex supersede ${Number(row.id)} --vault ${vaultMeta.name}`,
+    });
+  }
+
+  return hits
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.score - a.score || b.id - a.id)
+    .slice(0, 3);
 }
 
 function autoLinkRelatedSlips(db, memoryId, body, now, opts = {}) {
@@ -1041,12 +1216,6 @@ export function createSlipdexStore(opts = {}) {
       });
     }
     return meta;
-  }
-
-  function slipMatchesLeaseFilter(slip, vaultMeta) {
-    const allowed = vaultMeta?._filterTags;
-    if (!allowed || allowed.length === 0) return true;
-    return Array.isArray(slip?.tags) && slip.tags.some((t) => allowed.includes(t));
   }
 
   function assertRowVisibleInScope(tags, vaultMeta, notFoundCode, notFoundMsg) {
@@ -1808,15 +1977,26 @@ export function createSlipdexStore(opts = {}) {
           }
           effVaultMeta = toVaultMeta(latestRow, { locked: false, filterTags: reWrite.filterTags });
         }
-        const canReadTargetNow =
-          Boolean(latestRow) &&
-          checkVaultLease(latestRow, {
-            explicitVault: true,
-            operation: 'read',
-            actor: authProv.sourceActor,
-            sessionId: authProv.sourceSessionId,
-            tags: body.tags,
-          }).allowed;
+        const readAccess = latestRow
+          ? checkVaultLease(latestRow, {
+              explicitVault: true,
+              operation: 'read',
+              actor: authProv.sourceActor,
+              sessionId: authProv.sourceSessionId,
+              tags: body.tags,
+            })
+          : { allowed: false, filterTags: null };
+        const canReadTargetNow = Boolean(latestRow) && readAccess.allowed;
+        const effectiveConflictTags =
+          Array.isArray(effVaultMeta._filterTags) && effVaultMeta._filterTags.length > 0 &&
+          Array.isArray(readAccess.filterTags) && readAccess.filterTags.length > 0
+            ? effVaultMeta._filterTags.filter((t) => readAccess.filterTags.includes(t))
+            : Array.isArray(readAccess.filterTags) && readAccess.filterTags.length > 0
+              ? readAccess.filterTags
+              : effVaultMeta._filterTags;
+        const conflictVaultMeta = effectiveConflictTags?.length
+          ? { ...effVaultMeta, _filterTags: effectiveConflictTags }
+          : effVaultMeta;
 
         const canonicalMatches = skipDedup
           ? []
@@ -1904,12 +2084,19 @@ export function createSlipdexStore(opts = {}) {
         }
 
         const slip = loadSlipById(db, effVaultMeta.name, effVaultMeta.vaultId, memoryId);
+        const potentialConflicts =
+          effVaultMeta.storeKind === 'text' && !input.skipConflictCheck
+            ? detectPotentialConflictsOnWrite(db, conflictVaultMeta, memoryId, title, body, {
+                threshold: input.conflictThreshold,
+              })
+            : [];
         return {
           action: 'inserted',
           vault: effVaultMeta.name,
           slip,
           promoteToCodeGate: false,
           repeatCount: 1,
+          potentialConflicts,
         };
       });
     });
@@ -3935,6 +4122,14 @@ export function createSlipdexStore(opts = {}) {
           'SLIP_NOT_FOUND',
           `Slip #${numOldId} not found in vault "${vaultMeta.name}"`
         );
+        const replacementConfidence =
+          newInput.confidence !== undefined
+            ? newInput.confidence
+            : newInput.tentative === true
+              ? undefined
+              : oldBody.tentative && oldBody.confidence === 0.6
+                ? 0.9
+                : oldBody.confidence;
         const replacementBody = buildBodySnapshot({
           kind: newInput.kind ?? oldBody.kind,
           domain: newInput.domain ?? oldBody.domain,
@@ -3944,8 +4139,11 @@ export function createSlipdexStore(opts = {}) {
           alternatives: newInput.alternatives ?? '',
           tags: newInput.tags ?? oldBody.tags,
           files: newInput.files ?? oldBody.files,
-          confidence: newInput.confidence ?? oldBody.confidence,
+          confidence: replacementConfidence,
           pinned: newInput.pinned ?? oldBody.pinned,
+          tentative: Boolean(newInput.tentative),
+          ttl: newInput.ttl,
+          expiresAt: newInput.expiresAt,
         });
         const winningFilterTags = authorizeMutationTagSets(
           vaultMeta,
@@ -5988,17 +6186,33 @@ export function createSlipdexStore(opts = {}) {
             }
           }
 
+          if (slip.expiresAt && slip.expiresAt <= Date.now()) {
+            pushFinding(
+              'BRAIN-009',
+              'warning',
+              ref,
+              `Tentative/TTL slip expired on ${new Date(slip.expiresAt).toISOString().slice(0, 10)}`,
+              slip.title,
+              `Archive, supersede, or extend TTL for ${ref}.`
+            );
+          }
+
           if (!byDomain.has(slip.domain)) byDomain.set(slip.domain, []);
           byDomain.get(slip.domain).push(slip);
         }
 
+        const nowAuditMs = Date.now();
         for (const group of byDomain.values()) {
+          const flaggedDuplicatePairs = new Set();
           for (let i = 0; i < group.length; i += 1) {
             const aTok = nonStopwordTokenSet(group[i].text);
             for (let j = i + 1; j < group.length; j += 1) {
               const bTok = nonStopwordTokenSet(group[j].text);
               const sim = jaccard(aTok, bTok);
               if (sim >= 0.72 || isDirectiveConflict(group[i].text, group[j].text)) {
+                const pairMin = Math.min(group[i].id, group[j].id);
+                const pairMax = Math.max(group[i].id, group[j].id);
+                flaggedDuplicatePairs.add(`${pairMin}:${pairMax}`);
                 pushFinding(
                   'BRAIN-005',
                   'warning',
@@ -6006,6 +6220,44 @@ export function createSlipdexStore(opts = {}) {
                   `Near-duplicate or directive conflict with ${v.name}#${group[j].id} (similarity=${sim.toFixed(2)})`,
                   group[i].title,
                   `Supersede or merge ${v.name}#${group[i].id} and ${v.name}#${group[j].id}.`
+                );
+              }
+            }
+          }
+
+          // BRAIN-009: surface older overlapping decisions or tentative entries overshadowed by newer decisions
+          const decisions = group.filter((s) => s.kind === 'decision');
+          for (let i = 0; i < decisions.length; i += 1) {
+            const a = decisions[i];
+            const aTags = new Set(a.tags.filter((t) => !GENERIC_AUTO_LINK_TAGS.has(t)));
+            const aTok = nonStopwordTokenSet(a.text);
+            for (let j = i + 1; j < decisions.length; j += 1) {
+              const b = decisions[j];
+              const pairKey = a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`;
+              if (flaggedDuplicatePairs.has(pairKey)) continue;
+              const older = a.createdAt < b.createdAt || (a.createdAt === b.createdAt && a.id < b.id) ? a : b;
+              const newer = older === a ? b : a;
+              const bTags = new Set(b.tags.filter((t) => !GENERIC_AUTO_LINK_TAGS.has(t)));
+              let sharedTags = 0;
+              for (const t of aTags) if (bTags.has(t)) sharedTags += 1;
+              const sim = jaccard(aTok, nonStopwordTokenSet(b.text));
+              const olderIsTentative = older.tentative || older.confidence < 0.8;
+              const hasOverlap =
+                (sharedTags >= 2 && (sim >= 0.15 || olderIsTentative)) ||
+                sim >= 0.35 ||
+                (olderIsTentative &&
+                  !older.humanVerified &&
+                  (sharedTags >= 1 || sim >= 0.18) &&
+                  (newer.humanVerified || nowAuditMs - older.updatedAt >= 14 * 86_400_000));
+              if (hasOverlap) {
+                const olderLabel = olderIsTentative ? 'Older tentative decision' : 'Older decision';
+                pushFinding(
+                  'BRAIN-009',
+                  'warning',
+                  `${v.name}#${older.id}`,
+                  `${olderLabel} overlaps newer ${v.name}#${newer.id} (sharedTags=${sharedTags}, similarity=${sim.toFixed(2)})`,
+                  older.title,
+                  `Confirm whether ${v.name}#${older.id} is superseded by ${v.name}#${newer.id} or archive it.`
                 );
               }
             }
@@ -6374,11 +6626,29 @@ export function createSlipdexStore(opts = {}) {
     }
 
     let archivedCount = 0;
+    let skippedPackProtectedCount = 0;
     if (scope !== 'cache') {
-      const cutoff = Date.now() - NINETY_DAYS_MS;
+      const nowMs = Date.now();
+      const cutoff = nowMs - NINETY_DAYS_MS;
+      const packState = scope === 'stale'
+        ? inspectCompiledPackState({ dataDir: paths.dataRoot, env: ctx.env || env })
+        : { activePackSlipKeys: new Map() };
       const archiveCtx = { ...ctx, skipPackSync: true };
       const affected = updateMaintenanceHeads(openMaintenanceVaults(vault, ctx), { dryRun, activeOnly: true }, (name, row, body) => {
-        if (scope === 'stale' && (body.pinned || Math.max(row.updated_at, row.last_accessed_at ?? 0) > cutoff)) return false;
+        if (scope === 'stale') {
+          const isExpiredTtl = Number.isSafeInteger(Number(body.expiresAt)) && Number(body.expiresAt) > 0 && Number(body.expiresAt) <= nowMs;
+          if (body.pinned || row.human_verified || row.legacy_locked) {
+            return false;
+          }
+          if (!isExpiredTtl) {
+            if (Math.max(row.updated_at, row.last_accessed_at ?? 0) > cutoff) return false;
+            const packInfo = packState.activePackSlipKeys.get(`${name}:${row.id}`);
+            if (packInfo) {
+              skippedPackProtectedCount += 1;
+              return false;
+            }
+          }
+        }
         if (ctx.actor !== 'human' && (row.human_verified || row.legacy_locked)) return false;
         return dryRun || archiveSlip(name, row.id, { ifRev: row.head_rev }, archiveCtx).action === 'archived';
       });
@@ -6386,13 +6656,23 @@ export function createSlipdexStore(opts = {}) {
     }
     const runtime = scope === 'vault' ? {} : cleanRuntime(root, { dryRun, clearHooks: false });
     const packsSynced = !dryRun && resyncAllOpenPacks(ctx, { forceImmediate: true });
-    return { ok: true, scope, archivedCount, ...runtime, packsSynced, dryRun };
+    return {
+      ok: true,
+      scope,
+      archivedCount,
+      ...(scope === 'stale' ? { skippedPackProtectedCount } : {}),
+      ...runtime,
+      packsSynced,
+      dryRun,
+    };
   }
 
-  function runAuditStale({ vault, domain, ctx = {} } = {}) {
+  function runAuditStale({ vault, domain, staleDays = 90, ctx = {} } = {}) {
     const otr = isOffTheRecordActive(ctx);
     const actor = ctx.actor || 'agent';
     const filterDomain = domain ? normalizeDomain(domain) : null;
+    const clampedDays = Math.min(3650, Math.max(1, Math.trunc(Number(staleDays) || 90)));
+    const staleThresholdMs = clampedDays * 86_400_000;
     const now = Date.now();
 
     const vaults = vault
@@ -6415,6 +6695,8 @@ export function createSlipdexStore(opts = {}) {
     const contradictionCandidates = [];
     const codeGateCandidates = [];
     const dormantEntries = [];
+    let packProtectedCount = 0;
+    const packState = inspectCompiledPackState({ dataDir: paths.dataRoot, env: ctx.env || env });
 
     for (const v of vaults) {
       const readOnly = otr || !vaultRwHandles.has(v.vaultId);
@@ -6452,14 +6734,27 @@ export function createSlipdexStore(opts = {}) {
             });
           }
 
-          const lastTouch = slip.lastAccessedAt ?? slip.updatedAt;
-          if (!slip.pinned && slip.hitCount === 0 && now - lastTouch >= NINETY_DAYS_MS) {
+          const packInfo = packState.activePackSlipKeys.get(`${v.name}:${slip.id}`);
+          const rawPackReadAt = packInfo?.readAfterWrite ? Math.trunc(packInfo.atimeMs) : null;
+          const packLastReadAt = rawPackReadAt !== null ? Math.min(now, rawPackReadAt) : null;
+          const isExpiredTtl = Boolean(slip.expiresAt && slip.expiresAt <= now);
+          const lastTouch = Math.min(now, Math.max(slip.lastAccessedAt ?? 0, slip.updatedAt ?? 0, packLastReadAt ?? 0));
+          const isHardProtected = slip.pinned || slip.humanVerified || slip.legacyLocked;
+          if (isHardProtected) {
+            if (packInfo && slip.hitCount === 0) packProtectedCount += 1;
+          } else if (packInfo && !isExpiredTtl) {
+            if (slip.hitCount === 0) packProtectedCount += 1;
+          } else if (isExpiredTtl || (slip.hitCount === 0 && now - lastTouch >= staleThresholdMs)) {
             dormantEntries.push({
               vault: v.name,
               id: slip.id,
               title: slip.title,
               domain: slip.domain,
-              daysDormant: Math.floor((now - lastTouch) / 86_400_000),
+              reason: isExpiredTtl ? 'ttl-expired' : 'dormant',
+              daysDormant: Math.max(0, Math.floor((now - lastTouch) / 86_400_000)),
+              expiredTtl: isExpiredTtl,
+              packIncluded: Boolean(packInfo),
+              packLastReadAt,
             });
           }
         }
@@ -6508,6 +6803,8 @@ export function createSlipdexStore(opts = {}) {
       contradictionCandidates,
       codeGateCandidates,
       dormantEntries,
+      packProtectedCount,
+      hitCountNote: 'hitCount tracks CLI/MCP recall touches only; direct read_file reads on compiled packs/*.md are exempt from unused decay.',
     };
   }
 

@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { openSqlite } from '../src/driver.mjs';
 import { VERSION, foldTurkish, redactSecrets } from '../src/contracts.mjs';
-import { classifyIngest, enforceSecretGuard } from '../src/classifier.mjs';
+import { classifyIngest, enforceSecretGuard, synthesizeTitle } from '../src/classifier.mjs';
 import { listMemoryPackIndex, refreshHooklessIdentityLine, syncMemoryPacks, updateHooklessClientPackIndexes } from '../src/packs.mjs';
 import { createSlipdexStore } from '../src/store.mjs';
 import { migrateLegacyBrainDb } from '../src/migrate.mjs';
@@ -3074,7 +3074,7 @@ test('17. v0.4 migrates legacy 8-field profile.db, routes routine/role/focus PII
   const localKeyPath = path.join(profileDir, '.profile.key');
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-  assert.equal(VERSION, '0.4.2');
+  assert.equal(VERSION, '0.4.3');
 
   const CANARY_UNSHARED_EMAIL = 'canary-unshared-040@example.test';
   const CANARY_GATED_PACK = 'CANARY_GATED_PACK_991122_NEVER_IN_MD';
@@ -3459,7 +3459,7 @@ test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B 
   const stack = createStack(dataDir);
 
   try {
-    assert.equal(VERSION, '0.4.2');
+    assert.equal(VERSION, '0.4.3');
 
     // 1. Read-only subagent detection & per-session hook_sessions in leases.db (Items #1 & #2)
     assert.equal(isReadOnlySubagentHook({ subagentType: 'research' }, {}), true);
@@ -4342,6 +4342,595 @@ test('19. v0.4.2 Presentation-Ready: 1-click source discovery, Doctor auto-fix +
   } finally {
     if (studio) await studio.close();
     if (stack) stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('20. v0.4.3 Field-Report Hardening: write-time conflict detection, pack-read decay protection, compaction radar/PreCompact, clean auto-titles, and tentative/TTL BRAIN-009 hygiene', async () => {
+  const tmp = makeTempDir('slipdex-v043-');
+  const dataDir = path.join(tmp, 'data');
+  const fakeHome = path.join(tmp, 'home');
+  const repoDir = path.join(tmp, 'demo-service');
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  const stack = createStack(dataDir);
+  const humanCtx = { actor: 'human', sessionId: 'h-v043', harness: 'cli' };
+  const agentCtx = { actor: 'agent', sessionId: 'a-v043', harness: 'antigravity' };
+
+  try {
+    // 1. [P2] Auto-title clean clause/word truncation & balanced delimiters (no unclosed "(" or dangling "+")
+    const noisyText =
+      'Always use transactional outbox publishing across distributed payment workers (including retry backoff + dead-letter queue routing and idempotency keys)';
+    const derived = synthesizeTitle(noisyText);
+    assert.ok(derived.length <= 96, `Derived title must be <= 96 chars (got ${derived.length}: ${derived})`);
+    assert.equal(derived.includes('('), false, `Must not leave an unclosed parenthesis in truncated title: "${derived}"`);
+    assert.equal(/[+\-:/|&]$/.test(derived.replace(/\.+$/, '')), false, `Must not end with dangling operator: "${derived}"`);
+    assert.equal(derived.endsWith('...'), true, `Truncated single-clause title should append clean "...": "${derived}"`);
+
+    const nestedOpeners = '(alpha (beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega';
+    const derivedNested = synthesizeTitle(nestedOpeners);
+    assert.equal(derivedNested.includes('('), false, `Nested unmatched openers must be stripped cleanly: "${derivedNested}"`);
+    assert.ok(derivedNested.length <= 96);
+
+    const quoteInsideParens =
+      'Always use (primary `alpha` and `beta) for production workloads across all clusters and services in this environment';
+    const derivedQuoteParens = synthesizeTitle(quoteInsideParens);
+    assert.equal(derivedQuoteParens.includes('('), false, `Quote stripping must never leave unclosed '(': "${derivedQuoteParens}"`);
+    assert.equal(synthesizeTitle('('.repeat(100)), 'Untitled slip', 'Pure delimiter junk must fall back safely to Untitled slip');
+
+    const balancedClause = 'Use keyset cursor pagination on audit tables. Never run deep OFFSET scans above one hundred thousand rows in production.';
+    assert.equal(
+      synthesizeTitle(balancedClause),
+      'Use keyset cursor pagination on audit tables',
+      'Clean first sentence boundary should be preferred without ellipsis'
+    );
+
+    // 2. [P1] Generic write-time conflict detection prioritizing pinned slips in same vault (zero hardcoded keywords)
+    const pinnedPref = stack.store.rememberSlip(
+      {
+        kind: 'preference',
+        domain: 'backend',
+        text: 'Always use sequential blocking batch flush for event pipeline exports.',
+        tags: ['pipeline', 'exports', 'batch'],
+        pinned: true,
+      },
+      humanCtx
+    );
+    assert.deepEqual(pinnedPref.potentialConflicts, [], 'First slip in domain must report zero potentialConflicts');
+
+    const opposingDecision = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'backend',
+        text: 'Never use sequential blocking batch flush for event pipeline exports; switch to streaming async chunks.',
+        rationale: 'Cuts p99 flush latency by 4x under load.',
+        tags: ['pipeline', 'exports', 'streaming'],
+      },
+      agentCtx
+    );
+    assert.ok(
+      Array.isArray(opposingDecision.potentialConflicts) && opposingDecision.potentialConflicts.length >= 1,
+      'Opposing decision in same domain must return structured potentialConflicts'
+    );
+    const topConflict = opposingDecision.potentialConflicts[0];
+    assert.equal(topConflict.id, pinnedPref.slip.id, 'Pinned conflicting preference must rank first');
+    assert.equal(topConflict.pinned, true);
+    assert.equal(topConflict.domain, 'backend');
+    assert.equal(topConflict.rev, 1);
+    assert.ok(topConflict.score >= 0.42, `Expected conflict score >= 0.42, got ${topConflict.score}`);
+    assert.ok(topConflict.suggestedCommand.includes(`slipdex supersede ${pinnedPref.slip.id}`));
+
+    // Unrelated slip in another domain must NOT trigger false-positive conflicts
+    const unrelatedSlip = stack.store.rememberSlip(
+      {
+        kind: 'fact',
+        domain: 'graphics',
+        text: 'WebGPU compute shaders align storage buffer offsets to 256 bytes.',
+        tags: ['webgpu', 'shaders'],
+      },
+      agentCtx
+    );
+    assert.deepEqual(unrelatedSlip.potentialConflicts, [], 'Unrelated domain/topic write must produce zero potentialConflicts');
+
+    // Verify CLI human output surfaces [potential-conflict] warning line and MCP returns potentialConflicts JSON
+    const cliConflict = spawnSync(
+      process.execPath,
+      [
+        SLIPDEX_BIN,
+        'decision',
+        'Avoid sequential blocking batch flush in event pipeline exports and use chunked streams.',
+        '--domain',
+        'backend',
+        '--tags',
+        'pipeline,exports',
+        '--data-dir',
+        dataDir,
+      ],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(cliConflict.status, 0, cliConflict.stderr);
+    assert.ok(
+      cliConflict.stdout.includes('[potential-conflict]'),
+      `CLI write must print [potential-conflict] warning line:\n${cliConflict.stdout}`
+    );
+
+    const mcpConflictRes = await runMcpRequests(stack, [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'slipdex_remember',
+          arguments: {
+            kind: 'decision',
+            domain: 'backend',
+            text: 'Disable sequential blocking batch flush in event pipeline exports.',
+            tags: ['pipeline', 'exports'],
+            tentative: true,
+            ttl: '7d',
+          },
+        },
+      },
+    ]);
+    const mcpWritePayload = parseJsonSafe(mcpConflictRes[1].result.content[0].text);
+    assert.equal(mcpWritePayload.slip.tentative, true);
+    assert.equal(mcpWritePayload.slip.confidence, 0.6);
+    assert.ok(Number.isInteger(mcpWritePayload.slip.expiresAt) && mcpWritePayload.slip.expiresAt > Date.now());
+    assert.ok(
+      mcpWritePayload.potentialConflicts.some((c) => c.id === pinnedPref.slip.id),
+      'MCP slipdex_remember must return potentialConflicts against active pinned slip'
+    );
+
+    // 3. [P2] Tentative plans, TTL expiry, and BRAIN-009 hygiene audit + actionable agent fix prompt
+    const tentativeOld = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'deploy',
+        text: 'Try canary rollout across blue-green cluster nodes during initial staging tests.',
+        rationale: 'Provisional rollout plan before production metrics arrive.',
+        tags: ['rollout', 'cluster', 'canary'],
+        tentative: true,
+        ttl: '14d',
+      },
+      agentCtx
+    );
+    assert.equal(tentativeOld.slip.tentative, true);
+    assert.equal(tentativeOld.slip.confidence, 0.6, '--tentative without explicit confidence must default to 0.6');
+    assert.ok(tentativeOld.slip.expiresAt > Date.now() + 13 * 86_400_000);
+
+    // Age tentativeOld by 2 hours and record a newer locked decision in the same domain with overlapping tags
+    const engMeta = stack.store.listVaults({ sessionContext: humanCtx }).find((v) => v.name === 'engineering');
+    const engDbPath = path.join(dataDir, 'vaults', `${engMeta.vaultId}.db`);
+    const now = Date.now();
+    const expiredTs = now - 3_600_000;
+    const rawEng = openSqlite(engDbPath);
+    try {
+      rawEng.prepare('UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?').run(
+        now - 7_200_000,
+        now - 7_200_000,
+        tentativeOld.slip.id
+      );
+    } finally {
+      rawEng.close();
+    }
+
+    const lockedNewer = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'deploy',
+        text: 'Adopt immutable rolling blue-green cluster rollout for production releases.',
+        rationale: 'Verified zero-downtime cutover across 10 staging runs.',
+        tags: ['rollout', 'cluster', 'canary'],
+      },
+      humanCtx
+    );
+    assert.equal(lockedNewer.slip.tentative, false);
+
+    // Verify TTL slip persisted tentative + future expiresAt inside immutable memory_revisions and is NOT prematurely flagged expired
+    const expiringSlip = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'experiments',
+        text: 'Temporary feature flag routing experiment for telemetry sampling.',
+        rationale: 'Expires after 24h benchmark.',
+        tags: ['telemetry', 'experiment'],
+        tentative: true,
+        ttl: '1h',
+      },
+      agentCtx
+    );
+    const rawEng2 = openSqlite(engDbPath);
+    try {
+      const revRow = rawEng2
+        .prepare('SELECT body_json FROM memory_revisions WHERE memory_id = ? AND rev = 1')
+        .get(expiringSlip.slip.id);
+      const parsedBody = JSON.parse(revRow.body_json);
+      assert.equal(parsedBody.tentative, true, 'memory_revisions JSON must persist tentative flag');
+      assert.ok(
+        Number.isInteger(parsedBody.expiresAt) && parsedBody.expiresAt > now,
+        'memory_revisions JSON must persist future expiresAt timestamp from --ttl'
+      );
+    } finally {
+      rawEng2.close();
+    }
+
+    const alreadyExpired = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'experiments',
+        text: 'Expired provisional benchmark experiment awaiting cleanup.',
+        rationale: 'Short-lived spike.',
+        tags: ['spike'],
+        tentative: true,
+        expiresAt: expiredTs,
+      },
+      agentCtx
+    );
+
+    const audit009 = stack.store.runAudit({ ctx: humanCtx });
+    const brain009Findings = audit009.findings.filter((f) => f.ruleId === 'BRAIN-009');
+    assert.ok(
+      brain009Findings.some((f) => f.source === `engineering#${tentativeOld.slip.id}` && /tentative decision overlaps newer/i.test(f.message)),
+      `Expected BRAIN-009 overshadowed tentative decision finding for engineering#${tentativeOld.slip.id}`
+    );
+    assert.ok(
+      brain009Findings.some((f) => f.source === `engineering#${alreadyExpired.slip.id}` && /TTL slip expired/i.test(f.message)),
+      `Expected BRAIN-009 expired TTL finding for engineering#${alreadyExpired.slip.id}`
+    );
+    assert.equal(
+      brain009Findings.some((f) => f.source === `engineering#${expiringSlip.slip.id}`),
+      false,
+      'Unexpired future TTL slip must NOT be falsely flagged by BRAIN-009'
+    );
+    const hygienePrompt009 = stack.store.buildHygieneAgentPrompt({ ctx: humanCtx });
+    assert.ok(
+      hygienePrompt009.prompt.includes('BRAIN-009'),
+      'Hygiene agent prompt must include BRAIN-009 cleanup instructions'
+    );
+
+    // Invalid TTL must exit 2 with INVALID_TTL
+    const badTtlCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'decision', 'Bad ttl duration test', '--domain', 'deploy', '--ttl', 'forever', '--data-dir', dataDir],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(badTtlCli.status, 2, 'Invalid --ttl must exit 2');
+
+    // 4. [P1] read_file pack-read decay protection: active compiled pack-head slips with hitCount=0 & age > 90d MUST NOT be archived as stale!
+    syncMemoryPacks({ store: stack.store, ctx: humanCtx });
+    const oldTs = now - 120 * 86_400_000;
+    const rawEng3 = openSqlite(engDbPath);
+    try {
+      // Backdate unrelatedSlip (compiled into packs/graphics.md, hit_count=0, unpinned) AND pinnedPref
+      rawEng3.prepare('UPDATE memories SET created_at = ?, updated_at = ?, last_accessed_at = NULL, hit_count = 0 WHERE id = ?').run(
+        oldTs,
+        oldTs,
+        unrelatedSlip.slip.id
+      );
+      rawEng3.prepare('UPDATE memories SET created_at = ?, updated_at = ?, last_accessed_at = NULL, hit_count = 0 WHERE id = ?').run(
+        oldTs,
+        oldTs,
+        pinnedPref.slip.id
+      );
+    } finally {
+      rawEng3.close();
+    }
+
+    // Create an aged slip in a gated (non-pack) vault that SHOULD still be flagged as dormant & archived when stale
+    stack.store.ensureVault('private-archive-test', { mode: 'on-demand', encryptionTier: 'gated' }, humanCtx);
+    const nonPackAged = stack.store.rememberSlip(
+      {
+        vault: 'private-archive-test',
+        kind: 'fact',
+        domain: 'misc',
+        text: 'Aged unpinned slip in gated non-pack vault with zero recall hits.',
+      },
+      humanCtx
+    );
+    const gatedMeta = stack.store.listVaults({ sessionContext: humanCtx }).find((v) => v.name === 'private-archive-test');
+    const gatedDbPath = path.join(dataDir, 'vaults', `${gatedMeta.vaultId}.db`);
+    const rawGated = openSqlite(gatedDbPath);
+    try {
+      rawGated.prepare('UPDATE memories SET created_at = ?, updated_at = ?, last_accessed_at = NULL, hit_count = 0 WHERE id = ?').run(
+        oldTs,
+        oldTs,
+        nonPackAged.slip.id
+      );
+    } finally {
+      rawGated.close();
+    }
+
+    const staleReport = stack.store.runAuditStale({ staleDays: 90, ctx: humanCtx });
+    assert.ok(staleReport.packProtectedCount >= 1, 'runAuditStale must report packProtectedCount >= 1');
+    assert.ok(typeof staleReport.hitCountNote === 'string' && staleReport.hitCountNote.includes('read_file'));
+    assert.equal(
+      staleReport.dormantEntries.some((d) => d.vault === 'engineering' && d.id === unrelatedSlip.slip.id),
+      false,
+      'Active compiled pack-head slip must NOT be flagged dormant despite hitCount === 0'
+    );
+    assert.equal(
+      staleReport.dormantEntries.some((d) => d.vault === 'engineering' && d.id === pinnedPref.slip.id),
+      false,
+      'Pinned slip must NOT be flagged dormant despite hitCount === 0'
+    );
+    const gatedStaleReport = stack.store.runAuditStale({
+      vault: 'private-archive-test',
+      staleDays: 90,
+      ctx: humanCtx,
+    });
+    assert.equal(
+      gatedStaleReport.dormantEntries.some((d) => d.vault === 'private-archive-test' && d.id === nonPackAged.slip.id && d.reason === 'dormant'),
+      true,
+      'Non-pack aged unpinned slip with hitCount === 0 must still be detected as dormant when auditing that vault'
+    );
+    assert.equal(
+      staleReport.dormantEntries.some((d) => d.vault === 'engineering' && d.id === alreadyExpired.slip.id && d.reason === 'ttl-expired'),
+      true,
+      'Explicitly expired TTL slip must still be eligible for stale cleanup even if compiled into a pack'
+    );
+
+    const staleClean = stack.store.cleanWorkspace({ scope: 'stale', ctx: humanCtx });
+    assert.ok(staleClean.skippedPackProtectedCount >= 1, 'cleanWorkspace(stale) must report skippedPackProtectedCount');
+    assert.equal(
+      stack.store.getSlip('engineering', unrelatedSlip.slip.id, humanCtx).slip.state,
+      'active',
+      'Pack-protected slip must remain active after stale cleanup'
+    );
+    assert.equal(
+      stack.store.getSlip('engineering', alreadyExpired.slip.id, humanCtx).slip.state,
+      'archived',
+      'Expired TTL unpinned slip must be archived by stale cleanup'
+    );
+    // Explicit stale cleanup on gated non-pack vault must archive the dormant slip
+    const gatedClean = stack.store.cleanWorkspace({ scope: 'stale', vault: 'private-archive-test', ctx: humanCtx });
+    assert.equal(gatedClean.archivedCount, 1);
+    assert.equal(
+      stack.store.getSlip('private-archive-test', nonPackAged.slip.id, humanCtx).slip.state,
+      'archived',
+      'Non-pack dormant slip must be archived by explicit stale cleanup'
+    );
+
+    // 5. [P2] Compaction resilience: `radar --compact`, `PreCompact` / `source=compact` hooks, and onboarding hook registration
+    const compactRadar = buildMemoryRadar({
+      store: stack.store,
+      profileStore: stack.profileStore,
+      cwd: repoDir,
+      compact: true,
+      ctx: agentCtx,
+    });
+    assert.equal(compactRadar.compact, true);
+    assert.ok(compactRadar.markdown.startsWith('[Slipdex Memory Radar (compact)]'));
+    assert.ok(compactRadar.markdown.includes('Pinned:'), 'Compact radar must preserve pinned preferences');
+    assert.ok(compactRadar.markdown.includes('Packs (read_file'), 'Compact radar must preserve pack paths');
+    assert.ok(compactRadar.markdown.includes('.md'), `Compact radar must list concrete .md pack filenames:\n${compactRadar.markdown}`);
+    assert.equal(compactRadar.markdown.includes(', ,'), false, `Compact radar must never emit empty pack slots:\n${compactRadar.markdown}`);
+    assert.ok(
+      compactRadar.estimatedTokens <= 140,
+      `Compact radar must stay strictly <= 140 tokens (got ${compactRadar.estimatedTokens})`
+    );
+
+    // 6. Pass-B Hardening Regressions (P1 #1..#6):
+    // 6a. Hobby-redirect tag-scoped lease isolation in detectPotentialConflictsOnWrite
+    stack.store.ensureVault('hobby', { mode: 'on-demand', encryptionTier: 'gated' }, humanCtx);
+    const privateHobby = stack.store.rememberSlip(
+      {
+        vault: 'hobby',
+        kind: 'preference',
+        domain: 'hobby',
+        text: 'Always practice acoustic fingerpicking daily for thirty minutes.',
+        tags: ['private'],
+        pinned: true,
+      },
+      humanCtx
+    );
+    stack.leaseManager.grantLease({
+      vault: 'hobby',
+      sessionId: 'sess-hobby-lease',
+      scope: 'read-write',
+      allowedTags: ['guitar'],
+      ttlMs: 60_000,
+      actor: 'human',
+    });
+    const hobbyRedirectWrite = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'hobby',
+        text: 'Never practice acoustic fingerpicking daily for thirty minutes.',
+        tags: ['guitar'],
+      },
+      { actor: 'agent', sessionId: 'sess-hobby-lease', harness: 'codex' }
+    );
+    assert.equal(hobbyRedirectWrite.vault, 'hobby');
+    assert.equal(
+      hobbyRedirectWrite.potentialConflicts.some((c) => c.id === privateHobby.slip.id),
+      false,
+      'Hobby-redirect conflict detection must enforce read lease filterTags and never leak private slips'
+    );
+
+    // 6b. CLI `edit --no-tentative` / `--ttl none` + `supersede` tentative/ttl & confidence reset
+    const promoSlip = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'release',
+        text: 'Evaluate temporary canary traffic weighting at five percent.',
+        rationale: 'Provisional canary test.',
+        tags: ['canary-promo'],
+        tentative: true,
+        ttl: '7d',
+      },
+      humanCtx
+    );
+    assert.equal(promoSlip.slip.tentative, true);
+    assert.equal(promoSlip.slip.confidence, 0.6);
+    assert.ok(promoSlip.slip.expiresAt > Date.now());
+
+    const cliEditPromote = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'edit', String(promoSlip.slip.id), '--if-rev', '1', '--no-tentative', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(cliEditPromote.status, 0, cliEditPromote.stderr);
+    const promoted = parseJsonSafe(cliEditPromote.stdout).slip;
+    assert.equal(promoted.tentative, false, 'edit --no-tentative must clear tentative flag');
+    assert.equal(promoted.confidence, 0.9, 'edit --no-tentative must restore provisional confidence 0.6 -> 0.9');
+    assert.equal(promoted.expiresAt, null, 'edit --no-tentative must clear temporary expiresAt');
+
+    const cliBadEditTtl = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'edit', String(promoSlip.slip.id), '--if-rev', '2', '--ttl', 'bogus', '--data-dir', dataDir],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(cliBadEditTtl.status, 2, 'edit --ttl bogus must exit 2');
+
+    // Supersede finalized -> provisional (--tentative --ttl) and provisional -> finalized (restores 0.9)
+    const supProvCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'supersede', String(promoSlip.slip.id), 'Provisional second rollout wave', '--tentative', '--ttl', '3d', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(supProvCli.status, 0, supProvCli.stderr);
+    const supProv = parseJsonSafe(supProvCli.stdout).newSlip;
+    assert.equal(supProv.tentative, true);
+    assert.equal(supProv.confidence, 0.6);
+    assert.ok(supProv.expiresAt > Date.now());
+
+    const supFinalCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'supersede', String(supProv.id), 'Final locked rollout wave policy', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(supFinalCli.status, 0, supFinalCli.stderr);
+    const supFinal = parseJsonSafe(supFinalCli.stdout).newSlip;
+    assert.equal(supFinal.tentative, false);
+    assert.equal(supFinal.confidence, 0.9, 'Superseding tentative slip with finalized replacement must restore confidence to 0.9');
+    assert.equal(supFinal.expiresAt, null);
+
+    // 6c. BRAIN-009 zero false positives on unrelated decisions in same domain + pinned expired-TTL parity with audit-stale
+    const orthoTentative = stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'ortho-domain',
+        text: 'Try Redis sliding window limiter for edge caching tier.',
+        rationale: 'Exploratory cache test.',
+        tags: ['caching'],
+        tentative: true,
+      },
+      agentCtx
+    );
+    stack.store.rememberSlip(
+      {
+        kind: 'decision',
+        domain: 'ortho-domain',
+        text: 'Require Ed25519 signing keys for hardware deployment artifacts.',
+        rationale: 'Strict supply-chain verification.',
+        tags: ['crypto'],
+        humanVerified: true,
+      },
+      humanCtx
+    );
+    const orthoAudit = stack.store.runAudit({ ctx: humanCtx });
+    assert.equal(
+      orthoAudit.findings.some((f) => f.ruleId === 'BRAIN-009' && f.source === `engineering#${orthoTentative.slip.id}`),
+      false,
+      'BRAIN-009 must not flag unrelated decisions in the same domain with 0 shared tags and 0 topical overlap'
+    );
+
+    const pinnedExpired = stack.store.rememberSlip(
+      {
+        kind: 'preference',
+        domain: 'ortho-domain',
+        text: 'Always require manual signoff before rotating root keys.',
+        pinned: true,
+        expiresAt: expiredTs,
+      },
+      humanCtx
+    );
+    const staleParity = stack.store.runAuditStale({ ctx: humanCtx });
+    assert.equal(
+      staleParity.dormantEntries.some((d) => d.vault === 'engineering' && d.id === pinnedExpired.slip.id),
+      false,
+      'Pinned slip with expired TTL must not appear in audit-stale dormantEntries (matching cleanWorkspace)'
+    );
+    assert.ok(
+      stack.store.runAudit({ ctx: humanCtx }).findings.some((f) => f.ruleId === 'BRAIN-009' && f.source === `engineering#${pinnedExpired.slip.id}`),
+      'runAudit BRAIN-009 must still surface expired TTL on pinned slip for human review'
+    );
+
+    const compactCli = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'radar', '--compact', '--data-dir', dataDir, '--json'],
+      { encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(compactCli.status, 0, compactCli.stderr);
+    const compactCliJson = parseJsonSafe(compactCli.stdout);
+    assert.equal(compactCliJson.compact, true);
+
+    stack.close();
+
+    // Lifecycle hook: pre-compact (Antigravity + Claude Code), SessionStart(source=compact), PreInvocation(compacted=true), read-only subagent skip
+    const agyPreCompact = runLifecycleHook({
+      event: 'pre-compact',
+      stdinText: JSON.stringify({ conversationId: 'conv-compact-1', cwd: repoDir, hookEventName: 'PreCompact' }),
+      dataDir,
+    });
+    assert.ok(Array.isArray(agyPreCompact.injectSteps) && agyPreCompact.injectSteps.length === 1);
+    assert.ok(agyPreCompact.injectSteps[0].systemMessage.systemMessage.includes('[Slipdex Memory Radar (compact)]'));
+
+    const claudePreCompact = runLifecycleHook({
+      event: 'pre-compact',
+      stdinText: JSON.stringify({ session_id: 'claude-compact-1', cwd: repoDir, hook_event_name: 'PreCompact' }),
+      dataDir,
+    });
+    assert.equal(claudePreCompact.hookSpecificOutput.hookEventName, 'PreCompact');
+    assert.ok(claudePreCompact.hookSpecificOutput.additionalContext.includes('[Slipdex Memory Radar (compact)]'));
+
+    const sessionStartCompact = runLifecycleHook({
+      event: 'session-start',
+      stdinText: JSON.stringify({ session_id: 'claude-compact-2', cwd: repoDir, hook_event_name: 'SessionStart', source: 'compact' }),
+      dataDir,
+    });
+    assert.ok(sessionStartCompact.hookSpecificOutput.additionalContext.includes('[Slipdex Memory Radar (compact)]'));
+
+    const preInvCompacted = runLifecycleHook({
+      event: 'pre-invocation',
+      stdinText: JSON.stringify({ conversationId: 'conv-compact-1', cwd: repoDir, invocationNum: 12, compacted: true }),
+      dataDir,
+    });
+    assert.ok(Array.isArray(preInvCompacted.injectSteps) && preInvCompacted.injectSteps.length === 1);
+    assert.ok(preInvCompacted.injectSteps[0].systemMessage.systemMessage.includes('[Slipdex Memory Radar (compact)]'));
+
+    const readonlyPreCompact = runLifecycleHook({
+      event: 'pre-compact',
+      stdinText: JSON.stringify({ conversationId: 'conv-ro-compact', cwd: repoDir, subagentType: 'research' }),
+      dataDir,
+    });
+    assert.deepEqual(readonlyPreCompact, {}, 'Read-only subagent must skip pre-compact injection');
+
+    // Onboarding must wire PreCompact hooks for both Antigravity and Claude Code cleanly & idempotently
+    const onboardCompactRes = runOnboardInit({
+      clients: 'antigravity,claude-code',
+      homeOverride: fakeHome,
+      dataDir,
+      mcp: false,
+      hooks: true,
+      desktop: false,
+      platform: 'linux',
+    });
+    assert.equal(onboardCompactRes.ok, true);
+    const agyHooks = JSON.parse(fs.readFileSync(path.join(fakeHome, '.gemini', 'config', 'hooks.json'), 'utf8'));
+    const claudeSettings = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude', 'settings.json'), 'utf8'));
+    assert.ok(
+      JSON.stringify(agyHooks['slipdex-radar']?.PreCompact || []).includes('hook pre-compact --harness antigravity'),
+      'Antigravity hooks.json must include PreCompact hook under slipdex-radar'
+    );
+    assert.ok(
+      JSON.stringify(claudeSettings.hooks.PreCompact || []).includes('hook pre-compact --harness claude-code'),
+      'Claude Code settings.json must include PreCompact hook'
+    );
+  } finally {
+    stack.close();
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

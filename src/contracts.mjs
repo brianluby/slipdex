@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-export const VERSION = '0.4.2';
+export const VERSION = '0.4.3';
 export const STORE_FORMAT = '2.0';
 export const DEFAULT_UI_PORT = 4377;
 export const DEFAULT_MEMORY_LANGUAGE = 'en';
@@ -677,4 +677,32 @@ export function resolveConfinedWorkspaceFile(candidatePath, workspaceRoot) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Parse a relative slip TTL duration string (e.g. "30m", "24h", "7d", "2w") into milliseconds.
+ * @param {string | number} raw
+ * @returns {number}
+ */
+export function parseSlipTtlMs(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    throw new SlipdexError('INVALID_TTL', 'TTL duration cannot be empty.', { status: 422, exitCode: 2 });
+  }
+  const str = String(raw).trim().toLowerCase();
+  const match = /^(\d+)\s*(m|min|mins|h|hr|hrs|d|day|days|w|wk|wks)$/.exec(str);
+  if (!match) {
+    throw new SlipdexError(
+      'INVALID_TTL',
+      `Invalid TTL "${raw}". Use a duration such as "30m", "24h", "7d", or "2w".`,
+      { status: 422, exitCode: 2 }
+    );
+  }
+  const amount = Number(match[1]);
+  const unit = match[2][0];
+  const mult = unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : unit === 'd' ? 86_400_000 : 7 * 86_400_000;
+  const ms = amount * mult;
+  if (!Number.isSafeInteger(ms) || ms < 60_000 || ms > 365 * 86_400_000) {
+    throw new SlipdexError('INVALID_TTL', 'TTL must be between 1m and 365d.', { status: 422, exitCode: 2 });
+  }
+  return ms;
 }

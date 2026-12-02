@@ -49,8 +49,9 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 
 ## What It Does
 
-- **Skill-Speed `read_file` Memory Packs & Auto-Linker (`< 5 ms`):** Every open-vault mutation automatically compiles `<dataDir>/packs/<domain>.md` (and `project--<slug>.md`) with auto-linked cross-domain `See Also` references. Agents see the pack directory and slip title previews on Turn 1 and read relevant `.md` packs in `< 5 ms` via native `read_file` (zero shell startup, zero command approval prompts, works inside read-only subagents and hookless clients).
-- **Ambient Multi-Hop Session Radar & Mid-Session Activation:** Injects local wall-clock + weekday, consented Identity Card fields (`name`, `role`, `routine`, `focus`, `languages`, `hardware`), `Recent pulse` (last active topic and elapsed time), and active pack paths so agents naturally connect time-of-day, user schedule, and recent work on Turn 1. Installing Slipdex inside an already-open chat activates immediately without restarting (`slipdex init` stdout bootstrap + 1-time `PreInvocation` / `UserPromptSubmit` fallback + write-through pack index for hookless harnesses).
+- **Skill-Speed `read_file` Memory Packs & Auto-Linker (`< 5 ms`):** Every open-vault mutation automatically compiles `<dataDir>/packs/<domain>.md` (and `project--<slug>.md`) with auto-linked cross-domain `See Also` references. Agents see the pack directory and slip title previews on Turn 1 and read relevant `.md` packs in `< 5 ms` via native `read_file` (zero shell startup, zero command approval prompts, works inside read-only subagents and hookless clients). Active pack-head slips and pinned rules are automatically protected from unused stale decay even when consumed solely via `read_file` (`hitCount` strictly measures CLI/MCP recall touches).
+- **Ambient Multi-Hop Session Radar & Compaction Resilience:** Injects local wall-clock + weekday, consented Identity Card fields (`name`, `role`, `routine`, `focus`, `languages`, `hardware`), `Recent pulse` (last active topic and elapsed time), and active pack paths so agents naturally connect time-of-day, user schedule, and recent work on Turn 1. Supports `slipdex radar --compact` (`~120` tokens) and automatic `PreCompact` / compaction hook refreshes so pinned rules and pack paths survive long-session context compaction, plus mid-session activation right after `slipdex init`.
+- **Write-Time Conflict Detection & Tentative/TTL Hygiene (`BRAIN-009`):** `prefer`, `decision`, `gotcha`, and `remember` run local FTS5 BM25 + domain/tag/directive overlap checks against active slips (prioritizing `pinned` rules) and surface structured `potentialConflicts` with suggested `supersede` / `edit` commands so new decisions never silently coexist with stale pinned rules. Exploratory plans can carry `--tentative` and `--ttl <duration>` (e.g. `14d`), and `slipdex audit` (`BRAIN-009`) highlights expired slips and older overlapping decisions overshadowed by newer locked ones.
 - **One-Command Multi-Agent Onboarding (`slipdex init`):** Auto-detects installed harnesses, installs compact global rules + `SKILL.md` + lifecycle hooks, merges MCP configs non-destructively (or pass `--no-mcp` for zero-overhead CLI + Hooks + Packs mode), creates your Desktop Studio shortcut, and reconciles any legacy `brain.db` store with `0` data loss.
 - **Historical Session Harvester (`slipdex harvest`):** Scans local transcripts across Antigravity, Codex, Claude Code, and OpenCode to extract recurring preferences, root-cause fixes, and architectural decisions with `BRAIN-001` secret scrubbing and 100% provenance idempotency (plus `--agent-pack` / `--apply-pack`).
 - **Anti-Self-Lobotomy Revision Lineage:** Append-only `memory_revisions` and `origins` tables guarded by SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers. Agent edits targeting `human_verified = 1` or `legacy_locked = 1` slips open reviewable diff proposals in `memory_proposals` instead of mutating head directly.
@@ -63,8 +64,8 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 
 | Tool / Ecosystem | Integration Surface | What Slipdex Wires Automatically |
 | :--- | :--- | :--- |
-| **Antigravity 2.0 / IDE / CLI** | `hooks.json` (`SessionStart` + `PreInvocation`) + `GEMINI.md` + `SKILL.md` + optional MCP | Ambient Turn-1 radar, mid-session activation, `< 5 ms` `read_file` packs, deep-session write checkpoint & Turn `#N` Fork Capsules |
-| **Claude Code** | `settings.json` (`SessionStart` + `UserPromptSubmit`) + `CLAUDE.md` + `SKILL.md` + `.claude.json` MCP | Ambient startup & mid-session radar, `read_file` memory packs, `MEMORY.md` 2-way sync & transcript harvesting |
+| **Antigravity 2.0 / IDE / CLI** | `hooks.json` (`SessionStart` + `PreInvocation` + `PreCompact`) + `GEMINI.md` + `SKILL.md` + optional MCP | Ambient Turn-1 radar, compaction recovery, mid-session activation, `< 5 ms` `read_file` packs, deep-session write checkpoint & Turn `#N` Fork Capsules |
+| **Claude Code** | `settings.json` (`SessionStart` + `UserPromptSubmit` + `PreCompact`) + `CLAUDE.md` + `SKILL.md` + `.claude.json` MCP | Ambient startup, compaction & mid-session radar, `read_file` memory packs, `MEMORY.md` 2-way sync & transcript harvesting |
 | **OpenAI Codex CLI & App** | `~/.codex/AGENTS.md` (live fenced pack index) + `SKILL.md` + `config.toml` MCP | Write-through `read_file` pack directory, non-destructive TOML MCP block & local Codex thread harvesting |
 | **Cursor** | `~/.cursor/rules/slipdex.mdc` (live fenced pack index) + `.cursor/mcp.json` | Live write-through `.mdc` pack map (active mid-session), 6-tool stdio MCP server & `.mdc` rule import/export |
 | **OpenCode** | `~/.config/opencode/AGENTS.md` (live fenced pack index) + `SKILL.md` + `opencode.json(c)` MCP | Write-through global pack directory, comment-preserving JSONC MCP merge & session transcript harvesting |
@@ -183,12 +184,12 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 | `slipdex init` | Auto-configure rules, hooks, `packs/`, MCP, `SKILL.md`, and Desktop icon (`--no-mcp`, `--no-hooks`, `--no-desktop`, `--memory-lang`, `--workspace`). |
 | `slipdex packs sync\|list` | Compile or inspect open-vault `<dataDir>/packs/<domain>.md` files and cross-pack `See Also` links. |
 | `slipdex config` | View or set Slipdex preferences (`--memory-lang en\|native\|tr\|...`; defaults to `en` for compact cross-model recall). |
-| `slipdex radar` | Compile the Ambient Session Radar (`Local time`, consented identity, `Recent pulse`, `Memory packs`, and domains). |
+| `slipdex radar [--compact]` | Compile the Ambient Session Radar (or `~120`-token `--compact` post-compaction refresh with pinned rules, domains, and pack paths). |
 | `slipdex taxonomy` | Inspect existing vaults, domain counts, active projects, kinds, and canonical tags. |
-| `slipdex hook session-start\|pre-invocation` | Fast fail-open lifecycle hook handlers for Antigravity (`hooks.json`) and Claude Code (`settings.json`). |
+| `slipdex hook session-start\|pre-invocation\|pre-compact` | Fast fail-open lifecycle hook handlers for Antigravity (`hooks.json`) and Claude Code (`settings.json`). |
 | `slipdex harvest` | Extract slips from past agent sessions (`--since`, `--dry-run`, `--agent-pack`, `--apply-pack`). |
 | `slipdex desktop install\|open\|status\|uninstall` | Manage the zero-console OS shortcut and singleton Studio lifecycle (`--idle-timeout`). |
-| `slipdex remember\|gotcha\|decision\|prefer` | Capture a slip with automatic cross-domain linking and `BRAIN-001` secret blocking (`--stdin`, `--input-json`). |
+| `slipdex remember\|gotcha\|decision\|prefer` | Capture a slip with automatic conflict detection (`potentialConflicts`), cross-domain linking, `--tentative`/`--ttl`, and `BRAIN-001` secret blocking (`--stdin`, `--input-json`). |
 | `slipdex edit <id> --if-rev <N>` | CAS revision edit; creates a pending proposal when an agent targets a locked slip. |
 | `slipdex undo <id> --to-rev <R> --if-rev <N>` | Restore revision `R` as a new head revision `N + 1` without deleting history. |
 | `slipdex supersede <oldId> ...` | Mark old slip `superseded`, insert replacement, and record a `supersedes` edge. |
@@ -203,7 +204,7 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 | `slipdex import` / `slipdex export` | Run 2-way sync across all 8 ecosystem adapters (`--dry-run` supported). |
 | `slipdex ui` (alias `studio`) | Start or reuse hardened `127.0.0.1` Visual Studio (`--singleton`, `--idle-timeout`, `--demo`). |
 | `slipdex export-static <dir>` | Emit a static, CSP-clean studio bundle (`index.html`, `styles.css`, `app.js`, `demo-data.js`). |
-| `slipdex audit [--fix\|--prompt]` / `slipdex audit-stale` / `slipdex doctor` | Run `BRAIN-001..008` hygiene checks, deterministic safe auto-fixes (`--fix`), copyable agent fix prompt (`--prompt`), and SQLite health checks. |
+| `slipdex audit [--fix\|--prompt]` / `slipdex audit-stale` / `slipdex doctor` | Run `BRAIN-001..009` hygiene checks (including tentative/expired decision overlaps), deterministic safe auto-fixes (`--fix`), copyable agent fix prompt (`--prompt`), pack-aware stale checks, and SQLite health checks. |
 | `slipdex interop discover` / `slipdex clean --scope cache\|stale\|vault\|all` | Auto-detect local Claude/Codex/Cursor/OpenCode/Obsidian memory sources for 1-click migration, or run safe cache cleanup / confirmed backup-first reset. |
 | `slipdex migrate-v1 [legacy-brain.db]` | Snapshot via `VACUUM INTO` and migrate or merge (`--merge`) legacy v1.1 stores losslessly (`brain` shim included). |
 | `slipdex setup --client <name>` / `slipdex --mcp` | Merge MCP config with `.bak` backup or launch the 6-tool JSON-RPC 2.0 stdio server. |
@@ -212,7 +213,7 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 
 ## Security Model (Honest Boundaries)
 
-Slipdex `v0.4.2` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
+Slipdex `v0.4.3` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
 
 - **Strict Vault & Canary Isolation:** Separate SQLite files, pre-query vault allowlists, redacted `BRAIN-001` SHA-256 secret fingerprints, and strict `sealed-journal` / `on-demand` / `share = 0` omission across CLI, `packs/`, radar, taxonomy, hooks, MCP, exports, stats, audits, and graphs.
 - **Encryption at Rest for Private Stores:** Unshared profile fields (`role`, `routine`, `email`, etc.) and `sealed-journal` payloads are encrypted at rest (`scrypt` + `X25519` + `ChaCha20-Poly1305`) and remain unreadable on disk while locked.
@@ -239,7 +240,7 @@ MIT. See [LICENSE](./LICENSE).
 
 ### Slipdex Nedir?
 
-Slipdex (`v0.4.2`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, `< 5 ms` `read_file` bellek paketleri, çoklu bağlantı radarı, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
+Slipdex (`v0.4.3`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, `< 5 ms` `read_file` bellek paketleri, çoklu bağlantı radarı, yazma anı çakışma algılama, sıkıştırma sonrası radar tazeleme, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
 
 Tek bir Markdown dosyasına tüm notları doldurmak zamanla bağlam kirliliğine, yanlışlıkla silinen kurallara ve kişisel bilgilerin kodlama istemlerine sızmasına yol açar. Slipdex her kapsamı ayrı `STRICT` SQLite WAL + FTS5 veritabanlarına bölerek ve açık kasaları otomatik olarak hızlı `.md` paketlerine derleyerek bu sorunu çözer.
 
@@ -276,6 +277,6 @@ Kodlama ajanına açık bir sohbetin içinden tek satırla kurdurmak için:
 
 ### Güvenlik Sınırları (Mode A)
 
-`v0.4.2` sürümünde izolasyon ayrı SQLite dosyaları, yetki listeleri, şifreli `sealed-journal` / paylaşılmayan profil alanları (bunlar `packs/` klasörüne asla yazılmaz) ve sıkılaştırılmış `127.0.0.1` sunucu kontrolleriyle sağlanır. Aynı işletim sistemi kullanıcısı altında serbest kabuk çalıştıran bir süreç açık kasaları diskten doğrudan okuyabilir; işletim sistemi kullanıcı ayrımı (Mode B) `v1.0.0` sürümü için planlanmıştır.
+`v0.4.3` sürümünde izolasyon ayrı SQLite dosyaları, yetki listeleri, şifreli `sealed-journal` / paylaşılmayan profil alanları (bunlar `packs/` klasörüne asla yazılmaz) ve sıkılaştırılmış `127.0.0.1` sunucu kontrolleriyle sağlanır. Aynı işletim sistemi kullanıcısı altında serbest kabuk çalıştıran bir süreç açık kasaları diskten doğrudan okuyabilir; işletim sistemi kullanıcı ayrımı (Mode B) `v1.0.0` sürümü için planlanmıştır.
 
 </details>

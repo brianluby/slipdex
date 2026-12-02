@@ -23,7 +23,7 @@ function buildMcpServerInstructions(memoryLanguage = 'en') {
     '1. At session start, call slipdex_vault_status (or slipdex_context_pack) once to view consented user identity, existing vaults, domains, and top tags.',
     '2. Use shared identity fields naturally when greeting or assisting the user, and query slipdex_recall dynamically when topic domains match.',
     `3. Reuse an existing domain from taxonomy when saving memories (create a clean kebab-case domain only when needed; pass project only inside a real repo). ${langRule}`,
-    '4. Record durable findings via slipdex_remember: preference (user rules, pinned:true), gotcha (bug cause + fix), decision (choice + rationale), fact (verified benchmark/spec), or pattern (reusable setup). Use slipdex_propose_edit when updating locked slips.',
+    '4. Record durable findings via slipdex_remember: preference (user rules, pinned:true), gotcha (bug cause + fix), decision (choice + rationale; pass tentative:true or ttl for exploratory plans), fact (verified benchmark/spec), or pattern (reusable setup). If potentialConflicts is non-empty on write, supersede or edit the conflicting slip instead of duplicating rules; use slipdex_propose_edit for locked slips.',
   ].join(' ');
 }
 
@@ -43,11 +43,11 @@ const tools = [
   tool('slipdex_context_pack', 'Build a token-budgeted memory context pack.', {
     ...queryFields, files: strings, budget: integer, includeSharedProfile: boolean,
   }, ['query']),
-  tool('slipdex_remember', 'Remember a slip or queue it for review.', {
-    ...memoryFields, vault: string, project: string, domain: string, kind, pinned: boolean,
+  tool('slipdex_remember', 'Remember a slip or queue it for review. Returns potentialConflicts when overlapping active or pinned slips exist.', {
+    ...memoryFields, vault: string, project: string, domain: string, kind, pinned: boolean, tentative: boolean, ttl: string,
   }, ['text'], false),
   tool('slipdex_propose_edit', 'Submit an edit against a specific slip revision.', {
-    ...memoryFields, vault: string, id: integer, ifRev: integer,
+    ...memoryFields, vault: string, id: integer, ifRev: integer, tentative: boolean, ttl: string,
   }, ['id', 'ifRev'], false, false),
   tool('slipdex_session_fork', 'Build a fork capsule from a local session.', {
     sessionRef: string, upToTurn: integer, branchGoal: string, vault: string, budget: integer,

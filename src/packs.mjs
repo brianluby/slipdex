@@ -176,6 +176,9 @@ function renderPackSlipMarkdown(slip) {
   if (slip.pinned) {
     badges.push('pinned');
   }
+  if (slip.tentative) {
+    badges.push('tentative');
+  }
 
   const lines = [`- **[${badges.join(' | ')}]** ${body}`];
   if (slip.fix && String(slip.fix).trim()) {
@@ -862,4 +865,90 @@ export function refreshHooklessIdentityLine({
     }
   }
   return { updated: anyChanged };
+}
+
+/**
+ * Inspect compiled `packs/*.md` files read-only to identify slips actively surfaced via
+ * `read_file` packs and any OS access-time (`atimeMs`) signals newer than file write time.
+ *
+ * @param {{ dataDir?: string, dbPath?: string, env?: Record<string, string | undefined> }} [opts]
+ * @returns {{ activePackSlipKeys: Map<string, { fileName: string, atimeMs: number, mtimeMs: number, readAfterWrite: boolean }>, packsCount: number }}
+ */
+export function inspectCompiledPackState({ dataDir, dbPath, env = process.env } = {}) {
+  const activePackSlipKeys = new Map();
+  let packsCount = 0;
+  try {
+    const paths = resolveDataPaths({ dataDir, dbPath, env });
+    if (!paths?.packsDir || !fs.existsSync(paths.packsDir) || !fs.existsSync(paths.dataRoot)) {
+      return { activePackSlipKeys, packsCount };
+    }
+    const dirStat = fs.lstatSync(paths.packsDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      return { activePackSlipKeys, packsCount };
+    }
+    const realRoot = fs.realpathSync(paths.dataRoot);
+    const realPacksDir = fs.realpathSync(paths.packsDir);
+    if (!realPacksDir.startsWith(realRoot + path.sep)) {
+      return { activePackSlipKeys, packsCount };
+    }
+
+    for (const dirent of fs.readdirSync(realPacksDir, { withFileTypes: true })) {
+      if (!dirent.isFile() || dirent.isSymbolicLink() || !dirent.name.endsWith('.md')) continue;
+      const fullPath = path.resolve(realPacksDir, dirent.name);
+      if (!fullPath.startsWith(realPacksDir + path.sep)) continue;
+      const st = fs.lstatSync(fullPath);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      const realFile = fs.realpathSync(fullPath);
+      if (!realFile.startsWith(realPacksDir + path.sep)) continue;
+
+      const atimeMs = Number.isFinite(st.atimeMs) ? st.atimeMs : 0;
+      const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
+      const readAfterWrite = atimeMs > mtimeMs + 1000;
+
+      let content = '';
+      if (typeof fs.constants.O_NOATIME === 'number') {
+        try {
+          const fd = fs.openSync(realFile, fs.constants.O_RDONLY | fs.constants.O_NOATIME);
+          try {
+            content = fs.readFileSync(fd, 'utf8');
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch {
+          content = fs.readFileSync(realFile, 'utf8');
+        }
+      } else {
+        content = fs.readFileSync(realFile, 'utf8');
+      }
+
+      if (!content.startsWith('# Slipdex Memory Pack:')) continue;
+      const vaultMatch = /^>\s*Vault:\s*`([^`]+)`/m.exec(content);
+      if (!vaultMatch) continue;
+      const vaultName = vaultMatch[1].trim();
+      const activeIdx = content.indexOf('\n## Active Slips\n');
+      if (activeIdx < 0) continue;
+      const seeAlsoIdx = content.indexOf('\n## See Also\n', activeIdx);
+      const activeSection = seeAlsoIdx >= 0 ? content.slice(activeIdx, seeAlsoIdx) : content.slice(activeIdx);
+
+      packsCount += 1;
+      for (const match of activeSection.matchAll(/^- \*\*\[#([1-9]\d*)\s*\|/gm)) {
+        const slipId = Number(match[1]);
+        if (!Number.isSafeInteger(slipId)) continue;
+        const key = `${vaultName}:${slipId}`;
+        const prev = activePackSlipKeys.get(key);
+        if (!prev || atimeMs > prev.atimeMs) {
+          activePackSlipKeys.set(key, {
+            fileName: dirent.name,
+            atimeMs,
+            mtimeMs,
+            readAfterWrite,
+          });
+        }
+      }
+    }
+  } catch {
+    // intentional: read-only pack telemetry must never fail audit or cleanup
+    return { activePackSlipKeys, packsCount };
+  }
+  return { activePackSlipKeys, packsCount };
 }

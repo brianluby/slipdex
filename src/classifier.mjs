@@ -184,28 +184,97 @@ export function enforceSecretGuard(text, { allowSecret = false } = {}) {
   );
 }
 
-function truncateAtWordBoundary(raw, maxLen = 96) {
+const OPEN_TO_CLOSE_DELIM = { '(': ')', '[': ']', '{': '}' };
+const CLOSE_DELIMS = new Set([')', ']', '}']);
+
+function findFirstUnclosedDelimiterIndex(str) {
+  const stack = [];
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (Object.hasOwn(OPEN_TO_CLOSE_DELIM, ch)) {
+      stack.push({ close: OPEN_TO_CLOSE_DELIM[ch], index: i });
+    } else if (CLOSE_DELIMS.has(ch)) {
+      if (stack.length > 0 && stack[stack.length - 1].close === ch) {
+        stack.pop();
+      }
+    }
+  }
+  return stack.length > 0 ? stack[0].index : -1;
+}
+
+function stripTrailingTitleDangling(raw) {
+  let out = String(raw || '').trim();
+  // Strip dangling operators, connectors, open brackets, and trailing punctuation
+  out = out.replace(/(?:\s*(?:->|=>|::|\|\||&&)|[\s,;:\-\u2013\u2014+\/*&|=(\[{`"'<>])+$/g, '').trim();
+  // If an odd number of backticks or double quotes remains, strip back before the last unmatched one
+  for (const quote of ['`', '"']) {
+    const count = (out.match(new RegExp(quote === '`' ? '`' : '"', 'g')) || []).length;
+    if (count % 2 === 1) {
+      const lastIdx = out.lastIndexOf(quote);
+      if (lastIdx >= 12) {
+        out = out.slice(0, lastIdx).replace(/[\s,;:\-\u2013\u2014+\/*&|=(\[{<>]+$/g, '').trim();
+      } else {
+        out = out.replaceAll(quote, '').trim();
+      }
+    }
+  }
+  return out;
+}
+
+function balanceAndTrimTitleFragment(raw) {
+  let cut = String(raw || '').trim();
+  let prev = null;
+  let steps = 0;
+  const maxSteps = Math.max(16, cut.length + 4);
+  while (cut && cut !== prev && steps < maxSteps) {
+    prev = cut;
+    steps += 1;
+    const unclosedIdx = findFirstUnclosedDelimiterIndex(cut);
+    if (unclosedIdx >= 14) {
+      cut = cut.slice(0, unclosedIdx);
+    } else if (unclosedIdx >= 0) {
+      cut = `${cut.slice(0, unclosedIdx)}${cut.slice(unclosedIdx + 1)}`;
+    }
+    cut = stripTrailingTitleDangling(cut);
+  }
+  return cut;
+}
+
+function truncateAtWordBoundary(raw, maxLen = 96, { appendEllipsis = false } = {}) {
   const cleaned = String(raw || '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return '';
   if (cleaned.length <= maxLen) return cleaned;
 
-  const slice = cleaned.slice(0, maxLen);
+  const budget = appendEllipsis ? Math.max(12, maxLen - 3) : maxLen;
+  const slice = cleaned.slice(0, budget);
   const lastSpace = slice.lastIndexOf(' ');
-  const cut = lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice;
-  return cut.replace(/[,;:\-\u2013\u2014]+$/, '').trim() || slice.trim();
+  let cut = lastSpace >= Math.floor(budget * 0.45) ? slice.slice(0, lastSpace) : slice;
+
+  cut = balanceAndTrimTitleFragment(cut);
+  if (!cut) {
+    cut = balanceAndTrimTitleFragment(slice);
+  }
+  if (!cut) {
+    return '';
+  }
+  if (!appendEllipsis) {
+    return cut.slice(0, maxLen).trim();
+  }
+  const base = cut.length <= budget ? cut : cut.slice(0, budget).trimEnd();
+  return `${base.replace(/\.+$/, '')}...`;
 }
 
 /**
- * Derive a clean 1..96 character title at a clause or word boundary.
+ * Derive a clean 1..96 character title at a clause or word boundary with balanced delimiters.
  *
  * @param {string} text
  * @param {string} [explicitTitle]
  * @returns {string}
  */
 export function synthesizeTitle(text, explicitTitle = '') {
-  const manual = truncateAtWordBoundary(explicitTitle, 96);
+  const manual = truncateAtWordBoundary(explicitTitle, 96, { appendEllipsis: false });
   if (manual.length >= 1) {
     return manual;
   }
@@ -229,12 +298,19 @@ export function synthesizeTitle(text, explicitTitle = '') {
     return collapsed.replace(/[,;:\-]+$/, '').trim() || 'Untitled slip';
   }
 
-  const clauseMatch = collapsed.match(/^(.{18,96}?)(?:[.!?;](?:\s|$)|:\s)/);
+  const clauseMatch = collapsed.match(/^(.{18,93}?)(?:[.!?;](?:\s|$)|:\s)/);
   if (clauseMatch && clauseMatch[1]) {
-    return truncateAtWordBoundary(clauseMatch[1], 96) || 'Untitled slip';
+    const cleanClause = stripTrailingTitleDangling(clauseMatch[1]);
+    if (
+      cleanClause.length >= 12 &&
+      cleanClause.length <= 96 &&
+      findFirstUnclosedDelimiterIndex(cleanClause) === -1
+    ) {
+      return cleanClause;
+    }
   }
 
-  return truncateAtWordBoundary(collapsed, 96) || 'Untitled slip';
+  return truncateAtWordBoundary(collapsed, 96, { appendEllipsis: true }) || 'Untitled slip';
 }
 
 function detectProfilePii(text) {

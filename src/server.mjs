@@ -1500,6 +1500,8 @@ export async function startStudioServer({
             'files',
             'confidence',
             'pinned',
+            'tentative',
+            'ttl',
             'humanVerified',
             'allowSecret',
             'actor',
@@ -1509,6 +1511,8 @@ export async function startStudioServer({
             text: (v) => (typeof v === 'string' && v.trim().length >= 3 && v.length <= 8000 ? null : 'text must be 3..8000 chars'),
             title: (v) => (typeof v === 'string' && v.length <= 96 ? null : 'title must be <= 96 chars'),
             kind: (v) => (VALID_KINDS.includes(v) ? null : `kind must be one of ${VALID_KINDS.join(', ')}`),
+            tentative: (v) => (typeof v === 'boolean' ? null : 'tentative must be boolean'),
+            ttl: (v) => (typeof v === 'string' && v.length <= 24 ? null : 'ttl must be a short duration string like 7d'),
             actor: (v) => (v === 'human' || v === 'agent' ? null : 'actor must be human or agent'),
           },
         });
@@ -1527,6 +1531,8 @@ export async function startStudioServer({
           files: normalizeFiles(body.files),
           confidence: body.confidence,
           pinned: Boolean(body.pinned),
+          tentative: Boolean(body.tentative),
+          ttl: body.ttl || undefined,
           humanVerified: ctx.actor === 'human' ? Boolean(body.humanVerified) : false,
           allowSecret: Boolean(body.allowSecret),
         }, ctx);
@@ -1561,6 +1567,8 @@ export async function startStudioServer({
               'files',
               'confidence',
               'pinned',
+              'tentative',
+              'ttl',
               'humanVerified',
               'actor',
             ],
@@ -1569,6 +1577,8 @@ export async function startStudioServer({
               ifRev: (v) => (Number.isInteger(v) && v >= 1 ? null : 'ifRev must be integer >= 1'),
               title: (v) => (typeof v === 'string' && v.trim().length >= 1 && v.length <= 96 ? null : 'title must be 1..96 chars'),
               kind: (v) => (VALID_KINDS.includes(v) ? null : 'Invalid kind'),
+              tentative: (v) => (typeof v === 'boolean' ? null : 'tentative must be boolean'),
+              ttl: (v) => (typeof v === 'string' && v.length <= 24 ? null : 'ttl must be a short duration string like 7d'),
               actor: (v) => (v === 'human' || v === 'agent' ? null : 'actor must be human or agent'),
             },
           });
@@ -1613,10 +1623,12 @@ export async function startStudioServer({
 
         if (method === 'POST' && subAction === 'supersede') {
           const body = validateSchema(await readJsonBody(req, pathname), {
-            allowed: ['title', 'text', 'kind', 'domain', 'fix', 'rationale', 'tags', 'files', 'actor'],
+            allowed: ['title', 'text', 'kind', 'domain', 'fix', 'rationale', 'tags', 'files', 'tentative', 'ttl', 'actor'],
             required: ['text'],
             rules: {
               text: (v) => (typeof v === 'string' && v.trim().length >= 3 && v.length <= 8000 ? null : 'Invalid text'),
+              tentative: (v) => (typeof v === 'boolean' ? null : 'tentative must be boolean'),
+              ttl: (v) => (typeof v === 'string' && v.length <= 24 ? null : 'ttl must be a short duration string like 7d'),
               actor: (v) => (v === 'human' || v === 'agent' ? null : 'Invalid actor'),
             },
           });
@@ -1630,6 +1642,8 @@ export async function startStudioServer({
             rationale: body.rationale,
             tags: normalizeTags(body.tags),
             files: normalizeFiles(body.files),
+            tentative: body.tentative,
+            ttl: body.ttl,
           }, ctx);
           sendJson(res, 200, result);
           return;

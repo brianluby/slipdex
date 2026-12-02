@@ -1,6 +1,6 @@
 {
   "name": "slipdex",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Local-first multi-vault agent memory, dynamic taxonomy radar, lifecycle hooks, revision lineage, session harvester, and visual studio on zero-dependency SQLite WAL + FTS5.",
   "license": "MIT",
   "author": "phosphorhouse <phosphorhouse@users.noreply.github.com>",
