@@ -8,7 +8,7 @@ description: >-
   architectural decisions, benchmark facts, reusable patterns, and repo handoffs.
 ---
 
-# Slipdex Memory Skill (`slipdex` v0.4.3)
+# Slipdex Memory Skill (`slipdex` v0.4.4)
 
 Use Slipdex for low-token cross-session memory, consented user context, and append-only revision lineage across coding agents.
 

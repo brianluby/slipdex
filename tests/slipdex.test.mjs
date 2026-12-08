@@ -3152,7 +3152,7 @@ test('17. v0.4 migrates legacy 8-field profile.db, routes routine/role/focus PII
   const localKeyPath = path.join(profileDir, '.profile.key');
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
-  assert.equal(VERSION, '0.4.3');
+  assert.equal(VERSION, JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version);
 
   const CANARY_UNSHARED_EMAIL = 'canary-unshared-040@example.test';
   const CANARY_GATED_PACK = 'CANARY_GATED_PACK_991122_NEVER_IN_MD';
@@ -3537,7 +3537,7 @@ test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B 
   const stack = createStack(dataDir);
 
   try {
-    assert.equal(VERSION, '0.4.3');
+    assert.equal(VERSION, JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).version);
 
     // 1. Read-only subagent detection & per-session hook_sessions in leases.db (Items #1 & #2)
     assert.equal(isReadOnlySubagentHook({ subagentType: 'research' }, {}), true);

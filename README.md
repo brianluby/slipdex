@@ -108,6 +108,22 @@ slipdex init --workspace .
 
 Pass `--no-desktop` if you want CLI-only setup without the Desktop & Start Menu **Slipdex Studio** shortcut.
 
+### Windows Desktop App (Optional)
+
+Each [GitHub Release](https://github.com/phosphorhouse/slipdex/releases) includes a native Windows shell for Studio, built with Tauri v2:
+
+| Asset | What it is |
+| :--- | :--- |
+| `Slipdex-v0.4.4-windows-x64.exe` | The desktop shell on its own (about 3.5 MB). Use it with a global `npm install -g` setup. |
+| `slipdex-v0.4.4-windows-x64.zip` | Portable folder: `Slipdex.exe` plus the Slipdex package files. Unzip anywhere and run `Slipdex.exe`. |
+| `SHA256SUMS.txt` | SHA-256 checksums for the assets. Check one with `Get-FileHash -Algorithm SHA256 <file>` in PowerShell. |
+
+The shell still needs **Node.js `>= 22.13.0`**, because it runs the same zero-dependency Slipdex server. It opens Studio in its own window with a signed-in session, adds a tray icon (`Open Slipdex Studio`, `Open in Browser`, `Quit`), and stops its local server when you close the window or choose Quit. A Windows Job Object also stops the server if the app crashes. If Node.js or Slipdex is missing, the window shows the setup steps and a Retry button.
+
+The app runs its own private Studio server on a free `127.0.0.1` port chosen at each launch, and its window can only load that server and the bundled setup page. It never reads or writes `studio-runtime.json`, so a Studio you started from the CLI or the desktop shortcut keeps running untouched, and `slipdex ui --singleton` still finds it. Because the port changes per launch, window-only display settings (theme, compact sidebar, reduced motion) start from their defaults each time. Language and graph settings are saved on the server and carry over.
+
+`Slipdex.exe` looks for `bin/slipdex.mjs` in this order: the `SLIPDEX_BIN` environment variable (path to `slipdex.mjs` or to a Slipdex folder), the folder holding `Slipdex.exe` and its parent folders, then the global npm install. Your vaults stay in your normal data folder (or `SLIPDEX_HOME`).
+
 ---
 
 ## Historical Session Harvester (`slipdex harvest`)
@@ -213,7 +229,7 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 
 ## Security Model (Honest Boundaries)
 
-Slipdex `v0.4.3` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
+Slipdex `v0.4.4` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
 
 - **Strict Vault & Canary Isolation:** Separate SQLite files, pre-query vault allowlists, redacted `BRAIN-001` SHA-256 secret fingerprints, and strict `sealed-journal` / `on-demand` / `share = 0` omission across CLI, `packs/`, radar, taxonomy, hooks, MCP, exports, stats, audits, and graphs.
 - **Encryption at Rest for Private Stores:** Unshared profile fields (`role`, `routine`, `email`, etc.) and `sealed-journal` payloads are encrypted at rest (`scrypt` + `X25519` + `ChaCha20-Poly1305`) and remain unreadable on disk while locked.
@@ -229,6 +245,18 @@ Slipdex `v0.4.3` ships **Mode A (Single-User Multi-DB + Sealed Crypto)**:
 npm test
 ```
 
+### Building the Windows Desktop App
+
+Requires Rust (MSVC toolchain) and Visual Studio Build Tools with the C++ workload. The script finds the MSVC linker on its own. It remaps build paths (`--remap-path-prefix` for the checkout, cargo, rustup, and user profile folders, plus `/PDBALTPATH:%_PDB%`), then scans `slipdex.exe` as ASCII/UTF-8 and UTF-16LE text and stops with exit code 1 if any local path or user name is still inside. The failure message lists only categories and counts.
+
+```powershell
+# Clippy, Rust tests, and a release build of src-rust/target/release/slipdex.exe
+.\src-rust\build-windows.ps1
+
+# Also write the release assets and SHA256SUMS.txt
+.\src-rust\build-windows.ps1 -OutDir .\dist-release\v0.4.4
+```
+
 ## License
 
 MIT. See [LICENSE](./LICENSE).
@@ -240,7 +268,7 @@ MIT. See [LICENSE](./LICENSE).
 
 ### Slipdex Nedir?
 
-Slipdex (`v0.4.3`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, `< 5 ms` `read_file` bellek paketleri, çoklu bağlantı radarı, yazma anı çakışma algılama, sıkıştırma sonrası radar tazeleme, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
+Slipdex (`v0.4.4`), kodlama ajanları için yerel çalışan, çok kasalı (multi-vault) bir bellek, `< 5 ms` `read_file` bellek paketleri, çoklu bağlantı radarı, yazma anı çakışma algılama, sıkıştırma sonrası radar tazeleme, oturum hasadı ve sürüm izleme aracıdır. Harici npm bağımlılığı içermez; Node.js `>= 22.13` (`node:sqlite`) veya Bun `>= 1.1` (`bun:sqlite`) ile doğrudan çalışır.
 
 Tek bir Markdown dosyasına tüm notları doldurmak zamanla bağlam kirliliğine, yanlışlıkla silinen kurallara ve kişisel bilgilerin kodlama istemlerine sızmasına yol açar. Slipdex her kapsamı ayrı `STRICT` SQLite WAL + FTS5 veritabanlarına bölerek ve açık kasaları otomatik olarak hızlı `.md` paketlerine derleyerek bu sorunu çözer.
 
@@ -275,8 +303,18 @@ Kodlama ajanına açık bir sohbetin içinden tek satırla kurdurmak için:
 
 > `git+https://github.com/phosphorhouse/slipdex.git paketini npm install -g ile global kur ve slipdex init çalıştır.`
 
+### Windows Masaüstü Uygulaması (İsteğe Bağlı)
+
+Her GitHub Release sürümünde Tauri v2 ile yazılmış yerel bir Windows kabuğu bulunur:
+
+- `Slipdex-v0.4.4-windows-x64.exe`: Yalnızca masaüstü kabuğu (yaklaşık 3,5 MB). Global `npm install -g` kurulumuyla birlikte kullanılır.
+- `slipdex-v0.4.4-windows-x64.zip`: Taşınabilir klasör. `Slipdex.exe` ve Slipdex paket dosyalarını içerir; istediğin yere açıp `Slipdex.exe` dosyasını çalıştır.
+- `SHA256SUMS.txt`: Dosyaların SHA-256 özetleri. PowerShell içinde `Get-FileHash -Algorithm SHA256 <dosya>` ile doğrulayabilirsin.
+
+Uygulama yine **Node.js `>= 22.13.0`** ister. Studio kendi penceresinde oturum açılmış olarak başlar; sistem tepsisinde `Open Slipdex Studio`, `Open in Browser` ve `Quit` seçenekleri bulunur. Pencereyi kapattığında veya Quit seçtiğinde yerel sunucu da kapanır. Node.js veya Slipdex eksikse pencere kurulum adımlarını ve Retry düğmesini gösterir. Uygulama her açılışta boş bir `127.0.0.1` portunda kendine ait bir Studio sunucusu başlatır ve `studio-runtime.json` dosyasına hiç dokunmaz; CLI veya masaüstü kısayoluyla açtığın Studio çalışmaya devam eder. Port her açılışta değiştiği için yalnızca pencereye kayıtlı görünüm ayarları (tema, dar kenar çubuğu, azaltılmış hareket) varsayılandan başlar; dil ve grafik ayarları sunucuda saklanır. Derleme betiği yerel yolları ikili dosyadan çıkarır ve bir yol veya kullanıcı adı kalırsa yalnızca kategori ve sayı yazarak 1 koduyla durur. Kaynaktan derlemek için: `.\src-rust\build-windows.ps1` (sürüm dosyaları için `-OutDir .\dist-release\v0.4.4`).
+
 ### Güvenlik Sınırları (Mode A)
 
-`v0.4.3` sürümünde izolasyon ayrı SQLite dosyaları, yetki listeleri, şifreli `sealed-journal` / paylaşılmayan profil alanları (bunlar `packs/` klasörüne asla yazılmaz) ve sıkılaştırılmış `127.0.0.1` sunucu kontrolleriyle sağlanır. Aynı işletim sistemi kullanıcısı altında serbest kabuk çalıştıran bir süreç açık kasaları diskten doğrudan okuyabilir; işletim sistemi kullanıcı ayrımı (Mode B) `v1.0.0` sürümü için planlanmıştır.
+`v0.4.4` sürümünde izolasyon ayrı SQLite dosyaları, yetki listeleri, şifreli `sealed-journal` / paylaşılmayan profil alanları (bunlar `packs/` klasörüne asla yazılmaz) ve sıkılaştırılmış `127.0.0.1` sunucu kontrolleriyle sağlanır. Aynı işletim sistemi kullanıcısı altında serbest kabuk çalıştıran bir süreç açık kasaları diskten doğrudan okuyabilir; işletim sistemi kullanıcı ayrımı (Mode B) `v1.0.0` sürümü için planlanmıştır.
 
 </details>

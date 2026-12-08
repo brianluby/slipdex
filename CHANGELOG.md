@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to Slipdex are documented in this file.
+
+## [0.4.4] - 2026-12-09
+
+### Added
+- **Windows desktop app (`src-rust/src-tauri`):** Optional Tauri v2 shell (`Slipdex.exe`, about 3.5 MB) that starts Slipdex Studio in its own `1380x880` window with a signed-in session from the one-time `/launch/<code>` link. It includes a tray menu (`Open Slipdex Studio`, `Open in Browser`, `Quit`), single-instance focus, and a Windows Job Object so the Node.js server never outlives the app. The app runs a private Studio server on an ephemeral `127.0.0.1` port, and its window may load only that exact port and the bundled splash page. When Node.js `>= 22.13.0` or Slipdex is missing, the window shows the install steps and a Retry button.
+- **`slipdex ui --stdio-control`:** Private stdin control channel for the desktop shell. In this mode the CLI binds an ephemeral port unless `--port` is given (it ignores `SLIPDEX_PORT` and the default `4377`), never attaches to a running singleton, and never writes, replaces, or removes `studio-runtime.json`, so an existing CLI or desktop-shortcut Studio keeps running and stays reusable. An `open-browser` line opens a fresh one-time launch link in the default browser, and closing stdin shuts the server down cleanly. Launch codes still never travel over HTTP.
+- **Release build script (`src-rust/build-windows.ps1`):** Finds the MSVC linker automatically, runs `cargo clippy` / `cargo test`, builds Tauri in production mode (`custom-protocol`, so no build folder path is embedded), remaps checkout, cargo, rustup, and user profile paths (`--remap-path-prefix`, `/PDBALTPATH:%_PDB%`), fails with exit code 1 if a privacy scan (ASCII/UTF-8 and UTF-16LE) still finds a local path or user name in the binary (printing only categories and counts), keeps `slipdex.exe` under 15 MB, and with `-OutDir` writes `Slipdex-v<version>-windows-x64.exe`, a portable `.zip`, a source `.zip`, and `SHA256SUMS.txt`.
+
+### Fixed
+- **Topbar brand alignment:** The brand icon, the `slipdex` wordmark, and the `STUDIO` label now share one vertical center in Studio and the static demo (light and dark, desktop and mobile). Each label is trimmed to its glyph band with `text-box`, which replaces a fixed `3px` offset.
+- **Hermetic Studio client tests:** The served-client launch tests now use an isolated home folder, so session discovery no longer scans real agent transcripts and the 5 second test timeout holds on large machines.
+
+### Known limits
+- Window-only display settings (theme, compact sidebar, reduced motion) are stored per origin, so they start from their defaults on each desktop app launch. Language and graph settings sync through the server.
+
+### Changed
+- Version tests now check `VERSION` against `package.json` instead of a fixed string.
