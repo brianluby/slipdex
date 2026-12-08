@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slipdex Studio</title>
+  <link rel="stylesheet" href="./splash.css">
+  <script src="./splash.js" defer></script>
+</head>
+<body>
+  <main class="sheet">
+    <header class="brand">
+      <svg class="brand-mark" width="27" height="27" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4M8 9h8m-8 3h8m-8 3h5"/></svg>
+      <span class="wordmark">slipdex</span>
+      <small class="badge">STUDIO</small>
+    </header>
+
+    <section id="loading" class="panel" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
+      <h1>Opening your vaults</h1>
+      <p>Starting the local Studio server on 127.0.0.1.</p>
+    </section>
+
+    <section id="failure" class="panel" hidden>
+      <p class="eyebrow">Studio did not start</p>
+      <h1 id="failure-title">Slipdex Studio could not start</h1>
+      <p id="failure-lead">Slipdex Studio runs on your local Node.js and the Slipdex package.</p>
+      <ol class="steps">
+        <li>
+          <span>Install Node.js 22.13 or newer from</span>
+          <code id="node-url">https://nodejs.org</code>
+        </li>
+        <li>
+          <span>Install Slipdex in a terminal:</span>
+          <span class="command-row">
+            <code id="install-command">npm install -g git+https://github.com/phosphorhouse/slipdex.git</code>
+            <button type="button" id="copy-command" class="ghost">Copy</button>
+          </span>
+        </li>
+        <li><span>Press Retry.</span></li>
+      </ol>
+      <details>
+        <summary>Details</summary>
+        <pre id="failure-detail"></pre>
+      </details>
+      <button type="button" id="retry" class="primary">Retry</button>
+    </section>
+  </main>
+</body>
+</html>

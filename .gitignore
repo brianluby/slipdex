@@ -18,3 +18,11 @@ coverage/
 .slipdex-test*/
 security-report.sarif
 graphify-out/
+
+# Rust desktop shell build output and release staging (src-rust/Cargo.lock stays tracked)
+src-rust/target/
+src-rust/src-tauri/gen/schemas/
+dist-release/
+*.exe
+# The bundled splash page is source, not build output
+!src-rust/src-tauri/dist/

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Bundled splash page only. Studio pages served from loopback get no Tauri IPC access.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

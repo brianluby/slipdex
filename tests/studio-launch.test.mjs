@@ -358,6 +358,19 @@ for (const options of [{ demo: true }, { offTheRecord: true }, { writeRuntimeFil
   });
 }
 
+// Point os.homedir() at an empty folder so session discovery never walks the real agent transcript folders.
+function isolateHome(t, dir) {
+  const { HOME, USERPROFILE } = process.env;
+  process.env.HOME = dir;
+  process.env.USERPROFILE = dir;
+  t.after(() => {
+    if (HOME === undefined) delete process.env.HOME;
+    else process.env.HOME = HOME;
+    if (USERPROFILE === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = USERPROFILE;
+  });
+}
+
 async function runStudioClient(server, location, initialCookie, { rejectBearerOnce = false } = {}) {
   const [appRes, i18nRes] = await Promise.all([
     loopbackRequest(server.port, '/app.js'),
@@ -430,6 +443,7 @@ async function runStudioClient(server, location, initialCookie, { rejectBearerOn
 ['fresh', 'stale-code', 'hydrate-failure', 'invalid-cookie'].forEach((scenario) => {
   test(`Served Studio client completes launch and cookie resume: ${scenario}`, async (t) => {
     const fixture = await studioFixture(t);
+    isolateHome(t, fixture.dataDir);
     const server = await fixture.start();
     const launch = await loopbackRequest(server.port, new URL(server.launchUrl).pathname);
     assert.equal(launch.status, 303);
@@ -474,4 +488,159 @@ async function runStudioClient(server, location, initialCookie, { rejectBearerOn
       }
     }
   });
+});
+
+test('In-process mintLaunchUrl issues distinct single-use launch links on the bound port', async (t) => {
+  const fixture = await studioFixture(t);
+  const server = await fixture.start();
+  const first = new URL(server.mintLaunchUrl());
+  const second = new URL(server.mintLaunchUrl());
+  for (const minted of [first, second]) {
+    assert.equal(minted.origin, `http://127.0.0.1:${server.port}`);
+    assert.match(minted.pathname, /^\/launch\/[A-Za-z0-9_-]{16,128}$/);
+  }
+  assert.notEqual(first.pathname, second.pathname);
+  assert.notEqual(first.pathname, `/launch/${server.bootstrapCode}`);
+  const used = await loopbackRequest(server.port, first.pathname);
+  assert.equal(used.status, 303);
+  assert.match(used.headers['set-cookie'][0], /^slipdex_sid=/);
+  const replay = await loopbackRequest(server.port, first.pathname);
+  assert.equal(replay.status, 401);
+  const other = await loopbackRequest(server.port, second.pathname);
+  assert.equal(other.status, 303);
+});
+
+function humanEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of ['ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_TRAJECTORY_ID', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'OPENCODE_SESSION_ID', 'SLIPDEX_AGENT_MODE']) {
+    delete env[key];
+  }
+  return { ...env, ...extra };
+}
+
+// Exact arguments the native desktop shell passes (src-rust/src-tauri/src/sidecar.rs STUDIO_ARGS).
+const DESKTOP_SHELL_ARGS = ['ui', '--stdio-control', '--port', '0', '--idle-timeout', '0', '--no-open', '--json'];
+
+function spawnStdioControlStudio(dataDir, env, args = DESKTOP_SHELL_ARGS) {
+  const bin = path.join(import.meta.dirname, '..', 'bin', 'slipdex.mjs');
+  const child = childProcess.spawn(process.execPath, [bin, ...args, '--data-dir', dataDir], {
+    env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+  child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+  const firstLine = new Promise((resolve, reject) => {
+    const poll = setInterval(() => {
+      if (stdout.includes('\n')) {
+        clearInterval(poll);
+        resolve(parseJson(stdout.slice(0, stdout.indexOf('\n'))));
+      }
+    }, 20);
+    exited.then((code) => {
+      clearInterval(poll);
+      reject(new Error(`CLI exited with ${code} before printing JSON: ${stderr}`));
+    });
+  });
+  return { child, exited, firstLine, stderr: () => stderr };
+}
+
+function runCli(args, env) {
+  const bin = path.join(import.meta.dirname, '..', 'bin', 'slipdex.mjs');
+  return new Promise((resolve, reject) => {
+    const child = childProcess.spawn(process.execPath, [bin, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+async function runtimeArtifacts(dataDir) {
+  return (await fs.readdir(dataDir)).filter((name) => name.startsWith('studio-runtime') || name.startsWith('.studio-runtime-')).sort();
+}
+
+test('ui --stdio-control runs beside a legacy singleton on an ephemeral port and never touches studio-runtime.json', async (t) => {
+  // A legacy singleton (the CLI or desktop launcher) owns studio-runtime.json with its pid and port.
+  const fixture = await studioFixture(t, { writeRuntimeFile: true });
+  const existing = await fixture.start();
+  const runtimePath = path.join(fixture.dataDir, 'studio-runtime.json');
+  const runtimeBefore = await fs.readFile(runtimePath);
+  const runtimeRecord = parseJson(runtimeBefore.toString('utf8'));
+  assert.equal(runtimeRecord.port, existing.port);
+  assert.equal(runtimeRecord.pid, process.pid);
+  const artifactsBefore = await runtimeArtifacts(fixture.dataDir);
+
+  // The shell's exact arguments, then the older argument mix (--singleton, no --port) with
+  // SLIPDEX_PORT aimed at the singleton's port: neither may bind a shared port or reuse it.
+  const variants = [
+    { name: 'desktop shell arguments', args: DESKTOP_SHELL_ARGS, env: humanEnv() },
+    {
+      name: '--singleton --stdio-control without --port',
+      args: ['ui', '--singleton', '--stdio-control', '--idle-timeout', '0', '--no-open', '--json'],
+      env: humanEnv({ SLIPDEX_PORT: String(existing.port) }),
+    },
+  ];
+  const seenPorts = new Set();
+  for (const variant of variants) {
+    const studio = spawnStdioControlStudio(fixture.dataDir, variant.env, variant.args);
+    // Stop the child inside the test (not in t.after): after hooks run in registration order, so
+    // the fixture cleanup would otherwise try to delete a data folder the child still holds open.
+    try {
+      const started = await studio.firstLine;
+      assert.equal(started.reusedSingleton, false, `${variant.name}: the shell must own a private server`);
+      assert.ok(Number.isInteger(started.port) && started.port > 0, variant.name);
+      assert.notEqual(started.port, existing.port, `${variant.name}: must not share the singleton port`);
+      assert.notEqual(started.port, 4377, `${variant.name}: must not take the default Studio port`);
+      assert.ok(!seenPorts.has(started.port), `${variant.name}: each launch gets its own ephemeral port`);
+      seenPorts.add(started.port);
+      const launch = new URL(started.launchUrl);
+      assert.equal(launch.origin, `http://127.0.0.1:${started.port}`);
+      const exchanged = await loopbackRequest(started.port, launch.pathname, {
+        headers: { 'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate' },
+      });
+      assert.equal(exchanged.status, 303, `${variant.name}: the stdout launch link must authenticate the shell WebView`);
+      assert.deepEqual(await fs.readFile(runtimePath), runtimeBefore, `${variant.name}: runtime file changed while running`);
+
+      studio.child.stdin.end();
+      const code = await Promise.race([
+        studio.exited,
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 8000)),
+      ]);
+      assert.equal(code, 0, `${variant.name}: stdin EOF must close the server gracefully: ${studio.stderr()}`);
+      assert.doesNotMatch(studio.stderr(), /EADDRINUSE/);
+      assert.deepEqual(await fs.readFile(runtimePath), runtimeBefore, `${variant.name}: runtime file changed after shutdown`);
+      assert.deepEqual(await runtimeArtifacts(fixture.dataDir), artifactsBefore, `${variant.name}: runtime temp files left behind`);
+      const closed = await loopbackRequest(started.port, '/api/health').then(() => 'open', () => 'closed');
+      assert.equal(closed, 'closed', `${variant.name}: the private server must stop listening`);
+    } finally {
+      if (studio.child.exitCode === null && studio.child.signalCode === null) {
+        studio.child.kill();
+        await studio.exited;
+      }
+    }
+  }
+
+  // The legacy singleton is unharmed and still discoverable by the CLI.
+  const health = await loopbackRequest(existing.port, '/api/health');
+  assert.equal(health.status, 200, 'the pre-existing singleton must keep running');
+  const reuse = await runCli(['ui', '--singleton', '--no-open', '--json', '--data-dir', fixture.dataDir], humanEnv());
+  assert.equal(reuse.status, 0, reuse.stderr);
+  assert.doesNotMatch(reuse.stderr, /EADDRINUSE/);
+  const reused = parseJson(reuse.stdout.trim().split('\n')[0]);
+  assert.equal(reused.reusedSingleton, true, 'a later --singleton launch must attach to the original singleton');
+  assert.equal(reused.port, existing.port);
+  assert.equal(reused.pid, process.pid);
+  assert.deepEqual(await fs.readFile(runtimePath), runtimeBefore);
+});
+
+test('ui --stdio-control still refuses agent harness environments', async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'slipdex-stdio-agent-'));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const studio = spawnStdioControlStudio(dataDir, humanEnv({ CODEX_THREAD_ID: 'agent-spoof-desktop-shell' }));
+  await assert.rejects(studio.firstLine, /HUMAN_TTY_REQUIRED/);
+  assert.equal(await studio.exited, 1);
 });

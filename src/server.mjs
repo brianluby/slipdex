@@ -2303,6 +2303,8 @@ export async function startStudioServer({
     port: actualPort,
     launchUrl,
     bootstrapCode,
+    // In-process only (never over HTTP): fresh single-use launch link for a trusted parent such as the desktop shell.
+    mintLaunchUrl: () => `http://127.0.0.1:${actualPort}/launch/${mintLaunchCode(5 * 60 * 1000)}`,
     runtimePath: runtimeFilePath,
     idleTimeoutMs: effectiveIdleTimeoutMs,
     close,

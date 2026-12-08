@@ -1,0 +1,29 @@
+[package]
+name = "slipdex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Slipdex native Windows desktop shell for Slipdex Studio"
+
+[lib]
+name = "slipdex_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# custom-protocol selects Tauri's production mode (what `tauri build` turns on). Without it a plain
+# `cargo build --release` compiles dev mode, which embeds the absolute config folder path.
+tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }

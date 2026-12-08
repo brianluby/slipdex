@@ -92,6 +92,7 @@ const BOOLEAN_FLAGS = new Set([
   'spawn-antigravity',
   'all',
   'singleton',
+  'stdio-control',
   'desktop',
   'no-desktop',
   'no-mcp',
@@ -183,8 +184,8 @@ const COMMAND_ALLOWED_FLAGS = {
   export: ['out', 'format', 'vault', 'project', 'include-shared-profile', 'dry-run'],
   'export-md': ['vault', 'project', 'dry-run'],
   'export-static': [],
-  ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
-  studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout'],
+  ui: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout', 'stdio-control'],
+  studio: ['port', 'no-open', 'demo', 'session-dir', 'write-session-token', 'singleton', 'idle-timeout', 'stdio-control'],
   desktop: ['idle-timeout', 'port', 'shortcut-dir', 'platform', 'no-open', 'dry-run'],
   init: [
     'clients', 'client', 'workspace', 'desktop', 'no-desktop', 'no-mcp', 'no-hooks',
@@ -495,7 +496,7 @@ function printHelp(VERSION) {
     '  fork <sessionRef> --at-turn <n> [--goal "..."] [--out fork.md]',
     '  import <path> --from <obsidian|opencode|antigravity|claude-memory|codex|cursor|mcp-memory|native-jsonl>',
     '  export [path] --format <adapter> | export-md <dir> | export-static <outDir>',
-    '  ui | studio [--port 4377] [--singleton] [--idle-timeout 30m|0] [--demo] [--no-open]',
+    '  ui | studio [--port 4377] [--singleton] [--idle-timeout 30m|0] [--demo] [--no-open] [--stdio-control]',
     '  audit [--strict|--fix|--prompt] | audit-stale | interop discover',
     '  clean [--scope cache|stale|vault|all] [--vault <name>] [--confirm-reset] [--no-backup] [--dry-run]',
     '  handoff <save|show|clear> | stats | doctor | migrate-v1 | setup | --mcp',
@@ -819,7 +820,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
     }
   }
 
-  if ((command === 'ui' || command === 'studio') && flags.singleton && !flags.demo && !flags['off-the-record']) {
+  // The native desktop shell (--stdio-control) owns its child server, so it never attaches to another singleton.
+  if ((command === 'ui' || command === 'studio') && flags.singleton && !flags['stdio-control'] && !flags.demo && !flags['off-the-record']) {
     if (isAgentHarnessEnv(process.env)) {
       const err = new SlipdexError(
         'HUMAN_TTY_REQUIRED',
@@ -1093,7 +1095,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
 
     // Studio Web UI server (`ui` / `studio`)
     if (command === 'ui' || command === 'studio') {
-      if (flags.singleton) {
+      // Desktop launchers (--singleton) and the native shell (--stdio-control) run without a TTY but still refuse agent harnesses.
+      if (flags.singleton || flags['stdio-control']) {
         if (isAgentHarnessEnv(process.env)) {
           throw new SlipdexError(
             'HUMAN_TTY_REQUIRED',
@@ -1106,10 +1109,18 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       }
       const { openBrowserSafe, startStudioServer } = await import('../src/server.mjs');
       const { parseIdleTimeoutMs } = await import('../src/desktop.mjs');
-      const port = flags.port !== undefined
-        ? Number(flags.port)
-        : Number(process.env.SLIPDEX_PORT || DEFAULT_UI_PORT);
-      const defaultIdleMs = flags.singleton ? 1_800_000 : 0;
+      // The native shell owns a private server, so it takes an ephemeral port (unless --port is
+      // explicit) and never touches studio-runtime.json, which belongs to the shared singleton.
+      const nativeShell = Boolean(flags['stdio-control']);
+      let port;
+      if (flags.port !== undefined) {
+        port = Number(flags.port);
+      } else if (nativeShell) {
+        port = 0;
+      } else {
+        port = Number(process.env.SLIPDEX_PORT || DEFAULT_UI_PORT);
+      }
+      const defaultIdleMs = flags.singleton && !nativeShell ? 1_800_000 : 0;
       const idleTimeoutMs = parseIdleTimeoutMs(flags['idle-timeout'], defaultIdleMs);
 
       const started = await startStudioServer({
@@ -1123,7 +1134,7 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         customSessionDirs,
         writeSessionTokenPath: flags['write-session-token'] ? String(flags['write-session-token']) : null,
         idleTimeoutMs,
-        writeRuntimeFile: Boolean(flags.singleton),
+        writeRuntimeFile: Boolean(flags.singleton) && !nativeShell,
       });
 
       if (!flags['no-open']) {
@@ -1145,6 +1156,21 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         process.stdout.write(
           `Slipdex Studio listening on http://${started.host}:${started.port}\nLaunch URL (one-time exchange): ${started.launchUrl}\n`
         );
+      }
+
+      if (flags['stdio-control']) {
+        // Private pipe owned by the native desktop shell: "open-browser" opens a fresh one-time
+        // launch link in the default browser, and EOF means the shell quit, so shut down gracefully.
+        const readline = await import('node:readline');
+        const control = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+        control.on('line', (line) => {
+          if (line.trim() === 'open-browser') {
+            openBrowserSafe(started.mintLaunchUrl());
+          }
+        });
+        control.on('close', () => {
+          void started.close();
+        });
       }
 
       await Promise.race([
