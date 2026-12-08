@@ -461,7 +461,7 @@
     $('mode-label').textContent = labels[mode];
     $('mode-signal').parentElement.title = labels[mode];
     $('mode-signal').dataset.mode = mode;
-    $('release').textContent = 'v' + (state.version || '0.4.3');
+    $('release').textContent = 'v' + (state.version || '0.4.4');
     $('rail-format').textContent = state.storeFormat ? 'Store ' + state.storeFormat : 'Studio';
     $('privacy-banner').hidden = !state.offTheRecord;
   }
