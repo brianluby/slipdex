@@ -19,7 +19,7 @@
 
 ---
 
-Flat Markdown memory files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) grow noisy fast: old project rules burn context window on unrelated tasks, coding agents occasionally overwrite rules you already verified, and switching between **Antigravity**, **Codex**, **Claude Code**, **Cursor**, and **OpenCode** means repeating the same bug fixes across separate silos.
+Flat Markdown memory files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) grow noisy fast: old project rules burn context window on unrelated tasks, coding agents occasionally overwrite rules you already verified, and switching between **Antigravity**, **Codex**, **Claude Code**, **Grok Build (formerly Cursor)**, and **OpenCode** means repeating the same bug fixes across separate silos.
 
 **Slipdex** stores durable knowledge as revisioned **slips** isolated into separate local SQLite WAL + FTS5 vaults (`engineering`, `project:<slug>`, gated `on-demand` vaults, an 11-field `Identity Card`, and an asymmetric write-only `sealed-journal`). Open vaults automatically compile into lightweight `packs/<domain>.md` files with cross-domain `See Also` pointers so agents load relevant knowledge in `< 5 ms` via native `read_file` just like local Skills, while the visual Studio stays at `0 MB` background RAM until you click its desktop icon.
 
@@ -56,7 +56,7 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 - **Historical Session Harvester (`slipdex harvest`):** Scans local transcripts across Antigravity, Codex, Claude Code, and OpenCode to extract recurring preferences, root-cause fixes, and architectural decisions with `BRAIN-001` secret scrubbing and 100% provenance idempotency (plus `--agent-pack` / `--apply-pack`).
 - **Anti-Self-Lobotomy Revision Lineage:** Append-only `memory_revisions` and `origins` tables guarded by SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers. Agent edits targeting `human_verified = 1` or `legacy_locked = 1` slips open reviewable diff proposals in `memory_proposals` instead of mutating head directly.
 - **Consent-First Identity Card & X25519 Sealed Journal:** 11-field profile card (`name`, `role`, `routine`, `focus`, `email`, `age`, `timezone`, `location`, `handles`, `languages`, `hardware`) encrypted at rest (`scrypt` + `ChaCha20-Poly1305`) where newly heard routines/roles queue as pending candidates until human approval, paired with a `write-only` `sealed-journal` (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`).
-- **Obsidian-Inspired Liquid-Glass Studio (`EN` / `TR`, Collapsible Sidebar, `0 MB` Idle RAM):** Organic force-directed Lineage Map with live drag physics, configurable Liquid Glass / Minimal / Rings orb styles, 1-hop neighborhood glow, collapsible icon rail, full English & Turkish interface, dedicated **Settings** (`Temizle` / `Tümden Temizle` with automatic safety backup), **1-Click Migration** from Claude/Codex/Cursor/OpenCode/Obsidian/Sessions, and **Doctor Auto-Fix + Copyable Agent Fix Prompt**. Native OS shortcut (`Slipdex Studio.lnk` + `.ico` on Windows without console flash, `.desktop` on Linux, `.app` on macOS) reuses a running instance in `< 150 ms` and shuts down cleanly after `--idle-timeout` (default `30m`).
+- **Obsidian-Inspired Liquid-Glass Studio (`EN` / `TR`, Collapsible Sidebar, `0 MB` Idle RAM):** Organic force-directed Lineage Map with live drag physics, configurable Liquid Glass / Minimal / Rings orb styles, 1-hop neighborhood glow, collapsible icon rail, full English & Turkish interface, dedicated **Settings** (`Temizle` / `Tümden Temizle` with automatic safety backup), **1-Click Migration** from Claude/Codex/Grok Build (Cursor)/OpenCode/Obsidian/Sessions, and **Doctor Auto-Fix + Copyable Agent Fix Prompt**. Native OS shortcut (`Slipdex Studio.lnk` + `.ico` on Windows without console flash, `.desktop` on Linux, `.app` on macOS) reuses a running instance in `< 150 ms` and shuts down cleanly after `--idle-timeout` (default `30m`).
 
 ---
 
@@ -67,7 +67,7 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 | **Antigravity 2.0 / IDE / CLI** | `hooks.json` (`SessionStart` + `PreInvocation` + `PreCompact`) + `GEMINI.md` + `SKILL.md` + optional MCP | Ambient Turn-1 radar, compaction recovery, mid-session activation, `< 5 ms` `read_file` packs, deep-session write checkpoint & Turn `#N` Fork Capsules |
 | **Claude Code** | `settings.json` (`SessionStart` + `UserPromptSubmit` + `PreCompact`) + `CLAUDE.md` + `SKILL.md` + `.claude.json` MCP | Ambient startup, compaction & mid-session radar, `read_file` memory packs, `MEMORY.md` 2-way sync & transcript harvesting |
 | **OpenAI Codex CLI & App** | `~/.codex/AGENTS.md` (live fenced pack index) + `SKILL.md` + `config.toml` MCP | Write-through `read_file` pack directory, non-destructive TOML MCP block & local Codex thread harvesting |
-| **Cursor** | `~/.cursor/rules/slipdex.mdc` (live fenced pack index) + `.cursor/mcp.json` | Live write-through `.mdc` pack map (active mid-session), 6-tool stdio MCP server & `.mdc` rule import/export |
+| **Grok Build (formerly Cursor)** | `~/.cursor/rules/slipdex.mdc` (live fenced pack index) + `.cursor/mcp.json` | Live write-through `.mdc` pack map (active mid-session), 6-tool stdio MCP server & `.mdc` rule import/export |
 | **OpenCode** | `~/.config/opencode/AGENTS.md` (live fenced pack index) + `SKILL.md` + `opencode.json(c)` MCP | Write-through global pack directory, comment-preserving JSONC MCP merge & session transcript harvesting |
 | **Claude Desktop** | `claude_desktop_config.json` + MCP `InitializeResult.instructions` | Zero-config system prompt instructions + 6-tool stdio MCP (`slipdex_vault_status`, `recall`, `remember`, ...) |
 | **Obsidian** | `slipdex export-md` / `import --from obsidian` | Clean Markdown vaults (`[[wikilinks]]`, YAML frontmatter) + **JSON Canvas 1.0** (`memory-graph.canvas`) |
@@ -81,7 +81,7 @@ No cloud accounts. No vector-DB daemons. Zero npm runtime packages.
 
 ### 1-Step Setup (Recommended: Paste Into Your Coding Agent)
 
-Paste this single line into **Antigravity**, **Claude Code**, **Codex**, **Cursor**, or **OpenCode** (works even inside an already-open chat):
+Paste this single line into **Antigravity**, **Claude Code**, **Codex**, **Grok Build (Cursor)**, or **OpenCode** (works even inside an already-open chat):
 
 > `Install https://github.com/phosphorhouse/slipdex globally with npm install -g git+https://github.com/phosphorhouse/slipdex.git and run slipdex init`
 
@@ -118,7 +118,7 @@ Seed your vaults immediately from past Antigravity, Codex, Claude Code, and Open
 # 1. Instant local deterministic harvest (0 LLM tokens, secret-redacted, idempotent)
 slipdex harvest --since 30d
 
-# 2. Deep agent-assisted distillation pack (for Claude, Codex, Antigravity, or Cursor)
+# 2. Deep agent-assisted distillation pack (for Claude, Codex, Antigravity, or Grok Build)
 slipdex harvest --since 30d --agent-pack ./harvest-pack.md
 # Have your active agent distill ./harvest-pack.md -> ./distilled.json, then apply:
 slipdex harvest --apply-pack ./distilled.json
@@ -205,7 +205,7 @@ Default data root (override with `SLIPDEX_HOME` or `--data-dir`):
 | `slipdex ui` (alias `studio`) | Start or reuse hardened `127.0.0.1` Visual Studio (`--singleton`, `--idle-timeout`, `--demo`). |
 | `slipdex export-static <dir>` | Emit a static, CSP-clean studio bundle (`index.html`, `styles.css`, `app.js`, `demo-data.js`). |
 | `slipdex audit [--fix\|--prompt]` / `slipdex audit-stale` / `slipdex doctor` | Run `BRAIN-001..009` hygiene checks (including tentative/expired decision overlaps), deterministic safe auto-fixes (`--fix`), copyable agent fix prompt (`--prompt`), pack-aware stale checks, and SQLite health checks. |
-| `slipdex interop discover` / `slipdex clean --scope cache\|stale\|vault\|all` | Auto-detect local Claude/Codex/Cursor/OpenCode/Obsidian memory sources for 1-click migration, or run safe cache cleanup / confirmed backup-first reset. |
+| `slipdex interop discover` / `slipdex clean --scope cache\|stale\|vault\|all` | Auto-detect local Claude/Codex/Grok Build (Cursor)/OpenCode/Obsidian memory sources for 1-click migration, or run safe cache cleanup / confirmed backup-first reset. |
 | `slipdex migrate-v1 [legacy-brain.db]` | Snapshot via `VACUUM INTO` and migrate or merge (`--merge`) legacy v1.1 stores losslessly (`brain` shim included). |
 | `slipdex setup --client <name>` / `slipdex --mcp` | Merge MCP config with `.bak` backup or launch the 6-tool JSON-RPC 2.0 stdio server. |
 
@@ -246,10 +246,10 @@ Tek bir Markdown dosyasına tüm notları doldurmak zamanla bağlam kirliliğine
 
 ### Öne Çıkan Özellikler
 
-- **Skill Hızında `read_file` Bellek Paketleri ve Otomatik Bağlayıcı (`packs/<alan>.md`):** Açık kasalara eklenen kayıtlar otomatik olarak ilişkili diğer alanlarla (`See Also`) bağlanır ve `<dataDir>/packs/` altına derlenir. Ajanlar kabuk süreci başlatmadan doğrudan `read_file` ile `< 5 ms` içinde ilgili paketi okur; kancası olmayan araçlarda (`Codex`, `Cursor`, `OpenCode`) paket haritası kural dosyalarında otomatik güncel tutulur.
+- **Skill Hızında `read_file` Bellek Paketleri ve Otomatik Bağlayıcı (`packs/<alan>.md`):** Açık kasalara eklenen kayıtlar otomatik olarak ilişkili diğer alanlarla (`See Also`) bağlanır ve `<dataDir>/packs/` altına derlenir. Ajanlar kabuk süreci başlatmadan doğrudan `read_file` ile `< 5 ms` içinde ilgili paketi okur; kancası olmayan araçlarda (`Codex`, `Grok Build` / `Cursor`, `OpenCode`) paket haritası kural dosyalarında otomatik güncel tutulur.
 - **Çoklu Bağlantı Radarı ve Açık Oturumda Anında Aktivasyon:** Yerel saat + gün bilgisi, onayladığın Kimlik Kartı alanları (`name`, `role`, `routine`, `focus`), son yapılan iş (`Recent pulse`) ve bellek paketi haritası ilk turda ajanın önünde durur. Slipdex açık bir sohbetin ortasında kurulsa bile sohbeti kapatıp açmadan o anda devreye girer.
 - **Geçmiş Oturumlardan Otomatik Hafıza Hasadı (`slipdex harvest`):** Eski ajan konuşmalarını tarayıp tekrar eden tercihleri, hata çözümlerini ve mimari kararları gizli anahtarları temizleyerek (`BRAIN-001`) ilgili kasalara aktarır.
-- **Obsidian İlhamlı Sıvı-Cam Studio (`TR` / `EN`, Daraltılabilir Kenar Çubuğu, Ayarlar & Tek Tıkla Geçiş):** Organik fizik motorlu soy ağacı haritası, yapılandırılabilir Sıvı Cam düğüm stilleri, açılır-kapanır kenar çubuğu, Türkçe/İngilizce dil desteği, Claude/Codex/Cursor/OpenCode/Obsidian kaynaklarından tek tıkla geçiş, Doctor otomatik düzeltme + kopyalanabilir ajan düzeltme istemi ve yedekli `Temizle` / `Tümden Temizle` bakım modları. Masaüstü simgesiyle `< 150 ms` içinde açılır, kapalıyken `0 MB` RAM harcar.
+- **Obsidian İlhamlı Sıvı-Cam Studio (`TR` / `EN`, Daraltılabilir Kenar Çubuğu, Ayarlar & Tek Tıkla Geçiş):** Organik fizik motorlu soy ağacı haritası, yapılandırılabilir Sıvı Cam düğüm stilleri, açılır-kapanır kenar çubuğu, Türkçe/İngilizce dil desteği, Claude/Codex/Grok Build (Cursor)/OpenCode/Obsidian kaynaklarından tek tıkla geçiş, Doctor otomatik düzeltme + kopyalanabilir ajan düzeltme istemi ve yedekli `Temizle` / `Tümden Temizle` bakım modları. Masaüstü simgesiyle `< 150 ms` içinde açılır, kapalıyken `0 MB` RAM harcar.
 
 ### Hızlı Kurulum ve Kullanım
 
