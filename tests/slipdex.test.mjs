@@ -383,6 +383,82 @@ test('Canary isolation excludes gated vault, share=0 profile, and sealed-journal
   }
 });
 
+test('handoffSave exports Markdown within data and handoff roots', t => {
+  const tmp = makeTempDir('slipdex-handoff-');
+  const stack = createStack(path.join(tmp, 'data'));
+  t.after(() => {
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const { dataRoot, handoffsDir } = stack.store.paths;
+  for (const out of [path.join(dataRoot, 'notes', 'release.md'), path.join(handoffsDir, 'release.md')]) {
+    const saved = stack.store.handoffSave({ goal: 'Verify the release', out });
+    assert.equal(saved.outPath, out);
+    assert.equal(fs.readFileSync(out, 'utf8'), saved.markdown);
+    assert.match(saved.markdown, /Verify the release/);
+  }
+});
+
+test('handoffSave rejects traversal, linked ancestors, and existing linked output leaves', t => {
+  const tmp = makeTempDir('slipdex-handoff-');
+  const data = path.join(tmp, 'data');
+  const outside = path.join(tmp, 'data-other');
+  fs.mkdirSync(data);
+  const stack = createStack(data);
+  t.after(() => {
+    stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  fs.mkdirSync(outside);
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(outside, path.join(data, 'linked-parent'), linkType);
+  fs.symlinkSync(data, path.join(data, 'linked-leaf.md'), linkType);
+  for (const out of [
+    path.join(data, '..', 'data-other', 'traversal', 'escape.md'),
+    path.join(data, 'linked-parent', 'nested', 'escape.md'),
+    path.join(data, 'linked-leaf.md'),
+  ]) {
+    assert.throws(() => stack.store.handoffSave({ goal: 'Verify the release', out }), {
+      code: 'UNSAFE_OUT_PATH',
+      status: 422,
+      exitCode: 2,
+    });
+  }
+  assert.deepEqual(fs.readdirSync(outside), []);
+  assert.equal(fs.lstatSync(path.join(data, 'linked-leaf.md')).isSymbolicLink(), true);
+  assert.equal(stack.store.handoffShow().found, false);
+});
+
+test('handoff save confines structured input at the CLI boundary', t => {
+  const tmp = makeTempDir('slipdex-handoff-cli-');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cwd = path.join(tmp, 'workspace');
+  const data = path.join(tmp, 'data');
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(path.join(tmp, 'outside'));
+  fs.symlinkSync(path.join(tmp, 'outside'), path.join(cwd, 'linked-parent'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+  const env = { ...process.env, SLIPDEX_HOME: data };
+  const save = out => spawnSync(process.execPath, [
+    SLIPDEX_BIN, 'handoff', 'save', '--project', 'release', '--goal', 'Verify the release',
+    '--input-json', JSON.stringify({ out }), '--json',
+  ], { cwd, env, encoding: 'utf8' });
+  for (const out of ['../outside/traversal.md', 'linked-parent/escape.md']) {
+    const result = save(out);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stdout + result.stderr, /UNSAFE_OUT_PATH/);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(tmp, 'outside')), []);
+  assert.equal(fs.existsSync(path.join(data, 'handoffs', 'release.json')), false);
+
+  const result = save('exports/release.md');
+  assert.equal(result.status, 0, result.stderr);
+  const saved = JSON.parse(result.stdout);
+  const exported = path.join(cwd, 'exports', 'release.md');
+  assert.equal(saved.outPath, exported);
+  assert.equal(fs.readFileSync(exported, 'utf8'), saved.markdown);
+});
+
 test('CLI enforces forbidden password flags, unknown flag exit 2, tag splitting, stdin literal $, BRAIN-001 redaction, and brain shim', () => {
   const tmp = makeTempDir('slipdex-cli-');
   const dataDir = path.join(tmp, 'data');
@@ -3055,6 +3131,7 @@ test('Taxonomy, 130-token Session Radar, Antigravity/Claude Lifecycle Hooks, and
   }
 });
 
+
 test('16. Memory language defaults to English (en), supports optional native/ISO override, and bridges native-language alias recall', async () => {
   const tmp = makeTempDir('slipdex-mem-lang-');
   const homeDir = path.join(tmp, 'home');
@@ -3531,6 +3608,7 @@ test('17. v0.4 migrates legacy 8-field profile.db, routes routine/role/focus PII
   }
 });
 
+
 test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B rule hook, symlink preservation, O(1) batch pack sync, backup dedupe, and gated vault default', async () => {
   const tmp = makeTempDir('slipdex-v041-');
   const dataDir = path.join(tmp, 'data');
@@ -3994,6 +4072,7 @@ test('v0.4.1 Hardening: SQLite hook_sessions, RRF + tech symbol ranking, <=500B 
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
 
 test('19. v0.4.2 Presentation-Ready: 1-click source discovery, Doctor auto-fix + prompt, monotonic full reset, settings API, hookless identity, and Cursor self-heal', async () => {
   const tmp = makeTempDir('slipdex-v042-');
@@ -5009,6 +5088,39 @@ test('20. v0.4.3 Field-Report Hardening: write-time conflict detection, pack-rea
     );
   } finally {
     stack.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('slipdex CLI handoff save --out forwards confinement through store and rejects outside writes', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'slipdex-cli-handoff-out-'));
+  const workDir = path.join(tmp, 'work');
+  const outsideDir = path.join(tmp, 'outside');
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  try {
+    const insideOut = path.join(workDir, 'handoff.md');
+    const okRun = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'handoff', 'save', '--data-dir', dataDir, '--goal', 'Verify CLI out', '--out', insideOut, '--json'],
+      { cwd: workDir, encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(okRun.status, 0, okRun.stderr);
+    const okJson = parseJsonSafe(okRun.stdout);
+    assert.equal(path.resolve(okJson.outPath), path.resolve(insideOut));
+    assert.ok(fs.readFileSync(insideOut, 'utf8').includes('Verify CLI out'));
+
+    const escapeOut = path.join(outsideDir, 'escape.md');
+    const badRun = spawnSync(
+      process.execPath,
+      [SLIPDEX_BIN, 'handoff', 'save', '--data-dir', dataDir, '--goal', 'Escape attempt', '--out', escapeOut, '--json'],
+      { cwd: workDir, encoding: 'utf8', env: makeCleanHumanEnv() }
+    );
+    assert.equal(badRun.status, 2, `Expected exit 2, got ${badRun.status}: stdout=${badRun.stdout} stderr=${badRun.stderr}`);
+    assert.match(badRun.stderr, /UNSAFE_OUT_PATH/);
+    assert.equal(fs.existsSync(escapeOut), false, 'Outside --out file must not be created');
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

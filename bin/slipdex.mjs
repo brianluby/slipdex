@@ -2119,10 +2119,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
           next: flags.next ? splitItems(flags.next) : (extra.next || []),
           files: normalizeFiles([...(flags.files || []), ...(flags.file || []), ...(extra.files || [])]),
           branch: flags.branch ? String(flags.branch) : extra.branch,
+          out: flags.out ? String(flags.out) : extra.out,
         }, ctx);
-        if (flags.out) {
-          fs.writeFileSync(path.resolve(String(flags.out)), `# Handoff: ${saved.project || defaultProj}\n\nGoal: ${saved.goal || ''}\n`, 'utf8');
-        }
         writeOut(saved, asJson);
         return 0;
       }

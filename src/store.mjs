@@ -136,6 +136,52 @@ function positiveSlipId(id) {
   return Number.isSafeInteger(id) && id > 0;
 }
 
+function assertConfinedHandoffOutPath(rawOut, allowedRoots) {
+  const absOut = path.resolve(String(rawOut));
+  const escapes = (relative) => relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+
+  const confinedRoot = allowedRoots.map(root => path.resolve(root)).find((root) => {
+    const relative = path.relative(root, absOut);
+    if (!relative || escapes(relative) || relative.includes('\0')) return false;
+    const parts = relative.split(path.sep);
+    if (process.platform === 'win32' && parts.some(
+      (part) => /:|[. ]$|^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/i.test(part),
+    )) return false;
+
+    // A configured root may be new or an alias. Resolve it from its nearest existing ancestor.
+    let ancestor = root;
+    while (!fs.lstatSync(ancestor, { throwIfNoEntry: false })) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) return false;
+      ancestor = parent;
+    }
+    const realRoot = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, root));
+
+    let current = root;
+    for (const [index, part] of parts.entries()) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!stat) break;
+      const isLeaf = index === parts.length - 1;
+      if (isLeaf && !stat.isFile()) return false; // lstat does not follow links.
+      try {
+        if (escapes(path.relative(realRoot, fs.realpathSync.native(current)))) return false;
+        if (!isLeaf && !fs.statSync(current).isDirectory()) return false;
+      } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ELOOP') return false;
+        throw error;
+      }
+    }
+    return true;
+  });
+  if (!confinedRoot) {
+    throw new SlipdexError('UNSAFE_OUT_PATH', 'Unsafe --out: use a regular file within the workspace or data directory.', {
+      status: 422, exitCode: 2,
+    });
+  }
+  return path.join(confinedRoot, path.relative(confinedRoot, absOut));
+}
+
 function assertLocalMaintenancePath(candidate, root, kind) {
   const metadata = fs.lstatSync(candidate, { throwIfNoEntry: false });
   if (!metadata) return false;
@@ -6832,6 +6878,8 @@ export function createSlipdexStore(opts = {}) {
     enforceSecretGuard([goal, ...done, ...next, ...blockers].join('\n'), { allowSecret: Boolean(input.allowSecret) });
 
     const { slug, absPath } = resolveHandoffPath(input.project);
+    const allowedOutRoots = [process.cwd(), paths.dataRoot]; // Includes the configured handoffsDir.
+    const outPath = input.out ? assertConfinedHandoffOutPath(input.out, allowedOutRoots) : null;
     fs.mkdirSync(paths.handoffsDir, { recursive: true, mode: 0o700 });
 
     const record = {
@@ -6852,12 +6900,21 @@ export function createSlipdexStore(opts = {}) {
     fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, absPath);
 
-    let outPath = null;
-    if (input.out) {
-      const absOut = path.resolve(String(input.out));
-      fs.mkdirSync(path.dirname(absOut), { recursive: true });
-      fs.writeFileSync(absOut, record.markdown, 'utf8');
-      outPath = absOut;
+    if (outPath) {
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      assertConfinedHandoffOutPath(outPath, allowedOutRoots);
+      const tmpOut = path.join(path.dirname(outPath), `.slipdex-handoff-${crypto.randomUUID()}.tmp`);
+      const fd = fs.openSync(tmpOut, 'wx', 0o600);
+      try {
+        try {
+          fs.writeFileSync(fd, record.markdown, 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(tmpOut, outPath);
+      } finally {
+        fs.rmSync(tmpOut, { force: true });
+      }
     }
 
     return {
