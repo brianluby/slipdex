@@ -9,7 +9,7 @@ import {
   redactValueDeep,
   resolveDataPaths,
 } from './contracts.mjs';
-import { openSqlite } from './driver.mjs';
+import { openSqlite, withImmediateTx } from './driver.mjs';
 import { createLeaseManager } from './leases.mjs';
 
 export const PROTOCOL_START_MARKER = '<!-- slipdex:protocol:start -->';
@@ -24,6 +24,7 @@ const SEE_ALSO_EDGE_KINDS = new Set([
   'supersedes',
   'contradicts',
   'derived_from',
+  'compacted_from',
 ]);
 
 function stripDashesAndCollapse(raw, maxChars = 0) {
@@ -283,6 +284,7 @@ export function listMemoryPackIndex({
   store,
   maxPacks = 14,
   maxTitlesPerPack = 3,
+  project = null,
   ctx = {},
 } = {}) {
   if (!store || !store.paths) return [];
@@ -304,6 +306,7 @@ export function listMemoryPackIndex({
 
   const packMap = new Map();
   for (const v of openVaults) {
+    if (project !== null && v.name !== `project:${project}`) continue;
     const activeSlips = listAllActiveSlipsInOpenVault(store, v.name, effectiveCtx);
     for (const slip of activeSlips) {
       const target = resolvePackTargetForSlip(v.name, slip);
@@ -339,44 +342,17 @@ export function listMemoryPackIndex({
         filePath: toForwardSlash(path.join(store.paths.packsDir, entry.fileName)),
         count: sorted.length,
         sampleTitles,
+        ...(project === null ? {} : {
+          activeBlockers: sorted.filter((slip) => slip.tags.includes('poolmux-blocker')).length,
+          activeDecisions: sorted.filter((slip) => slip.kind === 'decision').length,
+        }),
       };
     })
     .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label)))
     .slice(0, safeMaxPacks);
 }
 
-/**
- * Compile open-vault slips into instant `read_file` Markdown packs with cross-pack `See Also` pointers.
- * Strictly skips `offTheRecord` sessions, `on-demand`/`gated`/`encrypted` vaults, `personal-profile`, and `sealed-journal`.
- */
-export function syncMemoryPacks({
-  store,
-  dataDir,
-  dbPath,
-  env = process.env,
-  dryRun = false,
-  offTheRecord = false,
-  sessionId,
-} = {}) {
-  const paths = resolveDataPaths({ dataDir: dataDir || store?.paths?.dataRoot, dbPath, env });
-  if (isEffectiveOffTheRecord(paths, { env, offTheRecord, sessionId })) {
-    return { synced: false, skippedOffTheRecord: true, packs: [] };
-  }
-  if (!store) {
-    throw new SlipdexError('INVALID_INPUT', 'syncMemoryPacks requires a Slipdex store instance.', {
-      status: 422,
-      exitCode: 2,
-    });
-  }
-
-  if (/^[\\/]{2}/.test(paths.dataRoot) || /^[\\/]{2}/.test(paths.packsDir)) {
-    throw new SlipdexError('INVALID_PATH', 'Refusing to write memory packs to a network UNC path.', {
-      status: 422,
-      exitCode: 2,
-    });
-  }
-
-  const agentCtx = { actor: 'agent', offTheRecord: false, sessionId, env };
+function compileMemoryPacks(store, paths, agentCtx) {
   const hasCatalog = fs.existsSync(paths.catalogPath);
   const openVaults = hasCatalog ? listOpenVaultsForAgent(store, agentCtx) : [];
 
@@ -431,7 +407,7 @@ export function syncMemoryPacks({
     }
   }
 
-  const compiledPacks = [...packMap.values()]
+  return [...packMap.values()]
     .map((entry) => {
       const sorted = sortPackSlips(entry.slips);
       const seeAlsoLinks = [...entry.seeAlsoMap.values()].slice(0, MAX_SEE_ALSO_LINKS);
@@ -452,7 +428,52 @@ export function syncMemoryPacks({
       };
     })
     .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label)));
+}
 
+function withPackPublicationLock(store, catalogPath, fn) {
+  if (!fs.existsSync(catalogPath)) return fn(null);
+  if (typeof store?.withCatalogPublicationLock === 'function') return store.withCatalogPublicationLock(fn);
+  const db = openSqlite(catalogPath, { readOnly: false });
+  try {
+    return withImmediateTx(db, fn);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Compile open-vault slips into instant `read_file` Markdown packs with cross-pack `See Also` pointers.
+ * Strictly skips `offTheRecord` sessions, `on-demand`/`gated`/`encrypted` vaults, `personal-profile`, and `sealed-journal`.
+ */
+export function syncMemoryPacks({
+  store,
+  dataDir,
+  dbPath,
+  env = process.env,
+  dryRun = false,
+  offTheRecord = false,
+  sessionId,
+} = {}) {
+  const paths = resolveDataPaths({ dataDir: dataDir || store?.paths?.dataRoot, dbPath, env });
+  if (isEffectiveOffTheRecord(paths, { env, offTheRecord, sessionId })) {
+    return { synced: false, skippedOffTheRecord: true, packs: [] };
+  }
+  if (!store) {
+    throw new SlipdexError('INVALID_INPUT', 'syncMemoryPacks requires a Slipdex store instance.', {
+      status: 422,
+      exitCode: 2,
+    });
+  }
+
+  if (/^[\\/]{2}/.test(paths.dataRoot) || /^[\\/]{2}/.test(paths.packsDir)) {
+    throw new SlipdexError('INVALID_PATH', 'Refusing to write memory packs to a network UNC path.', {
+      status: 422,
+      exitCode: 2,
+    });
+  }
+
+  const agentCtx = { actor: 'agent', offTheRecord: false, sessionId, env };
+  const compiledPacks = compileMemoryPacks(store, paths, agentCtx);
   if (dryRun) {
     return {
       synced: false,
@@ -464,36 +485,8 @@ export function syncMemoryPacks({
     };
   }
 
-  const runUnderCatalogLock = (fn) => {
-    if (!fs.existsSync(paths.catalogPath)) {
-      return fn(null);
-    }
-    if (typeof store.withCatalogPublicationLock === 'function') {
-      return store.withCatalogPublicationLock(fn);
-    }
-    const lockDb = openSqlite(paths.catalogPath, { readOnly: false });
-    try {
-      lockDb.exec('BEGIN IMMEDIATE;');
-      try {
-        const result = fn(lockDb);
-        lockDb.exec('COMMIT;');
-        return result;
-      } catch (err) {
-        try {
-          lockDb.exec('ROLLBACK;');
-        } catch (rbErr) {
-          if (err && typeof err === 'object') {
-            err.rollbackCause = rbErr;
-          }
-        }
-        throw err;
-      }
-    } finally {
-      lockDb.close();
-    }
-  };
-
-  return runUnderCatalogLock((catDb) => {
+  return withPackPublicationLock(store, paths.catalogPath, (catDb) => {
+    // A vault can become gated while the snapshot is being compiled.
     const latestOpenSet = catDb
       ? new Set(
           catDb
@@ -765,32 +758,7 @@ export function updateHooklessClientPackIndexes({
     };
   };
 
-  if (dryRun || !fs.existsSync(effectivePaths.catalogPath)) {
-    return runIndexPublish(null);
-  }
-  if (store && typeof store.withCatalogPublicationLock === 'function') {
-    return store.withCatalogPublicationLock(runIndexPublish);
-  }
-  const lockDb = openSqlite(effectivePaths.catalogPath, { readOnly: false });
-  try {
-    lockDb.exec('BEGIN IMMEDIATE;');
-    try {
-      const out = runIndexPublish(lockDb);
-      lockDb.exec('COMMIT;');
-      return out;
-    } catch (err) {
-      try {
-        lockDb.exec('ROLLBACK;');
-      } catch (rbErr) {
-        if (err && typeof err === 'object') {
-          err.rollbackCause = rbErr;
-        }
-      }
-      throw err;
-    }
-  } finally {
-    lockDb.close();
-  }
+  return dryRun ? runIndexPublish(null) : withPackPublicationLock(store, effectivePaths.catalogPath, runIndexPublish);
 }
 
 /**

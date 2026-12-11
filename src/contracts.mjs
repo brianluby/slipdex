@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-export const VERSION = '0.4.4';
+export const VERSION = '0.5.0';
 export const STORE_FORMAT = '2.0';
 export const DEFAULT_UI_PORT = 4377;
 export const DEFAULT_MEMORY_LANGUAGE = 'en';
@@ -40,6 +40,7 @@ export const VALID_EDGE_KINDS = Object.freeze([
   'supersedes',
   'relates_to',
   'derived_from',
+  'compacted_from',
   'contradicts',
   'blocks',
 ]);

@@ -195,7 +195,9 @@ const COMMAND_ALLOWED_FLAGS = {
   packs: ['dry-run', 'limit'],
   taxonomy: ['vault', 'project', 'limit'],
   radar: ['cwd', 'project', 'compact'],
-  hook: ['harness'],
+  hook: ['harness', 'project'],
+  compact: ['vault', 'domain', 'min-cluster', 'max-age-days', 'dry-run'],
+  'sync-board': ['team', 'board', 'project', 'dry-run'],
   audit: ['vault', 'workspace-root', 'strict', 'fix', 'prompt', 'dry-run'],
   'audit-stale': ['vault', 'project', 'domain'],
   clean: ['scope', 'vault', 'confirm-reset', 'no-backup', 'dry-run'],
@@ -489,7 +491,7 @@ function printHelp(VERSION) {
     'SESSIONS, HARVESTING, ONBOARDING, HOOKS, DESKTOP & STUDIO UI:',
     '  init                      Configure rules, hooks, MCP & Desktop icon (--no-mcp, --no-desktop, --memory-lang)',
     '  config                    View or update preferences (--memory-lang, --ui-lang en|tr, --pack-auto-sync true|false)',
-    '  hook <session-start|pre-invocation> [--harness antigravity|claude-code]',
+    '  hook <session-start|pre-invocation|project-pulse> [--project <slug>] [--harness antigravity|claude-code]',
     '  harvest                   Idempotently harvest past chat sessions (--since, --agent-pack, --apply-pack)',
     '  desktop <install|uninstall|open|status> [--idle-timeout 30m] [--shortcut-dir <dir>]',
     '  sessions <list|show|distill|harvest> ...',
@@ -498,6 +500,9 @@ function printHelp(VERSION) {
     '  export [path] --format <adapter> | export-md <dir> | export-static <outDir>',
     '  ui | studio [--port 4377] [--singleton] [--idle-timeout 30m|0] [--demo] [--no-open] [--stdio-control]',
     '  audit [--strict|--fix|--prompt] | audit-stale | interop discover',
+    '  compact [--vault <v>] [--domain <d>] [--min-cluster <n>] [--max-age-days <n>] [--dry-run] [--json]',
+    '  sync-board --team <slug> [--board <path>] [--project <slug>] [--dry-run] [--json]',
+    '                            Imports broadcasts from the team board under POOLMUX_HOME (defaults to your home directory).',
     '  clean [--scope cache|stale|vault|all] [--vault <name>] [--confirm-reset] [--no-backup] [--dry-run]',
     '  handoff <save|show|clear> | stats | doctor | migrate-v1 | setup | --mcp',
   ];
@@ -631,6 +636,8 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
       event: subEvent,
       stdinText,
       harnessOverride: flags.harness ? String(flags.harness) : undefined,
+      project: flags.project,
+      offTheRecord: Boolean(flags['off-the-record']),
       dataDir: flags['data-dir'] || flags.home ? String(flags['data-dir'] || flags.home) : undefined,
       dbPath: flags.db ? String(flags.db) : undefined,
       env: process.env,
@@ -2028,6 +2035,38 @@ export async function runSlipdexCli(rawArgs = process.argv.slice(2)) {
         ctx,
       });
       writeOut(report, asJson);
+      return 0;
+    }
+
+    if ((command === 'compact' || command === 'sync-board') && cmdArgs.length > 0) {
+      throw new SlipdexError('INVALID_INPUT', `${command} takes named options only.`, { status: 422, exitCode: 2 });
+    }
+
+    if (command === 'compact') {
+      const report = store.compactVaultSlips({
+        vault: flags.vault,
+        domain: flags.domain,
+        minClusterSize: flags['min-cluster'] === undefined ? undefined : Number(flags['min-cluster']),
+        maxAgeDays: flags['max-age-days'] === undefined ? undefined : Number(flags['max-age-days']),
+        dryRun: booleanFlag('dry-run'),
+      }, ctx);
+      writeOut(report, asJson, (r) => [
+        `${r.dryRun ? 'Would archive' : 'Archived'} ${r.archivedCount} slip(s) in ${r.compactedClusters} cluster(s), preserving ${r.skippedProtected} protected slip(s).`,
+        ...(r.warnings ?? []),
+      ].join('\n'));
+      return 0;
+    }
+
+    if (command === 'sync-board') {
+      const { syncPoolmuxBoardToSlipdex } = await import('../src/radar.mjs');
+      const dryRun = booleanFlag('dry-run');
+      const report = syncPoolmuxBoardToSlipdex(store, {
+        team: flags.team, boardPath: flags.board, project: flags.project, dryRun, ctx,
+      });
+      writeOut(report, asJson, (r) => [
+        `${r.team} → ${r.project}: ${dryRun ? 'would ingest' : 'ingested'} ${r.ingested} slip(s), ${r.deduplicated} duplicate(s), ${r.skippedSecrets} blocked by BRAIN-001; sequence ${r.lastSeq}.`,
+        ...(r.warnings ?? []),
+      ].join('\n'));
       return 0;
     }
 

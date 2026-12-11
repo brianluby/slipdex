@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleepAsync } from 'node:timers/promises';
 import { SlipdexError } from './contracts.mjs';
 
 const IS_BUN = typeof globalThis.Bun !== 'undefined';
@@ -15,6 +16,50 @@ if (IS_BUN) {
 }
 
 const WAL_RESET_BUGGY_VERSIONS = new Set(['3.50.3', '3.50.4']);
+const busyWait = new Int32Array(new SharedArrayBuffer(4));
+
+export function isSqliteBusyError(error) {
+  // Node exposes the numeric SQLite code; Bun exposes the symbolic (possibly extended) code.
+  return /^SQLITE_BUSY(?:_|$)/.test(error?.code ?? '') ||
+    (Number.isInteger(error?.errcode) && (error.errcode & 0xff) === 5);
+}
+
+function* busyRetryDelays({ maxRetries = 6, baseDelayMs = 25, maxDelayMs = 600 } = {}) {
+  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+    const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+    yield Math.floor(cap * (0.5 + Math.random() / 2));
+  }
+}
+
+export function withBusyRetrySync(fn, opts) {
+  const delays = busyRetryDelays(opts);
+  for (;;) {
+    try {
+      return fn();
+    } catch (error) {
+      if (!isSqliteBusyError(error)) throw error;
+      const delay = delays.next();
+      if (delay.done) throw error;
+      Atomics.wait(busyWait, 0, 0, delay.value);
+    }
+  }
+}
+
+export const withBusyRetry = withBusyRetrySync;
+
+export async function withBusyRetryAsync(fn, opts) {
+  const delays = busyRetryDelays(opts);
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!isSqliteBusyError(error)) throw error;
+      const delay = delays.next();
+      if (delay.done) throw error;
+      await sleepAsync(delay.value);
+    }
+  }
+}
 
 function sanitizeBusyTimeout(raw) {
   const num = Math.trunc(Number(raw));
@@ -85,16 +130,19 @@ export function openSqlite(filePath, { readOnly = false, busyTimeoutMs = 5000 } 
     });
   }
 
-  if (!readOnly) {
-    rawDb.exec('PRAGMA journal_mode = WAL;');
-    rawDb.exec('PRAGMA synchronous = NORMAL;');
+  let versionRow;
+  try {
     rawDb.exec(`PRAGMA busy_timeout = ${timeoutMs};`);
-    rawDb.exec('PRAGMA foreign_keys = ON;');
-  } else if (IS_BUN) {
-    rawDb.exec(`PRAGMA busy_timeout = ${timeoutMs};`);
+    if (!readOnly) {
+      withBusyRetrySync(() => rawDb.exec('PRAGMA journal_mode = WAL;'));
+      withBusyRetrySync(() => rawDb.exec('PRAGMA synchronous = NORMAL;'));
+      rawDb.exec('PRAGMA foreign_keys = ON;');
+    }
+    versionRow = rawDb.prepare('SELECT sqlite_version() AS version').get();
+  } catch (error) {
+    rawDb.close();
+    throw error;
   }
-
-  const versionRow = rawDb.prepare('SELECT sqlite_version() AS version').get();
   const sqliteVersion = String(versionRow?.version || '0.0.0');
   const isWalResetBuggy = WAL_RESET_BUGGY_VERSIONS.has(sqliteVersion);
 
@@ -180,7 +228,7 @@ export function withImmediateTx(db, fn) {
   if (nested) {
     db.exec(`SAVEPOINT ${spName};`);
   } else {
-    db.exec('BEGIN IMMEDIATE;');
+    withBusyRetrySync(() => db.exec('BEGIN IMMEDIATE;'));
   }
   db._txDepth += 1;
 
@@ -230,12 +278,14 @@ export function onlineBackup(sourceDbPath, destDbPath) {
 
   const srcDb = openSqlite(absSource, { readOnly: true });
   try {
-    try {
-      srcDb.prepare('VACUUM INTO ?').run(tmpDest);
-    } catch {
-      const escapedDest = tmpDest.replace(/'/g, "''");
-      srcDb.exec(`VACUUM INTO '${escapedDest}'`);
-    }
+    withBusyRetrySync(() => {
+      try {
+        srcDb.prepare('VACUUM INTO ?').run(tmpDest);
+      } catch (error) {
+        if (isSqliteBusyError(error)) tryUnlinkTempFile(tmpDest);
+        throw error;
+      }
+    });
     try {
       fs.linkSync(tmpDest, absDest);
     } catch (linkErr) {

@@ -121,7 +121,7 @@ function insertMemoryRow(db, { headRev = 1, activeHash = null, repeatCount = 1, 
 
 function maintenanceHeads(db, { activeOnly = true } = {}) {
   return db.prepare(
-    `SELECT m.id, m.head_rev, m.updated_at, m.last_accessed_at, r.title, r.body_json, r.human_verified, r.legacy_locked
+    `SELECT m.id, m.head_rev, m.updated_at, m.last_accessed_at, m.hit_count, r.title, r.body_json, r.human_verified, r.legacy_locked
      FROM memories m JOIN memory_revisions r ON r.memory_id = m.id AND r.rev = m.head_rev
      ${activeOnly ? "WHERE r.state = 'active'" : ''} ORDER BY m.id`
   ).all();
@@ -217,6 +217,23 @@ CREATE TABLE IF NOT EXISTS vaults (
 ) STRICT;
 `;
 
+const MEMORY_EDGES_COLUMNS = 'edge_id, from_id, to_id, edge_kind, label, valid_from, valid_until, invalidated_at, origin_id, created_at';
+const memoryEdgesDdl = (table) => `
+CREATE TABLE IF NOT EXISTS ${table} (
+  edge_id        TEXT PRIMARY KEY NOT NULL,
+  from_id        INTEGER NOT NULL REFERENCES memories(id) ON DELETE RESTRICT,
+  to_id          INTEGER NOT NULL REFERENCES memories(id) ON DELETE RESTRICT,
+  edge_kind      TEXT NOT NULL CHECK (edge_kind IN (${VALID_EDGE_KINDS.map((kind) => `'${kind}'`).join(',')})),
+  label          TEXT,
+  valid_from     INTEGER,
+  valid_until    INTEGER,
+  invalidated_at INTEGER,
+  origin_id      TEXT NOT NULL REFERENCES origins(origin_id) ON DELETE RESTRICT,
+  created_at     INTEGER NOT NULL,
+  CHECK (from_id <> to_id),
+  UNIQUE (from_id, to_id, edge_kind)
+) STRICT;`;
+
 export const VAULT_DDL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version    TEXT PRIMARY KEY NOT NULL,
@@ -282,19 +299,12 @@ CREATE TABLE IF NOT EXISTS proposal_decisions (
   CHECK ((outcome = 'accepted') = (applied_rev IS NOT NULL))
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS memory_edges (
-  edge_id        TEXT PRIMARY KEY NOT NULL,
-  from_id        INTEGER NOT NULL REFERENCES memories(id) ON DELETE RESTRICT,
-  to_id          INTEGER NOT NULL REFERENCES memories(id) ON DELETE RESTRICT,
-  edge_kind      TEXT NOT NULL CHECK (edge_kind IN ('supersedes','relates_to','derived_from','contradicts','blocks')),
-  label          TEXT,
-  valid_from     INTEGER,
-  valid_until    INTEGER,
-  invalidated_at INTEGER,
-  origin_id      TEXT NOT NULL REFERENCES origins(origin_id) ON DELETE RESTRICT,
-  created_at     INTEGER NOT NULL,
-  CHECK (from_id <> to_id),
-  UNIQUE (from_id, to_id, edge_kind)
+${memoryEdgesDdl('memory_edges')}
+
+CREATE TABLE IF NOT EXISTS poolmux_sync_cursors (
+  team        TEXT PRIMARY KEY NOT NULL,
+  last_seq    INTEGER NOT NULL CHECK (last_seq > 0),
+  byte_offset INTEGER NOT NULL CHECK (byte_offset > 0)
 ) STRICT;
 
 CREATE TRIGGER IF NOT EXISTS revision_no_update BEFORE UPDATE ON memory_revisions
@@ -924,6 +934,106 @@ function isDirectiveConflict(aText, bText) {
   return jaccard(nonStopwordTokenSet(normA), nonStopwordTokenSet(normB)) >= 0.4;
 }
 
+function compactClusters(rows, { domain, similarityThreshold, ageCutoff, stats }) {
+  const groups = new Map();
+  for (const row of rows) {
+    const body = safeJsonParse(row.body_json, {});
+    if (domain && body.domain !== domain) continue;
+    if (row.human_verified || row.legacy_locked || body.pinned || body.kind === 'profile' || body.domain === 'profile') {
+      stats.skippedProtected += 1;
+      continue;
+    }
+    if (findSecretFingerprints(`${row.title}\n${row.body_json}`).length) continue;
+    const key = JSON.stringify([body.domain, body.kind, Boolean(body.tentative), body.expiresAt ?? null]);
+    const group = groups.get(key) ?? [];
+    group.push({
+      row, body,
+      canonical: foldTurkish(body.text).trim().replace(/\s+/gu, ' '),
+      tokens: nonStopwordTokenSet(normalizeTechSymbols(body.text)),
+      cold: ageCutoff !== null && Math.max(row.updated_at, row.last_accessed_at ?? 0) <= ageCutoff && row.hit_count < 2,
+    });
+    groups.set(key, group);
+  }
+
+  const matches = (a, b) => {
+    const threshold = a.cold && b.cold ? similarityThreshold * 0.75 : similarityThreshold;
+    return (a.canonical === b.canonical || jaccard(a.tokens, b.tokens) >= threshold) &&
+      !isDirectiveConflict(a.body.text, b.body.text);
+  };
+  const clusters = [];
+  for (const group of groups.values()) {
+    const grouped = [];
+    const seedIndex = new Map();
+    for (const candidate of group) {
+      const keys = [`exact:${candidate.canonical}`, ...candidate.tokens];
+      const possible = new Set();
+      for (const key of keys) {
+        for (const index of seedIndex.get(key) ?? []) possible.add(index);
+      }
+      // Keep every pair compatible; a bridging note must not merge unrelated endpoints.
+      const index = [...possible].sort((a, b) => a - b)
+        .find((i) => grouped[i].every((item) => matches(candidate, item)));
+      if (index !== undefined) {
+        grouped[index].push(candidate);
+      } else {
+        for (const key of keys) {
+          const seeds = seedIndex.get(key) ?? [];
+          seeds.push(grouped.length);
+          seedIndex.set(key, seeds);
+        }
+        grouped.push([candidate]);
+      }
+    }
+    for (const cluster of grouped) clusters.push(cluster);
+  }
+  return clusters;
+}
+
+function compactField(values, budget) {
+  const seen = new Set();
+  const parts = [];
+  for (const value of values) {
+    const line = String(value || '').trim().replace(/\s+/gu, ' ');
+    const key = foldTurkish(line);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (line.length <= budget) {
+      parts.push(line);
+      budget -= line.length + 1;
+    } else if (parts.length === 0) {
+      const prefix = line.slice(0, budget - 1).replace(/[\uD800-\uDBFF]$/u, '');
+      const head = prefix.replace(/\s+\S*$/u, '').trimEnd() || prefix;
+      parts.push(`${head}…`);
+      break;
+    }
+  }
+  return parts.join('\n');
+}
+
+function summarizeCompactCluster(cluster, keepHead) {
+  const sources = [...cluster].sort((a, b) => b.row.hit_count - a.row.hit_count || b.row.updated_at - a.row.updated_at || b.row.id - a.row.id);
+  const head = sources.slice(0, keepHead);
+  const { domain, kind, tentative, expiresAt } = head[0].body;
+  const body = buildBodySnapshot({
+    domain, kind, tentative, expiresAt,
+    text: compactField(head.map((item) => item.body.text), 1000),
+    fix: compactField(sources.map((item) => item.body.fix), 300),
+    rationale: compactField(sources.map((item) => item.body.rationale), 180),
+    confidence: sources.reduce((lowest, item) => Math.min(lowest, item.body.confidence ?? 0.9), 1),
+  });
+  const title = synthesizeTitle(body.text, `Compacted: ${head[0].row.title}`);
+  let remaining = 1800 - title.length - body.text.length - body.fix.length - body.rationale.length;
+  for (const [field, normalize] of [['files', normalizeFiles], ['tags', normalizeTags]]) {
+    for (const value of normalize(sources.flatMap((item) => item.body[field] ?? []))) {
+      if (value.length + 1 > remaining) continue;
+      body[field].push(value);
+      remaining -= value.length + 1;
+    }
+  }
+  enforceSecretGuard([title, body.text, body.fix, body.rationale, ...body.files, ...body.tags].join('\n'));
+  return { title, body };
+}
+
 function checkFtsRankIntegrity(db) {
   if (!db.readOnly) {
     try {
@@ -1094,9 +1204,6 @@ export function createSlipdexStore(opts = {}) {
   let catalogRw = null;
   const vaultRwHandles = new Map();
   const packSyncScope = new AsyncLocalStorage();
-  let packSyncDeferDepth = 0;
-  let packSyncDirty = false;
-  let packSyncContext;
 
   function isOffTheRecordActive(ctx = {}) {
     if (ctx.offTheRecord === true) return true;
@@ -1121,9 +1228,9 @@ export function createSlipdexStore(opts = {}) {
   }
 
   function initCatalogSchema(db) {
-    db.exec(CATALOG_DDL);
     const now = Date.now();
     withImmediateTx(db, () => {
+      db.exec(CATALOG_DDL);
       db.prepare(
         'INSERT OR IGNORE INTO schema_migrations(version, applied_at, checksum) VALUES (?, ?, ?)'
       ).run(STORE_FORMAT, now, CATALOG_CHECKSUM);
@@ -1168,8 +1275,14 @@ export function createSlipdexStore(opts = {}) {
       return { db: openSqlite(paths.catalogPath, { readOnly: true }), ephemeral: true };
     }
     if (!catalogRw) {
-      catalogRw = openSqlite(paths.catalogPath, { readOnly: false });
-      initCatalogSchema(catalogRw);
+      const db = openSqlite(paths.catalogPath, { readOnly: false });
+      try {
+        initCatalogSchema(db);
+        catalogRw = db;
+      } catch (error) {
+        db.close();
+        throw error;
+      }
     }
     return { db: catalogRw, ephemeral: false };
   }
@@ -1190,9 +1303,24 @@ export function createSlipdexStore(opts = {}) {
   }
 
   function initVaultSchema(db) {
-    db.exec(VAULT_DDL);
     const now = Date.now();
     withImmediateTx(db, () => {
+      const edges = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'memory_edges'").get();
+      const needsEdgeMigration = edges && !/CHECK\s*\(\s*edge_kind\s+IN\s*\([^)]*'compacted_from'/i.test(edges.sql);
+      if (needsEdgeMigration) {
+        db.exec(memoryEdgesDdl('memory_edges_new'));
+        db.exec(`
+          INSERT INTO memory_edges_new (${MEMORY_EDGES_COLUMNS})
+            SELECT ${MEMORY_EDGES_COLUMNS} FROM memory_edges;
+          DROP TABLE memory_edges;
+          ALTER TABLE memory_edges_new RENAME TO memory_edges;
+        `);
+      }
+      db.exec(VAULT_DDL);
+      if (needsEdgeMigration) {
+        db.prepare('INSERT OR IGNORE INTO schema_migrations(version, applied_at, checksum) VALUES (?, ?, ?)')
+          .run('memory-edges-compacted-from', now, VAULT_CHECKSUM);
+      }
       db.prepare(
         'INSERT OR IGNORE INTO schema_migrations(version, applied_at, checksum) VALUES (?, ?, ?)'
       ).run(STORE_FORMAT, now, VAULT_CHECKSUM);
@@ -1209,8 +1337,13 @@ export function createSlipdexStore(opts = {}) {
     if (!vaultRwHandles.has(vaultMeta.vaultId)) {
       getCatalogDb({ readOnly: false });
       const db = openSqlite(filePath, { readOnly: false });
-      initVaultSchema(db);
-      vaultRwHandles.set(vaultMeta.vaultId, db);
+      try {
+        initVaultSchema(db);
+        vaultRwHandles.set(vaultMeta.vaultId, db);
+      } catch (error) {
+        db.close();
+        throw error;
+      }
     }
     return { db: vaultRwHandles.get(vaultMeta.vaultId), ephemeral: false };
   }
@@ -4199,6 +4332,10 @@ export function createSlipdexStore(opts = {}) {
           `Slip #${numOldId} not found in vault "${vaultMeta.name}"`
         );
 
+        if (oldRow.state !== 'active') {
+          throw new SlipdexError('SLIP_NOT_ACTIVE', `Slip #${numOldId} is not active`, { status: 409, exitCode: 1 });
+        }
+
         if (newInput.ifRev !== undefined && newInput.ifRev !== null && Number(oldRow.head_rev) !== Number(newInput.ifRev)) {
           throw new SlipdexError(
             'REV_CONFLICT',
@@ -6375,6 +6512,143 @@ export function createSlipdexStore(opts = {}) {
     return getAllVaultRows({ readOnly: true }).filter(isOpenTextVault).map((row) => toVaultMeta(row));
   }
 
+  function compactVaultSlips({
+    vault = null, domain = null, minClusterSize = 2, maxAgeDays = 0, similarityThreshold = 0.45,
+    dryRun = false, actor = 'agent', keepHead = 3,
+  } = {}, ctx = {}) {
+    ctx = { actor, ...ctx };
+    if (!dryRun) assertWritable(ctx);
+    if (!Number.isSafeInteger(minClusterSize) || minClusterSize < 2 ||
+        !Number.isFinite(maxAgeDays) || maxAgeDays < 0 ||
+        !Number.isFinite(similarityThreshold) || similarityThreshold <= 0 || similarityThreshold > 1 ||
+        !Number.isSafeInteger(keepHead) || keepHead < 1) {
+      throw new SlipdexError('INVALID_COMPACTION_OPTIONS', 'Compaction requires a cluster size of at least two, nonnegative age, similarity in (0, 1], and positive keepHead.', { status: 422, exitCode: 2 });
+    }
+
+    const stats = {
+      ok: true, dryRun, clustersEvaluated: 0, compactedClusters: 0, archivedCount: 0,
+      createdIds: [], estimatedTokensSaved: 0, skippedProtected: 0,
+    };
+    const target = vault == null ? null : normalizeVaultName(vault);
+    const vaults = getAllVaultRows({ readOnly: true }).filter(isOpenTextVault);
+    if (target && !vaults.some((row) => row.name === target)) {
+      throw new SlipdexError('VAULT_ACCESS_DENIED', 'Compaction requires an open read-write text vault.', { status: 403, exitCode: 1 });
+    }
+    const now = Date.now();
+    const options = {
+      domain: domain == null ? null : normalizeDomain(domain), similarityThreshold, stats,
+      ageCutoff: maxAgeDays > 0 ? now - maxAgeDays * 86_400_000 : null,
+    };
+    const provenance = resolveOriginProvenance(ctx);
+
+    for (const row of vaults) {
+      if (target && row.name !== target) continue;
+      const vaultMeta = toVaultMeta(row);
+      if (!fs.existsSync(vaultDbPath(vaultMeta.vaultId))) continue;
+      withVaultDb(vaultMeta, { readOnly: dryRun }, (db) => {
+        const apply = () => {
+          if (!dryRun && !isOpenTextVault(getVaultRowByName(row.name, { readOnly: true }) ?? {})) {
+            throw new SlipdexError('VAULT_ACCESS_DENIED', 'Vault is no longer open and writable.', { status: 403, exitCode: 1 });
+          }
+          const clusters = compactClusters(maintenanceHeads(db), options);
+          stats.clustersEvaluated += clusters.length;
+          for (const cluster of clusters) {
+            if (cluster.length < minClusterSize) continue;
+            const { body, title } = summarizeCompactCluster(cluster, keepHead);
+            stats.compactedClusters += 1;
+            stats.archivedCount += cluster.length;
+            const before = cluster.reduce((sum, item) => sum + estimateTokens(item.row.title + item.row.body_json), 0);
+            stats.estimatedTokensSaved += Math.max(0, before - estimateTokens(title + JSON.stringify(body)));
+            if (dryRun) continue;
+
+            const hash = allocateVacantHashSlot(db, computeSlipHash(body));
+            const summaryId = insertMemoryRow(db, { activeHash: hash, createdAt: now, updatedAt: now });
+            const originId = insertOrigin(db, { ...provenance, externalRef: `compaction:${summaryId}` }, now);
+            const addRevision = db.prepare(
+              `INSERT INTO memory_revisions(memory_id, rev, title, body_json, state, origin_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`
+            );
+            addRevision.run(summaryId, 1, title, JSON.stringify(body), 'active', originId, now);
+            syncCurrentFts(db, summaryId, title, body, 'active');
+            const advanceHead = db.prepare('UPDATE memories SET head_rev = ?, active_hash = NULL, updated_at = ? WHERE id = ?');
+            const addEdge = db.prepare(
+              `INSERT INTO memory_edges(edge_id, from_id, to_id, edge_kind, label, valid_from, origin_id, created_at)
+               VALUES (?, ?, ?, 'compacted_from', 'Compacted from', ?, ?, ?)`
+            );
+            for (const { row: source, body: sourceBody } of cluster) {
+              const nextRev = Number(source.head_rev) + 1;
+              addRevision.run(source.id, nextRev, source.title, source.body_json, 'archived', originId, now);
+              advanceHead.run(nextRev, now, source.id);
+              syncCurrentFts(db, source.id, source.title, sourceBody, 'archived');
+              addEdge.run(`edge_${crypto.randomUUID().replace(/-/g, '')}`, summaryId, source.id, now, originId, now);
+            }
+            stats.createdIds.push(summaryId);
+          }
+        };
+        return dryRun ? apply() : withImmediateTx(db, apply);
+      });
+    }
+    if (stats.createdIds.length > 0) {
+      const { warnings } = resyncAllOpenPacks(ctx, { forceImmediate: true });
+      if (warnings.length) stats.warnings = warnings;
+    }
+    return stats;
+  }
+
+  function applyPoolmuxBoardBatch({ team, vault, dryRun }, readBatch, ctx) {
+    if (!dryRun) assertWritable(ctx);
+    const row = getVaultRowByName(vault, { readOnly: dryRun });
+    if (row && !isOpenTextVault(row)) {
+      throw new SlipdexError('VAULT_ACCESS_DENIED', 'Board sync requires an open read-write text vault.', { status: 403, exitCode: 1 });
+    }
+    const apply = (db) => {
+      const hasCursorTable = db?.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'poolmux_sync_cursors' AND type = 'table'").get();
+      const saved = hasCursorTable ? db.prepare('SELECT last_seq, byte_offset FROM poolmux_sync_cursors WHERE team = ?').get(team) : null;
+      const cursor = { lastSeq: saved?.last_seq ?? 0, byteOffset: saved?.byte_offset ?? 0 };
+      const stats = { scanned: 0, ingested: 0, deduplicated: 0, skippedSecrets: 0, lastSeq: cursor.lastSeq };
+      let nextOffset = cursor.byteOffset;
+      const previewHashes = new Set();
+      for (const { seq, byteOffset, input, skippedSecret } of readBatch(cursor)) {
+        stats.scanned += 1;
+        stats.lastSeq = seq;
+        nextOffset = byteOffset;
+        if (skippedSecret) stats.skippedSecrets += 1;
+        if (!input) continue;
+        let duplicate;
+        if (dryRun) {
+          const hash = computeSlipHash(input);
+          duplicate = previewHashes.has(hash) ||
+            Boolean(db && findCanonicalMatchesInDb(db, toVaultMeta(row), input.kind, input.domain, hash, null).length);
+          previewHashes.add(hash);
+        } else {
+          const result = rememberSlip({ ...input, vault }, {
+            ...ctx, skipPackSync: true, harness: 'poolmux', externalRef: `poolmux:${team}:seq:${seq}`,
+          });
+          duplicate = result.action === 'dedup-hit';
+        }
+        stats[duplicate ? 'deduplicated' : 'ingested'] += 1;
+      }
+      if (!dryRun && stats.lastSeq > cursor.lastSeq) {
+        db.prepare(`INSERT INTO poolmux_sync_cursors(team, last_seq, byte_offset) VALUES (?, ?, ?)
+          ON CONFLICT(team) DO UPDATE SET last_seq = excluded.last_seq, byte_offset = excluded.byte_offset`)
+          .run(team, stats.lastSeq, nextOffset);
+      }
+      return stats;
+    };
+    if (dryRun) {
+      return (row && withVaultDb(toVaultMeta(row), { readOnly: true }, apply)) ?? apply(null);
+    }
+    const meta = requireAuthorizedVault(vault, {
+      operation: 'write', ctx, autoCreateMode: { mode: 'read-write', encryptionTier: 'open', storeKind: 'text' },
+    });
+    return withVaultDb(meta, {}, (db) => withImmediateTx(db, () => {
+      if (!isOpenTextVault(getVaultRowByName(vault, { readOnly: true }) ?? {})) {
+        throw new SlipdexError('VAULT_ACCESS_DENIED', 'Vault is no longer open and writable.', { status: 403, exitCode: 1 });
+      }
+      return apply(db);
+    }));
+  }
+
   function updateMaintenanceHeads(vaults, { slipId, dryRun, activeOnly }, update) {
     const affectedSlips = [];
     let found = slipId === undefined;
@@ -6581,6 +6855,7 @@ export function createSlipdexStore(opts = {}) {
       DELETE FROM proposal_decisions;
       DELETE FROM memory_proposals;
       DELETE FROM memory_edges;
+      DELETE FROM poolmux_sync_cursors;
       UPDATE memories SET superseded_by = NULL WHERE superseded_by IS NOT NULL;
       DELETE FROM memory_revisions;
       DELETE FROM memories;
@@ -6664,7 +6939,7 @@ export function createSlipdexStore(opts = {}) {
     const root = maintenanceDataRoot();
     if (scope === 'all') {
       const reset = resetOpenWorkspace({ root, createBackup, dryRun, ctx });
-      const packsSynced = !dryRun && resyncAllOpenPacks(ctx, { forceImmediate: true });
+      const packsSynced = !dryRun && resyncAllOpenPacks(ctx, { forceImmediate: true }).ok;
       return {
         ok: true, scope, ...reset, ...cleanRuntime(root, { dryRun, clearHooks: true }), packsSynced, dryRun,
         preservedVaults: [...PROTECTED_VAULTS],
@@ -6701,7 +6976,7 @@ export function createSlipdexStore(opts = {}) {
       archivedCount = affected.length;
     }
     const runtime = scope === 'vault' ? {} : cleanRuntime(root, { dryRun, clearHooks: false });
-    const packsSynced = !dryRun && resyncAllOpenPacks(ctx, { forceImmediate: true });
+    const packsSynced = !dryRun && resyncAllOpenPacks(ctx, { forceImmediate: true }).ok;
     return {
       ok: true,
       scope,
@@ -7063,6 +7338,9 @@ export function createSlipdexStore(opts = {}) {
     authorizeVaults,
     countSessionRevisions,
     withDeferredPackSync,
+    resyncAllOpenPacks,
+    compactVaultSlips,
+    applyPoolmuxBoardBatch,
     rememberSlip,
     previewNativeRestore,
     restoreNativeSlip,
@@ -7114,49 +7392,44 @@ export function createSlipdexStore(opts = {}) {
   }
 
   function resyncAllOpenPacks(ctx = {}, { forceImmediate = false } = {}) {
+    const scope = packSyncScope.getStore();
+    ctx = { ...scope?.context, ...ctx };
+    const skipped = { ok: false, warnings: [] };
     try {
-      ctx = { ...packSyncScope.getStore(), ...ctx };
-      if (!forceImmediate && isOffTheRecordActive(ctx)) return false;
-      if (forceImmediate && isOffTheRecordActive({ offTheRecord: ctx.offTheRecord, sessionId: ctx.sessionId, env: ctx.env || env })) {
-        return false;
+      if (isOffTheRecordActive(ctx)) return skipped;
+      if (!forceImmediate && scope?.active) {
+        scope.pendingContext = ctx;
+        return skipped;
       }
-      if (!forceImmediate && packSyncDeferDepth > 0) {
-        packSyncDirty = true;
-        packSyncContext = ctx;
-        return false;
-      }
-      if (!forceImmediate && !readSlipdexConfig({ dataDir: paths.dataRoot, env: ctx.env || env }).packAutoSync) return false;
+      if (!forceImmediate && !readSlipdexConfig({ dataDir: paths.dataRoot, env: ctx.env || env }).packAutoSync) return skipped;
       const packOptions = {
         dataDir: paths.dataRoot,
         env: ctx.env || env,
         sessionId: ctx.sessionId,
       };
-      const synced = syncMemoryPacks({ ...packOptions, store: storeApi });
-      if (!synced.synced) return false;
-      updateHooklessClientPackIndexes({ ...packOptions, store: storeApi, packs: synced.packs });
-      return true;
-    } catch {
-      // intentional: pack cache sync must never abort committed SQLite transaction
-      return false;
+      return withCatalogPublicationLock(() => {
+        const synced = syncMemoryPacks({ ...packOptions, store: storeApi });
+        if (!synced.synced) return skipped;
+        updateHooklessClientPackIndexes({ ...packOptions, store: storeApi, packs: synced.packs });
+        return { ok: true, warnings: [] };
+      });
+    } catch (error) {
+      return { ok: false, warnings: [redactSecrets(`Pack sync failed: ${error.message}`)] };
     }
   }
 
   function withDeferredPackSync(fn, ctx = {}) {
-    const scopeContext = { ...packSyncScope.getStore(), ...ctx };
-    if (isOffTheRecordActive(scopeContext)) return packSyncScope.run(scopeContext, fn);
-    packSyncDeferDepth += 1;
+    const parent = packSyncScope.getStore();
+    const scope = { context: { ...parent?.context, ...ctx }, active: true, pendingContext: null };
     let pending = false;
     const finish = () => {
-      packSyncDeferDepth -= 1;
-      if (packSyncDeferDepth === 0 && packSyncDirty) {
-        const syncContext = packSyncContext;
-        packSyncDirty = false;
-        packSyncContext = undefined;
-        packSyncScope.exit(() => resyncAllOpenPacks(syncContext));
+      scope.active = false;
+      if (scope.pendingContext) {
+        packSyncScope.run(parent, () => resyncAllOpenPacks(scope.pendingContext));
       }
     };
     try {
-      const result = packSyncScope.run(scopeContext, fn);
+      const result = packSyncScope.run(scope, fn);
       if (result && typeof result.then === 'function') {
         const promise = Promise.resolve(result).finally(finish);
         pending = true;
@@ -7169,4 +7442,8 @@ export function createSlipdexStore(opts = {}) {
   }
 
   return storeApi;
+}
+
+export function compactVaultSlips(store, options = {}) {
+  return store.compactVaultSlips(options);
 }

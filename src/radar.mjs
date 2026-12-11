@@ -4,13 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import {
+  SlipdexError,
   estimateTokens,
+  findSecretFingerprints,
   normalizeMemoryLanguage,
   readSlipdexConfig,
   redactValueDeep,
   resolveDataPaths,
   slugifyProject,
 } from './contracts.mjs';
+import { classifyIngest } from './classifier.mjs';
 import { createLeaseManager } from './leases.mjs';
 import { listMemoryPackIndex } from './packs.mjs';
 import { createProfileStore } from './profile.mjs';
@@ -19,6 +22,14 @@ import { createSlipdexStore } from './store.mjs';
 
 const MAX_RADAR_TOKENS = 540;
 const MAX_COMPACT_RADAR_TOKENS = 140;
+const POOLMUX_TAG_KINDS = new Map([
+  ['contract', 'decision'], ['approve', 'decision'], ['blocker', 'gotcha'],
+  ['finding', 'gotcha'], ['done', 'fact'], ['handoff', 'fact'],
+]);
+const POOLMUX_MARKER_KINDS = new Map([
+  ['decision', 'decision'], ['gotcha', 'gotcha'], ['milestone', 'fact'], ['contract', 'decision'],
+]);
+const MAX_BOARD_LINE_BYTES = 1024 * 1024;
 const READONLY_SUBAGENT_TYPES = new Set([
   'research',
   'browser',
@@ -115,6 +126,170 @@ function truncateClean(text, maxChars = 92) {
     .trim();
   if (oneLine.length <= maxChars) return oneLine;
   return `${oneLine.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+}
+
+function boardError(message) {
+  return new SlipdexError('INVALID_POOLMUX_BOARD', message, { status: 422, exitCode: 2 });
+}
+
+function localBoardPath(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || /^[\\/]{2}/.test(raw.trim())) {
+    throw boardError('Poolmux board paths must be local.');
+  }
+  const resolved = path.resolve(raw);
+  if (/^[\\/]{2}/.test(resolved)) throw boardError('Poolmux board paths must be local.');
+  return resolved;
+}
+
+function withBoardFile(file, fn) {
+  const check = () => {
+    let stat;
+    try {
+      stat = fs.lstatSync(file);
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        throw boardError('Poolmux team board or roster was not found.');
+      }
+      throw error;
+    }
+    if (!stat.isFile() || stat.nlink !== 1 || path.relative(file, fs.realpathSync.native(file)) !== '') {
+      throw boardError('Poolmux board files must be regular files outside symlinked paths.');
+    }
+    return stat;
+  };
+  check();
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const actual = fs.fstatSync(fd);
+    const expected = check();
+    if (actual.ino !== expected.ino || actual.dev !== expected.dev) throw boardError('Poolmux board changed while opening.');
+    return fn(fd, actual.size);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readBoardRoster(file, team) {
+  return withBoardFile(file, (fd, size) => {
+    if (size > MAX_BOARD_LINE_BYTES) throw boardError('Poolmux roster is too large.');
+    let roster;
+    try {
+      roster = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw boardError('Poolmux roster is not valid JSON.');
+    }
+    if (roster?.slug !== team ||
+        (roster.boardBytes !== undefined && (!Number.isSafeInteger(roster.boardBytes) || roster.boardBytes < 0))) {
+      throw boardError('Poolmux roster does not match the requested team or has an invalid board size.');
+    }
+    return roster;
+  });
+}
+
+function* poolmuxBoardEntries(fd, size, cursor, limit, committed) {
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  let remainder = Buffer.alloc(0);
+  let previousSeq = cursor.lastSeq;
+  let emitted = 0;
+  function parseLine(line) {
+    if (line.length > MAX_BOARD_LINE_BYTES) throw boardError('Poolmux board entry is too large.');
+    const raw = line.toString('utf8').trim();
+    if (!raw) return null;
+    let entry;
+    try {
+      entry = JSON.parse(raw);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw boardError('Poolmux board contains invalid JSON.');
+    }
+    if (!Number.isSafeInteger(entry?.seq) || entry.seq <= previousSeq) {
+      throw boardError('Poolmux board sequence numbers must be positive and increasing.');
+    }
+    previousSeq = entry.seq;
+    return entry;
+  }
+
+  for (let offset = cursor.byteOffset; offset < size;) {
+    const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, size - offset), offset);
+    if (!count) throw boardError('Poolmux board changed while reading.');
+    offset += count;
+    const bytes = Buffer.concat([remainder, chunk.subarray(0, count)]);
+    let start = 0;
+    for (let end = bytes.indexOf(10); end !== -1; end = bytes.indexOf(10, start)) {
+      const entry = parseLine(bytes.subarray(start, end));
+      start = end + 1;
+      if (!entry) continue;
+      yield { entry, byteOffset: offset - bytes.length + start };
+      if (++emitted === limit) return;
+    }
+    remainder = bytes.subarray(start);
+    if (remainder.length > MAX_BOARD_LINE_BYTES) throw boardError('Poolmux board entry is too large.');
+  }
+  if (remainder.length) {
+    if (committed) throw boardError('Poolmux roster points to an incomplete board entry.');
+    const entry = parseLine(remainder);
+    if (entry) yield { entry, byteOffset: size };
+  }
+}
+
+function sharedBoardEntry(entry, vault, domain) {
+  const result = { seq: entry.seq };
+  const tag = typeof entry.tag === 'string' ? entry.tag.toLowerCase() : '';
+  const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+  const marker = /\[(decision|gotcha|milestone|contract)\]/i.exec(text)?.[1].toLowerCase();
+  const kind = POOLMUX_TAG_KINDS.get(tag) ?? POOLMUX_MARKER_KINDS.get(marker);
+  // Direct messages (including subagent-to-parent handoffs) are not shared project memory.
+  if (!kind || text.length < 20 || tag === 'join' || (entry.to !== undefined && entry.to !== 'all')) return result;
+  if (findSecretFingerprints(text).length) return { ...result, skippedSecret: true };
+  const input = {
+    kind, domain,
+    text: text.replace(/\s+/gu, ' ').slice(0, 16000),
+    tags: ['poolmux-board', `poolmux-${POOLMUX_TAG_KINDS.has(tag) ? tag : marker}`],
+    skipConflictCheck: true,
+  };
+  if (classifyIngest({ ...input, targetVault: vault }).action !== 'allow') return result;
+  return { ...result, input };
+}
+
+export function syncPoolmuxBoardToSlipdex(store, {
+  team, boardPath = null, project = null, homeDir = null, dryRun = false, limit = 100, ctx = {},
+  env = ctx.env ?? process.env,
+} = {}) {
+  if (typeof team !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,47}$/.test(team) || team.endsWith('.') ||
+      /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(team)) {
+    throw boardError('Poolmux team must be a valid team slug.');
+  }
+  if (!Number.isSafeInteger(limit) || limit < 1) throw boardError('Poolmux sync limit must be a positive integer.');
+  if (findSecretFingerprints(project ?? '').length || findSecretFingerprints(team).length) {
+    throw boardError('Poolmux team and project identifiers cannot contain credential material.');
+  }
+  const projectSlug = slugifyProject(project ?? team);
+  const vault = projectSlug === 'global' ? 'engineering' : `project:${projectSlug}`;
+  const domain = project && projectSlug !== 'global' ? projectSlug.slice(0, 48) : 'engineering';
+  const file = boardPath === null
+    ? path.join(localBoardPath(homeDir ?? (env.POOLMUX_HOME || os.homedir())), '.poolmux', 'teams', team, 'board.jsonl')
+    : localBoardPath(boardPath);
+  const rosterFile = path.join(path.dirname(file), 'roster.json');
+  const roster = boardPath === null || (path.basename(file) === 'board.jsonl' && fs.lstatSync(rosterFile, { throwIfNoEntry: false }))
+    ? readBoardRoster(rosterFile, team)
+    : null;
+
+  const stats = withBoardFile(file, (fd, size) => {
+    if (roster?.boardBytes > size) throw boardError('Poolmux board is shorter than its committed size.');
+    return store.applyPoolmuxBoardBatch({ team, vault, dryRun }, function* (cursor) {
+      for (const { entry, byteOffset } of poolmuxBoardEntries(fd, roster?.boardBytes ?? size, cursor, limit, roster?.boardBytes !== undefined)) {
+        yield { ...sharedBoardEntry(entry, vault, domain), byteOffset };
+      }
+    }, ctx);
+  });
+  const published = dryRun || !(stats.ingested > 0)
+    ? { ok: false, warnings: [] }
+    : store.resyncAllOpenPacks(ctx, { forceImmediate: true });
+  return {
+    ok: true, team, project: projectSlug, ...stats, packUpdated: published.ok,
+    ...(published.warnings.length ? { warnings: published.warnings } : {}),
+  };
 }
 
 function resolveSafeTimeZone(rawTz) {
@@ -613,13 +788,15 @@ function formatHookSystemInjection(messageText, isClaudeCode, claudeEventName) {
 }
 
 /**
- * Execute a fast, fail-open lifecycle hook (`session-start`, `pre-invocation`, or `user-prompt-submit`)
+ * Execute a fast, fail-open lifecycle hook
  * for Antigravity (`hooks.json`) and Claude Code (`settings.json`).
  */
 export function runLifecycleHook({
   event,
   stdinText = '',
   harnessOverride,
+  project,
+  offTheRecord = false,
   dataDir,
   dbPath,
   env = process.env,
@@ -653,6 +830,7 @@ export function runLifecycleHook({
     const paths = resolveDataPaths({ dataDir, dbPath, env });
     const leaseManager = createLeaseManager({ dataDir: paths.dataRoot, dbPath, env });
     const isOtr =
+      offTheRecord ||
       String(env.SLIPDEX_OFF_THE_RECORD || '') === '1' ||
       Boolean(leaseManager.isOffTheRecord(undefined, { sessionId, env }));
     const hookCtx = { actor: 'agent', sessionId, harness, offTheRecord: isOtr };
@@ -670,6 +848,21 @@ export function runLifecycleHook({
     try {
       const normalizedEvent = String(event || '').trim().toLowerCase();
       const hasCatalog = fs.existsSync(paths.catalogPath);
+
+      if (normalizedEvent === 'project-pulse') {
+        if (isOtr || !hasCatalog) return {};
+        const requestedProject = project ?? payload.project ?? detectWorkspaceProject(cwd).projectSlug;
+        if (typeof requestedProject !== 'string' || !requestedProject) return {};
+        const slug = slugifyProject(requestedProject);
+        const [index] = listMemoryPackIndex({ store, project: slug, maxPacks: 1, ctx: hookCtx });
+        const { activeBlockers = 0, activeDecisions = 0, ...pack } = index ?? {};
+        return {
+          project: slug,
+          activeBlockers,
+          activeDecisions,
+          pack: index ? pack : null,
+        };
+      }
 
       if (normalizedEvent === 'session-start' || normalizedEvent === 'sessionstart') {
         const isPostCompact = String(payload.source || '').trim().toLowerCase() === 'compact';
