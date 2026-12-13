@@ -110,12 +110,12 @@ Pass `--no-desktop` if you want CLI-only setup without the Desktop & Start Menu 
 
 ### Windows Desktop App (Optional)
 
-Each [GitHub Release](https://github.com/phosphorhouse/slipdex/releases) includes a native Windows shell for Studio, built with Tauri v2:
+Each [GitHub Release](https://github.com/phosphorhouse/slipdex/releases) includes a native Windows shell for Studio, built with Tauri v2, inside the portable ZIP:
 
 | Asset | What it is |
 | :--- | :--- |
-| `Slipdex-v0.4.4-windows-x64.exe` | The desktop shell on its own (about 3.5 MB). Use it with a global `npm install -g` setup. |
-| `slipdex-v0.4.4-windows-x64.zip` | Portable folder: `Slipdex.exe` plus the Slipdex package files. Unzip anywhere and run `Slipdex.exe`. |
+| `slipdex-v0.4.4-windows-x64.zip` | Portable folder: `Slipdex.exe` (about 3.5 MB) plus the Slipdex package files. Unzip anywhere and run `Slipdex.exe`. |
+| `slipdex-v0.4.4-source.zip` | Source snapshot of the release. |
 | `SHA256SUMS.txt` | SHA-256 checksums for the assets. Check one with `Get-FileHash -Algorithm SHA256 <file>` in PowerShell. |
 
 The shell still needs **Node.js `>= 22.13.0`**, because it runs the same zero-dependency Slipdex server. It opens Studio in its own window with a signed-in session, adds a tray icon (`Open Slipdex Studio`, `Open in Browser`, `Quit`), and stops its local server when you close the window or choose Quit. A Windows Job Object also stops the server if the app crashes. If Node.js or Slipdex is missing, the window shows the setup steps and a Retry button.
@@ -305,10 +305,10 @@ Kodlama ajanına açık bir sohbetin içinden tek satırla kurdurmak için:
 
 ### Windows Masaüstü Uygulaması (İsteğe Bağlı)
 
-Her GitHub Release sürümünde Tauri v2 ile yazılmış yerel bir Windows kabuğu bulunur:
+Her GitHub Release sürümünde, taşınabilir ZIP içinde Tauri v2 ile yazılmış yerel bir Windows kabuğu bulunur:
 
-- `Slipdex-v0.4.4-windows-x64.exe`: Yalnızca masaüstü kabuğu (yaklaşık 3,5 MB). Global `npm install -g` kurulumuyla birlikte kullanılır.
-- `slipdex-v0.4.4-windows-x64.zip`: Taşınabilir klasör. `Slipdex.exe` ve Slipdex paket dosyalarını içerir; istediğin yere açıp `Slipdex.exe` dosyasını çalıştır.
+- `slipdex-v0.4.4-windows-x64.zip`: Taşınabilir klasör. `Slipdex.exe` (yaklaşık 3,5 MB) ve Slipdex paket dosyalarını içerir; istediğin yere açıp `Slipdex.exe` dosyasını çalıştır.
+- `slipdex-v0.4.4-source.zip`: Sürümün kaynak kodu.
 - `SHA256SUMS.txt`: Dosyaların SHA-256 özetleri. PowerShell içinde `Get-FileHash -Algorithm SHA256 <dosya>` ile doğrulayabilirsin.
 
 Uygulama yine **Node.js `>= 22.13.0`** ister. Studio kendi penceresinde oturum açılmış olarak başlar; sistem tepsisinde `Open Slipdex Studio`, `Open in Browser` ve `Quit` seçenekleri bulunur. Pencereyi kapattığında veya Quit seçtiğinde yerel sunucu da kapanır. Node.js veya Slipdex eksikse pencere kurulum adımlarını ve Retry düğmesini gösterir. Uygulama her açılışta boş bir `127.0.0.1` portunda kendine ait bir Studio sunucusu başlatır ve `studio-runtime.json` dosyasına hiç dokunmaz; CLI veya masaüstü kısayoluyla açtığın Studio çalışmaya devam eder. Port her açılışta değiştiği için yalnızca pencereye kayıtlı görünüm ayarları (tema, dar kenar çubuğu, azaltılmış hareket) varsayılandan başlar; dil ve grafik ayarları sunucuda saklanır. Derleme betiği yerel yolları ikili dosyadan çıkarır ve bir yol veya kullanıcı adı kalırsa yalnızca kategori ve sayı yazarak 1 koduyla durur. Kaynaktan derlemek için: `.\src-rust\build-windows.ps1` (sürüm dosyaları için `-OutDir .\dist-release\v0.4.4`).

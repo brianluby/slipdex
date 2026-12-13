@@ -4,10 +4,11 @@
 .DESCRIPTION
   Finds the Visual Studio MSVC linker (link.exe) automatically so a GNU or MSYS2 link.exe earlier
   on PATH never breaks the build. With -OutDir it writes:
-    Slipdex-v<version>-windows-x64.exe
     slipdex-v<version>-windows-x64.zip   (Slipdex.exe plus the Node package files)
     slipdex-v<version>-source.zip        (tracked and new, non-ignored repository files)
     SHA256SUMS.txt
+  Slipdex.exe is not published on its own: it needs the package files beside it, so a bare EXE
+  cannot start on a fresh machine.
   Build paths are remapped (--remap-path-prefix, /PDBALTPATH) so the binary carries no checkout,
   cargo, rustup, or user profile paths, and a privacy scan fails the build if any remain.
   Contains no user-specific paths.
@@ -241,11 +242,8 @@ try {
     if ($OutDir -ne "") {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
         $outFull = (Resolve-Path -LiteralPath $OutDir).Path
-        $exeAsset = "Slipdex-v$version-windows-x64.exe"
         $portableAsset = "slipdex-v$version-windows-x64.zip"
         $sourceAsset = "slipdex-v$version-source.zip"
-
-        Copy-Item -Force -LiteralPath $exePath -Destination (Join-Path $outFull $exeAsset)
 
         $files = @(Get-ReleaseFileList)
         if ($files.Count -eq 0) { throw "No repository files found for the release archives." }
@@ -259,7 +257,7 @@ try {
         Write-Step "Writing $sourceAsset ($($files.Count) files)"
         New-ZipFromFiles (Join-Path $outFull $sourceAsset) "slipdex-v$version/" $files @{}
 
-        $sumLines = foreach ($asset in @($exeAsset, $portableAsset, $sourceAsset)) {
+        $sumLines = foreach ($asset in @($portableAsset, $sourceAsset)) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $outFull $asset)).Hash.ToLowerInvariant()
             "$hash  $asset"
         }
