@@ -23,3 +23,12 @@ test('release builder keeps local paths out of the binary and ships only archive
   }
   assert.doesNotMatch(script, /\$exeAsset|Copy-Item[^\n]*-windows-x64\.exe/i, 'Slipdex.exe must ship only inside the portable ZIP');
 });
+
+test('desktop shell version matches the npm package so the release builder can run', () => {
+  const version = JSON.parse(read('package.json')).version;
+  const tauri = JSON.parse(read('src-rust', 'src-tauri', 'tauri.conf.json')).version;
+  const cargo = read('src-rust', 'Cargo.toml').match(/^version = "([^"]+)"$/m)?.[1];
+  const lock = read('src-rust', 'Cargo.lock').match(/name = "slipdex"\r?\nversion = "([^"]+)"/)?.[1];
+  assert.deepEqual({ tauri, cargo, lock }, { tauri: version, cargo: version, lock: version },
+    'bump src-rust/Cargo.toml, src-rust/Cargo.lock and tauri.conf.json together with package.json');
+});
