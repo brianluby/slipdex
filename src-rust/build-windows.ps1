@@ -5,12 +5,13 @@
   Finds the Visual Studio MSVC linker (link.exe) automatically so a GNU or MSYS2 link.exe earlier
   on PATH never breaks the build. With -OutDir it writes:
     slipdex-v<version>-windows-x64.zip   (Slipdex.exe plus the Node package files)
-    slipdex-v<version>-source.zip        (tracked and new, non-ignored repository files)
+    slipdex-v<version>-source.zip        (tracked repository files)
     SHA256SUMS.txt
   Slipdex.exe is not published on its own: it needs the package files beside it, so a bare EXE
   cannot start on a fresh machine.
   Build paths are remapped (--remap-path-prefix, /PDBALTPATH) so the binary carries no checkout,
-  cargo, rustup, or user profile paths, and a privacy scan fails the build if any remain.
+  cargo, rustup, or user profile paths, and a privacy scan fails the build if any remain in the
+  binary or in any archive entry. Archives contain tracked files only and require a clean tree.
   Contains no user-specific paths.
 #>
 [CmdletBinding()]
@@ -51,11 +52,11 @@ function Invoke-Checked([string]$label, [scriptblock]$command) {
 }
 
 function Get-ReleaseFileList {
-    # Tracked files plus new files that .gitignore does not exclude, as repo-relative paths.
+    # Tracked files only, as repo-relative paths. Untracked local files never enter an archive.
     $previousEncoding = [Console]::OutputEncoding
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     try {
-        $raw = (& git -C $repoRoot ls-files -z --cached --others --exclude-standard) -join ""
+        $raw = (& $gitExe -C $repoRoot ls-files -z) -join ""
         if ($LASTEXITCODE -ne 0) { throw "git ls-files failed with exit code $LASTEXITCODE" }
     } finally {
         [Console]::OutputEncoding = $previousEncoding
@@ -105,6 +106,20 @@ function Get-PathVariants([string]$path) {
     return $forms
 }
 
+function Resolve-Git {
+    # Use the first git.exe that actually runs. Packaged app shims (for example under WindowsApps)
+    # can appear first on PATH yet refuse to start from a script.
+    foreach ($candidate in @(Get-Command git.exe -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        try {
+            $null = & $candidate.Source --version 2>$null
+            if ($LASTEXITCODE -eq 0) { return $candidate.Source }
+        } catch {
+            continue
+        }
+    }
+    throw "git was not found or cannot run. Install Git for Windows and try again."
+}
+
 function Get-UserProfilePath {
     if ($env:USERPROFILE) { return $env:USERPROFILE }
     return [Environment]::GetFolderPath("UserProfile")
@@ -145,30 +160,37 @@ function Get-OccurrenceCount([string]$haystack, [string]$needle) {
     return $count
 }
 
-function Assert-BinaryPrivacy([string]$binaryPath, [string]$repoPath) {
-    # Fails the build if the binary still holds a personal or machine-specific path. Prints only
-    # category names and counts, never the matched text, so logs stay free of user names.
+function Get-PrivacyNeedles([string]$repoPath) {
     $userProfile = Get-UserProfilePath
-    $userName = Split-Path -Leaf $userProfile.TrimEnd('\', '/')
     $needles = [ordered]@{}
-    if ($userName.Length -ge 3) {
-        $lowerName = $userName.ToLowerInvariant()
-        $needles["user-name-segment"] = @("users\$lowerName", "users/$lowerName", "home/$lowerName")
+    $names = @((Split-Path -Leaf $userProfile.TrimEnd('\', '/')), $env:USERNAME) |
+        Where-Object { $_ -and $_.Length -ge 2 } |
+        ForEach-Object { $_.ToLowerInvariant() } |
+        Sort-Object -Unique
+    $segments = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $names) {
+        foreach ($segment in @("users\$name\", "users/$name/", "home/$name/")) { $segments.Add($segment) }
     }
+    if ($segments.Count -gt 0) { $needles["user-name-segment"] = @($segments) }
     $needles["user-profile-path"] = @(Get-PathVariants $userProfile.ToLowerInvariant())
     $needles["repository-path"] = @(Get-PathVariants $repoPath.ToLowerInvariant())
-    $needles["cargo-home-path"] = @('\.cargo\', '/.cargo/')
-    $needles["rustup-home-path"] = @('\.rustup\', '/.rustup/')
-    $pdbPattern = [regex]::new('[a-z]:\\[^\x00\r\n]{0,240}?\.pdb', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    # Joined at runtime so this script never matches its own scan inside the source archive.
+    $cargo = '.' + 'cargo'
+    $rustup = '.' + 'rustup'
+    $needles["cargo-home-path"] = @("\$cargo\", "/$cargo/")
+    $needles["rustup-home-path"] = @("\$rustup\", "/$rustup/")
+    return $needles
+}
 
+function Get-PrivacyHits([byte[]]$bytes, $needles) {
+    $pdbPattern = [regex]::new('[a-z]:\\[^\x00\r\n]{0,240}?\.pdb', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     # Latin-1 maps every byte to one char, so it covers ASCII and UTF-8 paths. UTF-16LE is read
     # at both byte alignments.
-    $bytes = [System.IO.File]::ReadAllBytes($binaryPath)
-    $views = @(
-        [System.Text.Encoding]::GetEncoding(28591).GetString($bytes).ToLowerInvariant(),
-        [System.Text.Encoding]::Unicode.GetString($bytes).ToLowerInvariant(),
-        [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1).ToLowerInvariant()
-    )
+    $views = @([System.Text.Encoding]::GetEncoding(28591).GetString($bytes).ToLowerInvariant())
+    if ($bytes.Length -ge 2) {
+        $views += [System.Text.Encoding]::Unicode.GetString($bytes).ToLowerInvariant()
+        $views += [System.Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1).ToLowerInvariant()
+    }
     $hits = [ordered]@{}
     foreach ($view in $views) {
         foreach ($category in $needles.Keys) {
@@ -180,14 +202,46 @@ function Assert-BinaryPrivacy([string]$binaryPath, [string]$repoPath) {
         $pdbFound = $pdbPattern.Matches($view).Count
         if ($pdbFound -gt 0) { $hits["absolute-pdb-path"] = [int]$hits["absolute-pdb-path"] + $pdbFound }
     }
+    return $hits
+}
+
+function Assert-NoPrivacyHits([string]$label, $hits) {
+    # Prints only category names and counts, never the matched text, so logs stay free of user names.
+    if ($hits.Count -eq 0) { return }
+    $summary = ($hits.Keys | ForEach-Object { "$_=$($hits[$_])" }) -join ", "
+    $total = ($hits.Values | Measure-Object -Sum).Sum
+    Write-Host "[slipdex-build] Privacy scan FAILED for ${label}: $total hits ($summary)"
+    exit 1
+}
+
+function Assert-BinaryPrivacy([string]$binaryPath, $needles) {
     $leafName = Split-Path -Leaf $binaryPath
-    if ($hits.Count -gt 0) {
-        $summary = ($hits.Keys | ForEach-Object { "$_=$($hits[$_])" }) -join ", "
-        $total = ($hits.Values | Measure-Object -Sum).Sum
-        Write-Host "[slipdex-build] Privacy scan FAILED for ${leafName}: $total hits ($summary)"
-        exit 1
-    }
+    Assert-NoPrivacyHits $leafName (Get-PrivacyHits ([System.IO.File]::ReadAllBytes($binaryPath)) $needles)
     Write-Step "Privacy scan passed for $leafName (ASCII/UTF-8 and UTF-16LE, 0 hits)"
+}
+
+function Assert-ArchivePrivacy([string]$zipPath, $needles) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    # Tracked sources are already public and may name the checkout folder in examples or tests;
+    # they are still checked for user names and toolchain paths. Binaries get every check.
+    $sourceNeedles = [ordered]@{}
+    foreach ($category in $needles.Keys) {
+        if ($category -ne "repository-path") { $sourceNeedles[$category] = $needles[$category] }
+    }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName.EndsWith("/")) { continue }
+            $stream = $entry.Open()
+            $buffer = New-Object System.IO.MemoryStream
+            try { $stream.CopyTo($buffer) } finally { $stream.Dispose() }
+            $entryNeedles = if ($entry.FullName -match '\.exe$') { $needles } else { $sourceNeedles }
+            Assert-NoPrivacyHits "$(Split-Path -Leaf $zipPath)!$($entry.FullName)" (Get-PrivacyHits $buffer.ToArray() $entryNeedles)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Write-Step "Privacy scan passed for every entry in $(Split-Path -Leaf $zipPath)"
 }
 
 $packageVersion = (Get-Content -Raw -LiteralPath (Join-Path $repoRoot "package.json") | ConvertFrom-Json).version
@@ -218,6 +272,15 @@ if (-not $msvcLink) {
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $msvcLink.FullName
 Write-Step "MSVC linker: $($msvcLink.FullName)"
 Set-ReproducibleRustFlags $repoRoot
+$gitExe = Resolve-Git
+$needles = Get-PrivacyNeedles $repoRoot
+
+if ($OutDir -ne "") {
+    # Archives are built from the working tree, so it must match the commit being released.
+    $dirty = (& $gitExe -C $repoRoot status --porcelain --untracked-files=no) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "git status failed with exit code $LASTEXITCODE" }
+    if ($dirty) { throw "Commit or stash tracked changes before building release assets." }
+}
 
 Push-Location $scriptRoot
 try {
@@ -237,13 +300,16 @@ try {
     if ($exeItem.Length -ge $maxExeBytes) {
         throw "slipdex.exe must be under 15 MB. Built $($exeItem.Length) bytes."
     }
-    Assert-BinaryPrivacy $exePath $repoRoot
+    Assert-BinaryPrivacy $exePath $needles
 
     if ($OutDir -ne "") {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
         $outFull = (Resolve-Path -LiteralPath $OutDir).Path
         $portableAsset = "slipdex-v$version-windows-x64.zip"
         $sourceAsset = "slipdex-v$version-source.zip"
+        foreach ($stale in (Get-ChildItem -LiteralPath $outFull -File)) {
+            throw "OutDir must be empty so no stale asset is uploaded. Found: $($stale.Name)"
+        }
 
         $files = @(Get-ReleaseFileList)
         if ($files.Count -eq 0) { throw "No repository files found for the release archives." }
@@ -256,6 +322,9 @@ try {
         New-ZipFromFiles (Join-Path $outFull $portableAsset) "slipdex-v$version-windows-x64/" $portableFiles @{ "Slipdex.exe" = $exePath }
         Write-Step "Writing $sourceAsset ($($files.Count) files)"
         New-ZipFromFiles (Join-Path $outFull $sourceAsset) "slipdex-v$version/" $files @{}
+        foreach ($asset in @($portableAsset, $sourceAsset)) {
+            Assert-ArchivePrivacy (Join-Path $outFull $asset) $needles
+        }
 
         $sumLines = foreach ($asset in @($portableAsset, $sourceAsset)) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $outFull $asset)).Hash.ToLowerInvariant()
